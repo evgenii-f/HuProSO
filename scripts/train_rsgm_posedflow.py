@@ -176,6 +176,12 @@ CONFIGS["fact_d5_DW_lr0001"] = CONFIGS["fact_d5_DW"] + ["train.lr=1e-3"]
 # The input in every layer (section 24 of the report): fact_RDW with a shared embedding of the rotations (128) added to
 # every layer through its own projection, as the time with time_in="layers". A quick probe, one seed.
 CONFIGS["fact_RDW_xin"] = CONFIGS["fact_RDW"] + ["model.args.net_input_in=layers"]
+# The time of the full TimeResNet in fact_RDW (section 25 of the report): log(s) / 4, its sinusoidal embedding (DPoser's,
+# of 1000 c) and a projection of it in every layer, instead of t as one number at the input. _fit: the same with the
+# frequencies fitted to the range of c (score_nets.FITTED_PERIODS). Quick probes, one seed.
+TIME_FULL = ["model.args.net_level=log_s", "model.args.net_time_in=layers"]
+CONFIGS["fact_RDW_time"] = CONFIGS["fact_RDW"] + TIME_FULL + ["model.args.net_time_embed=sinusoidal"]
+CONFIGS["fact_RDW_time_fit"] = CONFIGS["fact_RDW"] + TIME_FULL + ["model.args.net_time_embed=fitted"]
 # Outside the design: fact_NA with the small noise of the wide joints trained (section 13). With joint_scale the
 # smallest training noise of joint j is c_j s(loss_t_min), sqrt(c_j) times wider in angle than without it (1.4 deg for
 # the knees). tmin: loss_t_min = 2.2e-4, where max_j c_j s(t) equals s(0.002) of the isotropic networks; lik: the

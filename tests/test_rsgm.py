@@ -935,3 +935,30 @@ def test_the_timeres_net_with_the_input_in_every_layer_starts_at_zero_and_is_sav
     save_model(model, tmp_path)
     loaded = load_model(tmp_path)
     assert loaded.net.input is not None and torch.allclose(loaded.score(x, t), model.score(x, t))
+
+
+def test_the_fitted_time_embedding_has_unit_norm_and_tells_apart_the_small_noise_levels():
+    from hp.models.score_nets import FITTED_PERIODS, fitted_embedding, timestep_embedding
+    c = torch.tensor([-2.746, -2.306, -1.622, 0.330])  # log(s) / 4 at t = 0.002, 0.005, 0.02, 1
+    emb = fitted_embedding(c, 16)
+    assert emb.shape == (4, 16) and torch.allclose(emb.norm(dim=1), torch.ones(4))
+    near = fitted_embedding(c[:2], 256)
+    assert (near[0] - near[1]).norm() > 0.5  # t = 0.002 and 0.005 are far apart, not one point
+    slow = 2 * math.pi * FITTED_PERIODS[0] * (c[3] - c[0])
+    assert 2.5 < slow < 3.5  # the slowest channel turns about half a period over the whole range
+    assert timestep_embedding(1000 * c, 16).shape == emb.shape
+
+
+def test_the_fitted_time_embedding_needs_log_s_and_is_saved(tmp_path):
+    with pytest.raises(ValueError, match="fitted"):
+        build_model("rsgm", num_joints=19, net="timeres", net_level="t", net_time_embed="fitted")
+    torch.manual_seed(0)
+    model = build_model("rsgm", num_joints=19, net="timeres", net_width=32, net_blocks=2, net_embed=16,
+                        net_level="log_s", net_time_embed="fitted").eval()
+    x, t = roma.random_rotmat((4, 19)), torch.tensor([0.002, 0.005, 0.2, 1.0])
+    assert torch.allclose(model.score(x, t), torch.zeros(4, 19, 3), atol=1e-6)  # zero-initialized last layer
+    with torch.no_grad():
+        model.net.last.weight.normal_()
+    save_model(model, tmp_path)
+    loaded = load_model(tmp_path)
+    assert loaded.net.time_embed == "fitted" and torch.allclose(loaded.score(x, t), model.score(x, t))

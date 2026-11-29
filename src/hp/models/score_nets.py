@@ -16,7 +16,8 @@ by 2.6). The sinusoidal embedding is DPoser's (positional, of 1000 c, frequencie
 
 Every component can be switched off, for the ablation of what makes the network work (the defaults are all on):
   - time_in: "layers" (a projection of the time in every layer) or "input" (the time concatenated to the input once);
-  - time_embed: "sinusoidal" (the embedding and its shared MLP) or "scalar" (the level itself, one number);
+  - time_embed: "sinusoidal" (the embedding and its shared MLP), "fitted" (the same with frequencies fitted to the
+    range of c, FITTED_PERIODS) or "scalar" (the level itself, one number);
   - residual: the skip connection of the blocks (off: the layers in a row);
   - norm: LayerNorm in every layer (off: none);
   - dropout: in every layer (0: none);
@@ -40,6 +41,24 @@ def timestep_embedding(levels: torch.Tensor, dim: int, max_positions: int = 10_0
     freqs = torch.exp(torch.arange(half, dtype=torch.float32, device=levels.device) * -(math.log(max_positions) / (half - 1)))
     angles = levels.float()[:, None] * freqs[None, :]
     emb = torch.cat([torch.sin(angles), torch.cos(angles)], dim=1)
+    return nn.functional.pad(emb, (0, 1)) if dim % 2 else emb
+
+
+# The band of time_embed="fitted", in periods per unit of RSGM's level c = log(s) / 4 (net_level="log_s"). c runs from
+# -2.75 (t = 0.002) to +0.33 (t = 1); the slowest channel turns about half a period over that range, the fastest one
+# half a period over 0.1 in c (s changing by a factor of 1.5), finer than the levels that inpainting and SDS use
+# (t = 0.002 and 0.005 are 0.44 apart). The DPoser embedding of 1000 c spans 0.016 to 160 periods per unit c.
+FITTED_PERIODS = (0.15, 5.0)
+
+
+def fitted_embedding(levels: torch.Tensor, dim: int, periods: tuple = FITTED_PERIODS) -> torch.Tensor:
+    """The sinusoidal embedding [B, dim] of levels [B] with frequencies spaced geometrically from periods[0] to
+    periods[1] periods per unit level, scaled to unit norm (every sin/cos pair has norm 1)."""
+    half = dim // 2
+    lo, hi = math.log(periods[0]), math.log(periods[1])
+    freqs = 2 * math.pi * torch.exp(torch.linspace(lo, hi, half, dtype=torch.float32, device=levels.device))
+    angles = levels.float()[:, None] * freqs[None, :]
+    emb = torch.cat([torch.sin(angles), torch.cos(angles)], dim=1) / math.sqrt(half)
     return nn.functional.pad(emb, (0, 1)) if dim % 2 else emb
 
 
@@ -68,16 +87,16 @@ class TimeResNet(nn.Module):
                  dropout: float = 0.0, time_in: str = "layers", time_embed: str = "sinusoidal", residual: bool = True,
                  norm: bool = True, zero_init: bool = True, input_in: str = "first", input_embed: int = 128):
         super().__init__()
-        if time_in not in ("layers", "input") or time_embed not in ("sinusoidal", "scalar"):
-            raise ValueError(f"time_in must be 'layers' or 'input', time_embed 'sinusoidal' or 'scalar'; "
+        if time_in not in ("layers", "input") or time_embed not in ("sinusoidal", "fitted", "scalar"):
+            raise ValueError(f"time_in must be 'layers' or 'input', time_embed 'sinusoidal', 'fitted' or 'scalar'; "
                              f"got {time_in}, {time_embed}.")
         if input_in not in ("first", "layers"):
             raise ValueError(f"input_in must be 'first' or 'layers', got {input_in}.")
         self.input = nn.Sequential(nn.Linear(dim_in, input_embed), nn.SiLU()) if input_in == "layers" else None
         x_width = input_embed if input_in == "layers" else 0
         self.embed, self.time_in, self.time_embed, self.residual = embed, time_in, time_embed, residual
-        time_width = embed if time_embed == "sinusoidal" else 1
-        self.time = nn.Sequential(nn.Linear(embed, embed), nn.SiLU()) if time_embed == "sinusoidal" else None
+        time_width = 1 if time_embed == "scalar" else embed
+        self.time = None if time_embed == "scalar" else nn.Sequential(nn.Linear(embed, embed), nn.SiLU())
         per_layer = time_width if time_in == "layers" else 0
         self.first = _Layer(dim_in + (time_width if time_in == "input" else 0), width, per_layer, norm, dropout,
                             x_width)
@@ -90,7 +109,9 @@ class TimeResNet(nn.Module):
 
     def forward(self, features: torch.Tensor, level: torch.Tensor) -> torch.Tensor:
         """features [B, dim_in], level [B] (the noise level) -> [B, dim_out]."""
-        if self.time is not None:
+        if self.time_embed == "fitted":  # of c = log(s) / 4 itself, at the frequencies FITTED_PERIODS
+            temb = self.time(fitted_embedding(level, self.embed).to(features.dtype))
+        elif self.time is not None:
             temb = self.time(timestep_embedding(1000 * level, self.embed).to(features.dtype))
         else:
             temb = level[:, None].to(features.dtype)

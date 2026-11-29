@@ -1592,6 +1592,39 @@ The option stays in the code (default "first", old checkpoints unchanged). Numbe
 `~/data/experiments/factorial/responses_xin.jsonl`, the run `rsgm_posedflow_fact_RDW_xin_s10` (workstation1, its
 `history.json` on the Mac) and `~/data/experiments/denoising/cache_factorial/RSGM_fact_d2_RDW_xin`.
 
+## 25. 2026-11-29: The time of the full TimeResNet in fact_RDW (plan of a quick probe, written before the run)
+
+Question: does `fact_RDW` gain from a richer time than t as one number at the input? Section 6 switched log s, the
+sinusoidal embedding and the time in every layer on one at a time in `abl_base` (no residual) and saw nothing beyond
++-5 mm in the hybrid, but with one seed, the hybrid only, and not in the network we use. The argument for it: SDS and
+inpainting work at t = 0.002-0.05, which is 0.05 of the scale of t but half of the scale of c = log(s) / 4 (c
+from -2.75 to -1.17 of a range from -2.75 to +0.33), where s changes 500-fold. A second question is the frequencies: the DPoser
+embedding of 1000 c spans 0.016 to 160 periods per unit c, so about half of its channels either alias over the range
+of c or hardly move.
+
+Design: two cells, seed 10, c10, 30k x 4096, lr 2e-3, under `~/data/experiments/factorial`, everything else as
+`fact_RDW` (2 blocks, width 1024, dropout 0.1, residual, no LayerNorm):
+
+- `fact_RDW_time`: `net_level=log_s`, `net_time_embed=sinusoidal` (DPoser's, of 1000 c, 256 channels, shared MLP),
+  `net_time_in=layers` (a projection of it in every layer): the time of the full TimeResNet.
+- `fact_RDW_time_fit`: the same with `net_time_embed=fitted`, sinusoids of c itself at 128 frequencies spaced
+  geometrically from 0.15 to 5 periods per unit c (`score_nets.FITTED_PERIODS`): the slowest turns about half a period
+  over the range of c, the fastest half a period over 0.1 in c. Unit norm (a constant scale, as every sin/cos pair has
+  norm 1).
+
+Both have 5.81M parameters against 4.43M (the projections of the time into the five layers). Responses of
+`scripts/evaluate_factorial.py` (inpainting at the fixed point, generation with both samplers, the hybrid) and motion
+denoising (section 23.2 settings), validation only. Control: `fact_RDW` seed 10 (87.63 / 48.82 mm, APD 6.31 cm,
+FID_val 0.0327, denoising 18.66 / 30.84 mm).
+
+Rule, fixed now, the rule of section 24 for each cell against `fact_RDW`: go on (a second seed, then depth 5) if the
+inpainting mean is lower by more than 1 mm with best of 10 not worse by more than 0.5 mm and FID_val not worse by more
+than 0.003; otherwise that cell stops. If both pass, the one with the lower inpainting mean goes on. If only
+`fact_RDW_time_fit` passes, the frequencies were what stopped the time embedding. If neither passes, the time
+conditioning of `fact_RDW` stays as it is and the line is closed. Denoising, the hybrid and the validation loss are
+reported, not used for the decision. The extra 1.4M parameters are a confound only if a cell helps; the input in every
+layer (section 24, +0.7M) did not.
+
 ## Conclusions
 
 1. Residual connections or LayerNorm are what a score network on SO(3) needs for score distillation at small noise:

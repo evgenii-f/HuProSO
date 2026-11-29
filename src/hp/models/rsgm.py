@@ -292,7 +292,7 @@ class RSGM(PoseModel):
         dropout: float = 0.0,  # and its dropout;
         net_level: str = "log_s",  # its noise level: "log_s" (log of the Brownian time, / 4) or "t"
         net_time_in: str = "layers",  # the ablation switches of score_nets.TimeResNet: time_in,
-        net_time_embed: str = "sinusoidal",  # time_embed,
+        net_time_embed: str = "sinusoidal",  # time_embed ("sinusoidal" of 1000 level as DPoser's, "fitted", "scalar"),
         net_residual: bool = True,  # residual,
         net_norm: bool = True,  # norm,
         net_zero_init: bool = True,  # zero_init
@@ -311,6 +311,9 @@ class RSGM(PoseModel):
                              "the relations itself) and no condition.")
         if net_level not in ("log_s", "t"):
             raise ValueError(f"Unknown net_level '{net_level}'. Use 'log_s' or 't'.")
+        if net_time_embed == "fitted" and (net != "timeres" or net_level != "log_s"):
+            raise ValueError("net_time_embed='fitted' is made for net='timeres' with net_level='log_s' (its frequencies "
+                             "are fitted to the range of log(s) / 4).")
         if net == "timeres" and time_features:
             raise ValueError("net='timeres' embeds the noise level itself; use time_features=0.")
         if inputs not in ("local", "local+global", "local+z", "local+wigner", "local+wigner+pairs", "local+pairs"):
