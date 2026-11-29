@@ -131,8 +131,9 @@ Updated 2026-11-29 (sections 6-25). Validation numbers only; no test was run for
 - **A richer time does not help either** (section 25, a quick probe, negative): `fact_RDW` with log s, the DPoser
   sinusoidal embedding and the time in every layer is level (inpainting mean 87.52 against 87.63 mm, best of 10
   +0.19 mm). An embedding with frequencies fitted to the training range of log s breaks inpainting and Heun
-  (478.6 mm) because the samplers go below the smallest training time (t = 2e-4 against 0.002); whether fitted
-  frequencies help is still open. t as one number at the input stays.
+  (478.6 mm) because the samplers go below the smallest training time (t = 2e-4 against 0.002); with the level held
+  at the training minimum below it (section 25.1) it works and is worse (89.16 mm, +1.53). t as one number at the
+  input stays; the line of the time conditioning is closed.
 
 ## 1. The three networks
 
@@ -1677,6 +1678,22 @@ best of 10 not worse by more than 0.5 mm and FID_val Heun not worse by more than
 conditioning is closed. Confound: the clamp is part of the fitted cell only; if it passes, the control is `fact_RDW`
 evaluated with the same clamp (again no training) before anything else.
 
+Result (2026-11-29, validation, seed 10): the clamp repairs the cell, and it is worse than `fact_RDW`.
+
+| network | inpainting mean | best of 10 | APD | FID_val Heun | left leg / legs / arms / trunk (mean) |
+|---|---|---|---|---|---|
+| `fact_RDW` | 87.63 | 48.82 | 6.31 | 0.0327 | 83.7 / 107.8 / 114.5 / 44.6 |
+| `fact_RDW_time` | 87.52 | 49.01 | 6.21 | 0.0333 | 83.8 / 107.3 / 114.6 / 44.3 |
+| `fact_RDW_time_fit`, no clamp | 478.64 | 399.91 | 16.70 | 1.2274 | 631.9 / 563.5 / 359.9 / 359.2 |
+| `fact_RDW_time_fit`, clamped | 89.16 | 49.81 | 6.40 | 0.0331 | 85.8 / 109.2 / 116.2 / 45.3 |
+
+(mm, APD in cm.) With the level held at c(0.002) the inpainting mean is +1.53 mm against `fact_RDW` (the rule asked
+for -1 mm), best of 10 +0.99 mm, worse on all four occlusions; FID_val Heun +0.0004 is level. By the rule the cell
+stops, and with it the line of the time conditioning: neither DPoser's embedding nor one fitted to the range of c,
+both with log s and the time in every layer, helps `fact_RDW`. The control (`fact_RDW` with the clamp) is not
+needed, as the cell did not pass. Numbers from `~/data/experiments/factorial/responses_time_clamp.jsonl` and
+`time_clamp.log` (the same checkpoint as above, re-evaluated on workstation1 with 0d8a0e2).
+
 ## Conclusions
 
 1. Residual connections or LayerNorm are what a score network on SO(3) needs for score distillation at small noise:
@@ -1727,9 +1744,15 @@ evaluated with the same clamp (again no training) before anything else.
    `fact_RDW` (2 blocks, width 1024, 4.4M) stays the network.
 9. Neither the input nor a richer time in every layer helps `fact_RDW` (sections 24, 25). A time embedding must cover
    the range of the samplers (down to t = 2e-4), not only the training range (from t = 0.002): Heun on the EDM grid
-   and inpainting evaluate the network below it.
+   and inpainting evaluate the network below it. Held at the training minimum there, the fitted embedding works and
+   is 1.5 mm worse in inpainting (section 25.1): the time conditioning of `fact_RDW` stays t at the input.
 
 ## What it does not show
+
+- The time probes (sections 25, 25.1): one seed each. The clamp of section 25.1 holds the network at the level of
+  t = 0.002 for the last 8 of 51 Heun steps and for the small-t end of inpainting; part of the +1.5 mm may be the clamp
+  rather than the frequencies. For the fitted embedding to have passed, the clamp would have had to cost more than
+  2.5 mm, which nothing suggests.
 
 - The depth check (section 23): one seed per cell, so effects below about 1 mm in the inpainting mean are not
   resolved; inpainting at the one fixed point of section 13, so cells of different spread are compared at different
