@@ -604,6 +604,144 @@ def test_the_training_loss_on_cuda_draws_its_noise_there_with_the_cpu_distributi
     assert abs(sum(gpu) / 300 - sum(cpu) / 300) < 4 * se
 
 
+# ---- per-axis noise (joint_cov, aniso_x) ----
+
+def _cov(lams, seed=0):
+    """A covariance [3, 3] of eigenvalues lams on random principal axes."""
+    v = roma.random_rotmat(1, generator=torch.Generator().manual_seed(seed), dtype=torch.float64)[0]
+    return v @ torch.diag(torch.tensor(lams, dtype=torch.float64)) @ v.T
+
+
+def aniso_model(**kwargs):
+    torch.manual_seed(0)
+    cov = torch.stack([_cov([2.5, 0.4, 0.1], 0), _cov([1.0, 1.0, 1.0], 1)])
+    return build_model("rsgm", num_joints=2, hidden=[32, 32], joint_scale=[1.0, 1.0],
+                       joint_cov=cov.reshape(-1).tolist(), **kwargs).eval()
+
+
+def _stein(model, s_value, n=200_000, proj=None):
+    """E[score . w + div w] for x_t = exp(eps) of tangent_noise, w(R) = P vee(R - R^T) / 2 = P sin(theta) u (smooth on
+    SO(3); P = proj [3, 3] or I), div w = sum_i d/d delta_i w_i(R exp(delta)): 0 for the exact score of the
+    distribution of x_t."""
+    p = torch.eye(3, dtype=torch.float64) if proj is None else proj
+    g = torch.Generator().manual_seed(1)
+    s = torch.full((n, 2), s_value, dtype=torch.float64)
+    eps = model.tangent_noise(s, g)
+    score = model.noise_score(eps, s)
+    r = roma.rotvec_to_rotmat(eps)
+
+    def w(rot):
+        a = rot - rot.transpose(-1, -2)
+        return torch.stack([a[..., 2, 1], a[..., 0, 2], a[..., 1, 0]], -1) / 2 @ p.T
+
+    delta = torch.zeros_like(eps, requires_grad=True)
+    ww = w(r @ roma.rotvec_to_rotmat(delta))
+    div = sum(torch.autograd.grad(ww[..., i].sum(), delta, retain_graph=True)[0][..., i] for i in range(3))
+    terms = (score * w(r)).sum(-1) + div  # [n, 2]
+    return terms.mean(0), terms.std(0) / n ** 0.5, div.mean(0)
+
+
+@pytest.mark.parametrize("s_value", [0.02, 0.3, 2.0])  # the full shape, the blend, IGSO(3)
+def test_the_score_of_the_per_axis_noise_satisfies_steins_identity(s_value):
+    mean, sem, scale = _stein(aniso_model(), s_value)
+    assert (mean.abs() < 5 * sem + 1e-3 * scale.abs()).all(), (mean, sem, scale)
+
+
+def test_a_wrong_score_breaks_steins_identity():
+    m = aniso_model()
+    axis = m.joint_axes[0, :, 2].double()  # the first principal axis of joint 0 (eigenvalue 2.5)
+    m.noise_score = lambda eps, s: -eps / s[..., None]  # the isotropic Gaussian score: wrong for the shaped joint
+    mean, sem, _ = _stein(m, 0.02, n=50_000, proj=torch.outer(axis, axis))
+    assert mean[0].abs() > 10 * sem[0]
+    assert _stein(aniso_model(), 0.02, n=50_000, proj=torch.outer(axis, axis))[0][0].abs() < 5 * sem[0]
+
+
+def test_the_wrapped_normal_is_igso3_at_small_times_and_gaussian_for_a_shape():
+    from hp.models.rsgm import wrapped_normal_score
+
+    s = torch.full((1000,), 1e-3, dtype=torch.float64)
+    eye = torch.eye(3, dtype=torch.float64).expand(1000, 3, 3)
+    eps = torch.randn(1000, 3, dtype=torch.float64, generator=torch.Generator().manual_seed(0)) * s.sqrt()[:, None]
+    omega = eps.norm(dim=-1)
+    exact = igso3.d_log_density(omega, s)[:, None] * eps / omega[:, None]
+    wrapped = wrapped_normal_score(eps, s, eye, torch.ones(1000, 3, dtype=torch.float64))
+    assert ((wrapped - exact).norm(dim=-1) / exact.norm(dim=-1)).max() < 1e-2
+    axes = roma.random_rotmat(1, generator=torch.Generator().manual_seed(3), dtype=torch.float64)[0].expand(1000, 3, 3)
+    k = torch.tensor([2.5, 0.4, 0.1], dtype=torch.float64).expand(1000, 3)
+    eps = (axes @ ((k * s[:, None]).sqrt() * torch.randn(1000, 3, dtype=torch.float64))[..., None])[..., 0]
+    gauss = -(axes @ ((axes.transpose(-1, -2) @ eps[..., None])[..., 0] / (k * s[:, None]))[..., None])[..., 0]
+    gauss = gauss - 0.5 * torch.linalg.cross(eps, gauss)  # to the frame of x_t: J_r^(-1)(eps)^T = I - hat(eps) / 2 + ...
+    wrapped = wrapped_normal_score(eps, s, axes, k)
+    assert ((wrapped - gauss).norm(dim=-1) / gauss.norm(dim=-1)).max() < 1e-2
+
+
+def test_the_shape_is_full_below_s_aniso_and_isotropic_from_s_iso():
+    from hp.models.rsgm import S_ANISO, S_ISO
+
+    m = aniso_model()
+    k = m.joint_k(torch.tensor([[S_ANISO / 2, S_ANISO / 2], [S_ISO, S_ISO], [5.0, 5.0]], dtype=torch.float64))
+    lam = torch.tensor([0.1, 0.4, 2.5], dtype=torch.float64)
+    assert torch.allclose(k[0, 0], lam / lam.mean(), atol=1e-6) and torch.allclose(k[0, 1], torch.ones(3, dtype=torch.float64))
+    assert torch.allclose(k[1:], torch.ones(2, 2, 3, dtype=torch.float64))
+    v, s = torch.randn(4, 2, 3, dtype=torch.float64), torch.full((4, 2), 0.01, dtype=torch.float64)
+    m = m.double()
+    assert torch.allclose(m.shape_apply(m.shape_apply(v, s, 0.5), s, -0.5), v)
+    assert torch.allclose(m.shape_apply(m.shape_apply(v, s, 0.5), s, 0.5), m.shape_apply(v, s))
+
+
+def test_per_axis_noise_trains_and_denoises_but_has_no_likelihood():
+    from hp.models.inpainting import rsgm_inpaint
+    from hp.models.score_completion import rsgm_denoise
+
+    m = aniso_model()
+    pose = roma.random_rotmat(16 * 2, generator=torch.Generator().manual_seed(0)).reshape(16, 2, 3, 3)
+    m.train()
+    loss = m.loss(pose)
+    loss.backward()
+    assert torch.isfinite(loss) and all(torch.isfinite(p.grad).all() for p in m.parameters())
+    m.eval()
+    t = torch.full((16,), 0.05)
+    s = m.joint_s(t)
+    with torch.no_grad():
+        expected = exp_frame(pose, m.shape_apply(s[..., None] * m.score(pose, t), s))
+    assert torch.allclose(rsgm_denoise(m, pose, t), expected)
+    assert not m.has_log_prob and RSGM.has_log_prob
+    with pytest.raises(NotImplementedError):
+        m.log_prob(pose[:2])
+    with pytest.raises(NotImplementedError):
+        rsgm_inpaint(m, pose[:2], torch.tensor([True, False]), steps=2)
+    assert m.sample(3).shape == (3, 2, 3, 3)
+    with pytest.raises(ValueError, match="joint_scale"):
+        build_model("rsgm", num_joints=2, hidden=[32], joint_cov=[1.0] * 18)
+
+
+def test_joint_covariance_is_the_covariance_of_the_logs_around_the_means():
+    from hp.models.rsgm import joint_covariance, z_statistics
+
+    poses = roma.random_rotmat(300 * 2, generator=torch.Generator().manual_seed(0)).reshape(300, 2, 3, 3)
+    poses = exp_frame(poses[:1].expand(300, 2, 3, 3), 0.3 * roma.rotmat_to_rotvec(poses))  # spread around a mean
+    z_mean, _ = z_statistics(poses)
+    cov = torch.tensor(joint_covariance(poses, z_mean, chunk=70), dtype=torch.float64).reshape(2, 3, 3)
+    m = roma.rotvec_to_rotmat(torch.tensor(z_mean, dtype=torch.float64).reshape(2, 3))
+    v = roma.rotmat_to_rotvec(m.transpose(-1, -2) @ poses.double())
+    assert torch.allclose(cov, torch.stack([torch.cov(v[:, j].T) for j in range(2)]))
+
+
+
+def test_the_alpha_family_of_the_noise():
+    from hp.models.rsgm import fit_joint_scale, joint_cov_power
+
+    z_std = [0.1, 0.1, 0.1, 0.4, 0.2, 0.2]
+    assert fit_joint_scale(z_std, 0.0) == [1.0, 1.0]
+    c1, c05 = fit_joint_scale(z_std), fit_joint_scale(z_std, 0.5)
+    assert c1[0] == 1.0 and math.isclose(c05[1], math.sqrt(c1[1]))
+    cov = torch.stack([_cov([2.5, 0.4, 0.1], 0), _cov([1.0, 1.0, 1.0], 1)])
+    assert torch.allclose(torch.tensor(joint_cov_power(cov.reshape(-1).tolist())).reshape(2, 3, 3), cov.float(), atol=1e-6)
+    half = torch.tensor(joint_cov_power(cov.reshape(-1).tolist(), 0.5), dtype=torch.float64).reshape(2, 3, 3)
+    assert torch.allclose(half @ half, cov, atol=1e-10)
+    assert torch.allclose(torch.linalg.eigvalsh(half[0]), torch.tensor([0.1, 0.4, 2.5], dtype=torch.float64).sqrt())
+
+
 def test_lognormal_weighting_draws_log_s_from_the_truncated_normal():
     model = build_model("rsgm", num_joints=1, hidden=[8], weighting="lognormal", loss_log_s_mean=-4.0, loss_log_s_std=1.5)
     u = torch.rand(100_000, dtype=torch.float64, generator=torch.Generator().manual_seed(0))
@@ -621,3 +759,163 @@ def test_lognormal_weighting_draws_log_s_from_the_truncated_normal():
     assert abs(float(log_s.median()) + 4.0) < 0.05  # the median of N(-4, 1.5^2) lies well inside the range
     with pytest.raises(ValueError, match="loss_log_s_std"):
         build_model("rsgm", num_joints=1, hidden=[8], weighting="lognormal", loss_log_s_std=0.0)
+
+
+# ---- the Wigner inputs of RSGM (the harmonics themselves: tests/test_so3_harmonics.py) ----
+
+
+def test_wigner_inputs_keep_the_divergence_exact():
+    torch.manual_seed(0)
+    model = build_model("rsgm", num_joints=J19, hidden=[32], inputs="local+wigner").double()
+    assert model.net[0].in_features == (9 + 25 + 49) * J19 + 1
+    x, t = poses19(3, dtype=torch.float64), torch.rand(3, dtype=torch.float64)
+    with torch.no_grad():
+        _, divergence = model.velocity_and_divergence(x, t)
+        numeric = torch.zeros(3, dtype=torch.float64)
+        for joint in range(J19):
+            for i in range(3):
+                e = torch.zeros(3, J19, 3, dtype=torch.float64)
+                e[:, joint, i] = 1e-5
+                numeric += (model.velocity(exp_frame(x, e), t) - model.velocity(exp_frame(x, -e), t))[:, joint, i] / 2e-5
+    assert torch.allclose(divergence, numeric, atol=1e-6)
+
+
+def test_a_timeres_model_with_wigner_inputs_has_finite_losses_and_gradients():
+    torch.manual_seed(0)
+    model = build_model("rsgm", num_joints=J19, net="timeres", net_width=64, net_blocks=1, inputs="local+wigner",
+                        net_zero_init=False)  # a zero last layer would stop the gradients of the others
+    assert model.net.first.dense.in_features == (9 + 25 + 49) * J19  # the time goes to every layer
+    x = poses19(64)
+    loss = model.loss(x.reshape(64, -1))
+    loss.backward()
+    assert torch.isfinite(loss) and all(torch.isfinite(p.grad).all() for p in model.parameters())
+    assert model.net.first.dense.weight.grad[:, 9 * J19:].abs().sum() > 0  # the harmonics reach the network
+    assert torch.isfinite(model.score(x, torch.full((64,), 0.1))).all()
+
+
+def test_pair_inputs_keep_the_divergence_exact():
+    from hp.models.so3_harmonics import WIGNER_PAIRS
+
+    torch.manual_seed(0)
+    model = build_model("rsgm", num_joints=J19, hidden=[16], inputs="local+wigner+pairs").double()
+    assert model.net[0].in_features == (9 + 25 + 49) * J19 + (J19 + len(WIGNER_PAIRS)) * 83 + 1
+    x, t = poses19(2, dtype=torch.float64), torch.rand(2, dtype=torch.float64)
+    with torch.no_grad():
+        _, divergence = model.velocity_and_divergence(x, t)
+        numeric = torch.zeros(2, dtype=torch.float64)
+        for joint in range(J19):
+            for i in range(3):
+                e = torch.zeros(2, J19, 3, dtype=torch.float64)
+                e[:, joint, i] = 1e-5
+                numeric += (model.velocity(exp_frame(x, e), t) - model.velocity(exp_frame(x, -e), t))[:, joint, i] / 2e-5
+    assert torch.allclose(divergence, numeric, atol=1e-6)
+
+
+def test_the_pair_control_with_l1_is_the_rotations_of_the_joints_and_pairs():
+    """inputs="local+pairs": D^1 of G_j and of G_i^T G_k, i.e. the matrices themselves in the order y, z, x."""
+    from hp.models.rsgm import global_rotations
+    from hp.models.so3_harmonics import WIGNER_PAIRS, pair_wigner_features
+
+    x = poses19(3, dtype=torch.float64)
+    f = pair_wigner_features(global_rotations(x), (1,))
+    p = len(WIGNER_PAIRS)
+    assert f.shape == (3, (J19 + p) * 9)
+    g = global_rotations(x)
+    order = [1, 2, 0]
+    names = [j.name for j in AmassJoints4Learning]
+    a, b = names.index("LeftElbow"), names.index("RightElbow")
+    elbows = list(WIGNER_PAIRS).index(("LeftElbow", "RightElbow"))
+    joints, pairs = f[:, :J19 * 9].reshape(3, J19, 3, 3), f[:, J19 * 9:].reshape(3, p, 3, 3)
+    assert torch.allclose(joints, g[:, :, order][:, :, :, order], atol=1e-10)
+    rel = g[:, a].transpose(-1, -2) @ g[:, b]
+    assert torch.allclose(pairs[:, elbows], rel[:, order][:, :, order], atol=1e-10)
+    model = build_model("rsgm", num_joints=J19, hidden=[16], inputs="local+pairs").double()
+    assert model.net[0].in_features == 9 * J19 + (J19 + p) * 9 + 1
+    t = torch.rand(3, dtype=torch.float64)
+    with torch.no_grad():
+        _, divergence = model.velocity_and_divergence(x, t)
+        numeric = torch.zeros(3, dtype=torch.float64)
+        for joint in range(J19):
+            for i in range(3):
+                e = torch.zeros(3, J19, 3, dtype=torch.float64)
+                e[:, joint, i] = 1e-5
+                numeric += (model.velocity(exp_frame(x, e), t) - model.velocity(exp_frame(x, -e), t))[:, joint, i] / 2e-5
+    assert torch.allclose(divergence, numeric, atol=1e-6)
+    with pytest.raises(ValueError, match="inputs"):
+        build_model("rsgm", num_joints=3, inputs="local+pairs")
+
+
+# ---- the graph score network (net="mace", hp.models.graph_nets) ----
+
+def test_the_graph_has_the_tree_and_the_pairs_in_both_directions():
+    from hp.models.rsgm import PARENTS19, graph_edges
+    from hp.models.so3_harmonics import PAIR_INDEX
+
+    edges = graph_edges()
+    tree = [(p, j) for j, p in enumerate(PARENTS19) if p >= 0]
+    assert len(edges) == 2 * (len(tree) + len(PAIR_INDEX)) == len(set(edges))
+    for i, k in tree + list(PAIR_INDEX):
+        assert (i, k) in edges and (k, i) in edges
+
+
+def test_the_graph_network_sees_only_its_neighbourhood():
+    """With one layer the score of a joint depends on its own rotation and on the joints that send it an edge, not on
+    a joint two edges away (the right arm and the right hand, through the elbow); with two layers it does."""
+    torch.manual_seed(0)
+    names = [j.name for j in AmassJoints4Learning]
+    x, t = poses19(2, dtype=torch.float64), torch.full((2,), 0.1, dtype=torch.float64)
+    arm, hand = names.index("RightArm"), names.index("RightHand")
+    e = torch.zeros(2, J19, 3, dtype=torch.float64)
+    e[:, hand] = 0.3
+    moved = {}
+    for layers in (1, 2):
+        model = build_model("rsgm", num_joints=J19, net="mace", net_width=32, net_blocks=layers).double().eval()
+        with torch.no_grad():
+            moved[layers] = model.score(exp_frame(x, e), t) - model.score(x, t)
+    assert moved[1][:, arm].abs().max() < 1e-12 and moved[1][:, hand].abs().max() > 1e-6
+    assert moved[2][:, arm].abs().max() > 1e-8
+
+
+def test_the_graph_network_keeps_the_divergence_exact_and_trains():
+    torch.manual_seed(0)
+    model = build_model("rsgm", num_joints=J19, net="mace", net_width=16, net_blocks=2).double()
+    x, t = poses19(2, dtype=torch.float64), torch.rand(2, dtype=torch.float64)
+    model.eval()
+    with torch.no_grad():
+        _, divergence = model.velocity_and_divergence(x, t)
+        numeric = torch.zeros(2, dtype=torch.float64)
+        for joint in range(J19):
+            for i in range(3):
+                e = torch.zeros(2, J19, 3, dtype=torch.float64)
+                e[:, joint, i] = 1e-5
+                numeric += (model.velocity(exp_frame(x, e), t) - model.velocity(exp_frame(x, -e), t))[:, joint, i] / 2e-5
+    assert torch.allclose(divergence, numeric, atol=1e-6)
+    model.train()
+    loss = model.loss(poses19(32, dtype=torch.float64).reshape(32, -1))
+    loss.backward()
+    assert torch.isfinite(loss) and all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
+    with pytest.raises(ValueError, match="mace"):
+        build_model("rsgm", num_joints=J19, net="mace", inputs="local+pairs")
+
+
+def test_the_global_node_lets_a_joint_see_the_whole_pose_in_one_layer():
+    torch.manual_seed(0)
+    names = [j.name for j in AmassJoints4Learning]
+    x, t = poses19(2, dtype=torch.float64), torch.full((2,), 0.1, dtype=torch.float64)
+    foot, hand = names.index("LeftFoot"), names.index("RightHand")
+    e = torch.zeros(2, J19, 3, dtype=torch.float64)
+    e[:, hand] = 0.3
+    model = build_model("rsgm", num_joints=J19, net="mace", net_width=32, net_blocks=1, net_global=True).double().eval()
+    with torch.no_grad():
+        moved = model.score(exp_frame(x, e), t) - model.score(x, t)
+    assert moved[:, foot].abs().max() > 1e-6  # 9 edges apart, one layer
+    x2 = poses19(2, seed=1, dtype=torch.float64)
+    with torch.no_grad():
+        _, divergence = model.velocity_and_divergence(x2, t)
+        numeric = torch.zeros(2, dtype=torch.float64)
+        for joint in range(J19):
+            for i in range(3):
+                d = torch.zeros(2, J19, 3, dtype=torch.float64)
+                d[:, joint, i] = 1e-5
+                numeric += (model.velocity(exp_frame(x2, d), t) - model.velocity(exp_frame(x2, -d), t))[:, joint, i] / 2e-5
+    assert torch.allclose(divergence, numeric, atol=1e-6)

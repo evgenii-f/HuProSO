@@ -35,7 +35,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from hp.evaluation.data import load_reference  # noqa: E402
 from hp.models.io import load_model  # noqa: E402
-from hp.models.rsgm import fit_joint_scale, z_statistics  # noqa: E402
+from hp.models.rsgm import fit_joint_scale, joint_cov_power, joint_covariance, z_statistics  # noqa: E402
 from hp.training import cli  # noqa: E402
 from hp.training.config import load_config  # noqa: E402
 
@@ -147,6 +147,98 @@ CONFIGS["dposer_like_z"] = CONFIGS["dposer_like"] + Z_INPUT
 # noise only. For the full data, as dposer_like: --rotations ~/data/AMASS_rotations_posedflow --run-root ~/data/experiments/full
 CONFIGS["dposer_like_aniso"] = list(CONFIGS["dposer_like"])
 ANISO.add("dposer_like_aniso")
+# The full 2^5 factorial of section 13 of docs/experiments/2026-11-14_score_network_architectures.md: abl_base with
+# residual (R), LayerNorm (N), per-joint noise (A), dropout 0.1 (D) and width 1024 (W) each on or off. The name of a
+# cell is fact_ followed by the letters that are on, e.g. fact_NA (fact_0: all off, = abl_base). All of them
+# train with the batches sliced on the device.
+FACTORS = {"R": ["model.args.net_residual=true"], "N": ["model.args.net_norm=true"], "A": [],
+           "D": ["model.args.dropout=0.1"], "W": ["model.args.net_width=1024"]}
+for bits in range(2 ** len(FACTORS)):
+    on = [f for i, f in enumerate(FACTORS) if bits >> i & 1]
+    name = "fact_" + ("".join(on) or "0")
+    CONFIGS[name] = ABL_BASE + [o for f in on for o in FACTORS[f]] + ["train.data_on_device=true"]
+    if "A" in on:
+        ANISO.add(name)
+FACTORIAL = [c for c in CONFIGS if c.startswith("fact_")]
+# Depth: do the effects of the factorial hold in a deeper network? Cells of the factorial with 5 blocks (11 layers)
+# instead of 2, everything else as the cell (lr 2e-3 of abl_base): with residual at both widths (R, RD, RN, RA, RAD
+# and the same with W), and the control without residual DW, whose pair is RDW. The depth-2 twin of every cell is the
+# cell of the same letters above. Run under their own root (~/data/experiments/factorial_depth).
+DEPTH5 = ["R", "RD", "RN", "RA", "RAD", "RW", "RDW", "RNW", "RAW", "RADW", "DW"]
+# Second round: the cells with LayerNorm that complete the 2^4 of N, A, D, W with residual on.
+DEPTH5 += ["RND", "RNDW", "RNAD", "RNADW", "RNA", "RNAW"]
+for cell in DEPTH5:
+    CONFIGS[f"fact_d5_{cell}"] = CONFIGS[f"fact_{cell}"] + ["model.args.net_blocks=5"]
+    if "A" in cell:
+        ANISO.add(f"fact_d5_{cell}")
+# The control without residual at lr 1e-3: did DW fail at depth 5 by its learning rate or by its structure?
+CONFIGS["fact_d5_DW_lr0001"] = CONFIGS["fact_d5_DW"] + ["train.lr=1e-3"]
+# Outside the design: fact_NA with the small noise of the wide joints trained (section 13). With joint_scale the
+# smallest training noise of joint j is c_j s(loss_t_min), sqrt(c_j) times wider in angle than without it (1.4 deg for
+# the knees). tmin: loss_t_min = 2.2e-4, where max_j c_j s(t) equals s(0.002) of the isotropic networks; lik: the
+# likelihood weighting (more training at small t); tmin_lik: both.
+CONFIGS["fact_NA_tmin"] = CONFIGS["fact_NA"] + ["model.args.loss_t_min=2.2e-4"]
+CONFIGS["fact_NA_lik"] = CONFIGS["fact_NA"] + ["model.args.weighting=likelihood"]
+CONFIGS["fact_NA_tmin_lik"] = CONFIGS["fact_NA"] + ["model.args.loss_t_min=2.2e-4", "model.args.weighting=likelihood"]
+ANISO.update({"fact_NA_tmin", "fact_NA_lik", "fact_NA_tmin_lik"})
+# Per-axis noise (joint_cov, aniso_x, hp.models.rsgm): the noise of every joint shaped by the covariance of
+# log(M_j^T x_j) on its principal axes at small noise, as DPoser's z-scoring of each coordinate; with fact_NA
+# (fact_NA: per-joint noise and LayerNorm, the factorial cell of abl_norm_aniso, the best hybrid of section 10) the
+# pair fact_NA / fact_NA_x differs by the shape of the noise within the joints only. The configs in ANISO_X get
+# model.args.joint_cov from the statistics (fitted_z_statistics, key z_cov).
+CONFIGS["fact_NA_x"] = list(CONFIGS["fact_NA"])
+ANISO.add("fact_NA_x")
+ANISO_X = {"fact_NA_x"}
+# The alpha study: the noise of fact_NA_x with c_j ~ sigma_j^(2 alpha) and the eigenvalue ratios within a joint
+# lambda^alpha (fit_joint_scale, joint_cov_power). alpha = 1 is fact_NA_x (the same signal-to-noise ratio everywhere),
+# alpha = 0 the isotropic noise (fact_N, with IGSO(3) instead of the wrapped normal at small noise); 0.5 is where the
+# denoising loss itself would put the noise (a Gaussian estimate), 1.5 further toward anisotropy.
+ALPHA = {"fact_NA_x_a05": 0.5, "fact_NA_x_a15": 1.5}
+for name in ALPHA:
+    CONFIGS[name] = list(CONFIGS["fact_NA_x"])
+ANISO.update(ALPHA)
+ANISO_X.update(ALPHA)
+# Is the network the remainder of the gap to DPoser at equal noise (section 16)? The noise of fact_NA_x with a wide
+# residual network: residual and dropout 0.1 as fact_RADW (the best hybrid of the factorial; without LayerNorm, which
+# with residual was worse than their sum), 1536 x 3 blocks (7 layers, 14.5M parameters), lr 1e-3 as the wide residual
+# configs. Meant for the full data: --rotations ~/data/AMASS_rotations_posedflow --run-root ~/data/experiments/full
+CONFIGS["wide_RAD_x"] = ABL_BASE + ["model.args.net_residual=true", "model.args.dropout=0.1",
+                                    "model.args.net_width=1536", "model.args.net_blocks=3", "train.lr=1e-3",
+                                    "train.data_on_device=true"]
+ANISO.add("wide_RAD_x")
+ANISO_X.add("wide_RAD_x")
+# and with the Wigner D-matrices D^2, D^3 of the joints next to the matrices (inputs="local+wigner", 1577 inputs
+# instead of 171): the pair wide_RAD_x / wide_RAD_x_wigner differs by the input only. On c10, as the control of
+# section 17 of the score report (the full data did not change that network).
+CONFIGS["wide_RAD_x_wigner"] = CONFIGS["wide_RAD_x"] + ["model.args.inputs=local+wigner"]
+ANISO.add("wide_RAD_x_wigner")
+ANISO_X.add("wide_RAD_x_wigner")
+# and with the two-body terms: the contracted products of the harmonics of the joints with the root and of the pairs
+# of left and right and of siblings (inputs="local+wigner+pairs", 4067 inputs). The pair wide_RAD_x_wigner /
+# wide_RAD_x_wigner_pairs differs by the pairs only. On the full data: the one-body harmonics overfit on c10.
+CONFIGS["wide_RAD_x_wigner_pairs"] = CONFIGS["wide_RAD_x"] + ["model.args.inputs=local+wigner+pairs"]
+ANISO.add("wide_RAD_x_wigner_pairs")
+ANISO_X.add("wide_RAD_x_wigner_pairs")
+# the control of the pairs with l = 1 only: the rotations G_j and G_i^T G_k of the same joints and pairs, without
+# the higher harmonics (inputs="local+pairs", 441 inputs). The pair wide_RAD_x / wide_RAD_x_pairs_l1 differs by the
+# relations of the joints only. On the full data.
+CONFIGS["wide_RAD_x_pairs_l1"] = CONFIGS["wide_RAD_x"] + ["model.args.inputs=local+pairs"]
+ANISO.add("wide_RAD_x_pairs_l1")
+ANISO_X.add("wide_RAD_x_pairs_l1")
+# The graph score network (net="mace", hp.models.graph_nets, docs/mace_lite_plan.md) with the noise and budget of
+# wide_RAD_x: the joints as nodes, the tree and the pairs of local+pairs as edges with their relative rotations,
+# 256 channels, 3 layers, dropout 0.1 (2.2M parameters). On the full data.
+CONFIGS["mace_x"] = ABL_BASE + ["model.args.net=mace", "model.args.net_width=256", "model.args.net_blocks=3",
+                                "model.args.dropout=0.1", "train.lr=1e-3", "train.data_on_device=true"]
+ANISO.add("mace_x")
+ANISO_X.add("mace_x")
+# and with a virtual node connected to every joint (net_global): every joint sees the whole pose in one layer instead
+# of one edge per layer (mace_x failed in completion, worst where the hidden joints are far from the visible ones)
+CONFIGS["mace_g_x"] = CONFIGS["mace_x"] + ["model.args.net_global=true"]
+ANISO.add("mace_g_x")
+ANISO_X.add("mace_g_x")
+# fact_RDW one step further along width, the strongest factor of the factorial for inpainting
+CONFIGS["fact_RDW_w2048"] = CONFIGS["fact_RDW"] + ["model.args.net_width=2048"]
 # The data-weighting study (explore/evaluation/data_weighting/rarity.py): the network of fact_RDW of the factorial
 # (abl_base with residual, dropout 0.1 and width 1024, data on the device), the poses drawn in proportion to their
 # rarity, softly (ESS 0.7 N) or strongly (ESS 0.4 N); the uniform baseline is fact_RDW_s10 of the factorial.
@@ -190,10 +282,13 @@ def fitted_z_statistics(rotations: str, split: str, run_root: str, frames: int) 
     now (and written there) when the file is missing or of other data."""
     path = Path(run_root).expanduser() / "rsgm_z_statistics.json"
     stats = json.loads(path.read_text()) if path.is_file() else None
-    if stats is None or (stats["rotations"], stats["split"], stats["poses"]) != (rotations, split, frames):
+    if stats is None or (stats["rotations"], stats["split"], stats["poses"]) != (rotations, split, frames) \
+            or "z_cov" not in stats:
         train = load_reference("train", rotations, split)
-        mean, std = z_statistics(train)
-        stats = {"rotations": rotations, "split": split, "poses": len(train), "z_mean": mean, "z_std": std}
+        if stats is None or (stats["rotations"], stats["split"], stats["poses"]) != (rotations, split, frames):
+            mean, std = z_statistics(train)
+            stats = {"rotations": rotations, "split": split, "poses": len(train), "z_mean": mean, "z_std": std}
+        stats["z_cov"] = joint_covariance(train, stats["z_mean"])  # added to a file from before it
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(stats, indent=1))
         print(f"z statistics fitted on {len(train):,} training poses, written to {path}", flush=True)
@@ -225,6 +320,9 @@ def quick_check(run: Path, device: str, rotations: str, split: str, n: int, seed
     orthogonality = (samples.transpose(-1, -2) @ samples - torch.eye(3, dtype=torch.float64)).abs().max()
     valid = load_reference("valid", rotations, split)
     poses = valid[torch.randperm(len(valid), generator=torch.Generator().manual_seed(seed))[:n]]
+    if not model.has_log_prob:  # per-axis noise (joint_cov): no exact likelihood
+        print(f"  check: max |R^T R - I| = {orthogonality:.1e} (no likelihood: the model has none)", flush=True)
+        return
     with torch.no_grad():
         ll = torch.cat([model.log_prob(poses[i:i + 250].to(model.device)).cpu() for i in range(0, len(poses), 250)])
     print(f"  check: max |R^T R - I| = {orthogonality:.1e}, valid log-likelihood {ll.mean():.2f} +- "
@@ -264,7 +362,10 @@ def main() -> int:
             argv += [f"model.args.z_mean={json.dumps(stats['z_mean'])}", f"model.args.z_std={json.dumps(stats['z_std'])}"]
         if config in ANISO:
             stats = fitted_z_statistics(rotations, split, args.run_root, frames)
-            argv += [f"model.args.joint_scale={json.dumps(fit_joint_scale(stats['z_std']))}"]
+            alpha = ALPHA.get(config, 1.0)
+            argv += [f"model.args.joint_scale={json.dumps(fit_joint_scale(stats['z_std'], alpha))}"]
+            if config in ANISO_X:
+                argv += [f"model.args.joint_cov={json.dumps(joint_cov_power(stats['z_cov'], alpha))}"]
         runs = runs_of(Path(args.run_root).expanduser() / name)
         done = [r for r in runs if finished(r)]
         stopped = [r for r in runs if resumable(r)]
@@ -277,7 +378,9 @@ def main() -> int:
         cfg = load_config(argv)
         t = cfg.train
         args_ = cfg.model.args
-        net = (f"timeres {args_.net_width} x {args_.net_blocks} blocks" if args_.get("net", "mlp") == "timeres"
+        kind = args_.get("net", "mlp")
+        net = (f"timeres {args_.net_width} x {args_.net_blocks} blocks" if kind == "timeres"
+               else f"graph {args_.net_width} channels x {args_.net_blocks} layers" if kind == "mace"
                else f"hidden {list(args_.hidden)}")
         plan = (f"{net}, weighting {args_.weighting}, lr {t.lr}, {t.max_iterations:,} steps x batch {t.batch_size} = "
                 f"{t.max_iterations * t.batch_size / frames:.1f} epochs")
@@ -287,7 +390,8 @@ def main() -> int:
             plan = f"resuming {stopped[-1]}; " + plan
         if args.dry_run:
             shown = [a.split("=")[0] + "=[...]" if a.startswith(("model.args.z_mean=", "model.args.z_std=",
-                                                                  "model.args.joint_scale=")) else a for a in argv]
+                                                                  "model.args.joint_scale=", "model.args.joint_cov="))
+                     else a for a in argv]
             print(f"{head}: {plan}\n  would run scripts/train_model.py {' '.join(shown)}", flush=True)
             continue
         print(f"\n{head}: {plan}; started {time.strftime('%H:%M')}, {minutes(time.perf_counter() - started)} into the script",

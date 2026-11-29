@@ -41,6 +41,20 @@ network still gets the one time t. c is normalized to min c_j = 1, so that at t 
 to uniform as in the isotropic model. s_j stops at S_CAP (beta_j = 0 from there on): IGSO(3) of time 20 is uniform to
 about exp(-20), and the numerics of the heat kernel fail far above it (c_j s(1) reaches about 160 for the knees).
 
+Per-joint, per-axis noise (`joint_cov`, aniso_x; needs joint_scale): within a joint the spread is far from isotropic
+(the knee bends about one axis: 89% of the variance of log(M_j^T x_j) on its first principal axis), and DPoser's
+z-scoring of each coordinate gives its noise that shape. With joint_cov (the covariance of log(M_j^T x_j), J x 3 x 3)
+the noise of joint j at Brownian time s_j is x0 exp(eps), eps ~ N(0, s_j K_j(s_j)) in the frame of x0: K_j has the
+principal axes V_j of the covariance and the eigenvalues k = 1 + w (lambda - 1), lambda its eigenvalues over their mean
+(so tr K = 3 and c_j keeps its meaning), w = 1 for s_j <= S_ANISO and 0 for s_j >= S_ISO, log-linear in between.
+Below S_ISO this is the wrapped normal (the push-forward of the Gaussian by exp); its score, the target of the loss, is
+taken by autograd from its density, a sum over the preimages of exp (wrapped_normal_score). Above S_ISO the noise is
+the exact IGSO(3) of time s_j as without joint_cov (the wrapped normal of a large variance is singular at the
+identity). The network outputs the scaled score in whitened coordinates: score = K^(-1/2) out / std_j. These kernels
+are not the transitions of one SDE, so the samplers (the reverse SDE and the ODE with beta_j K_j) are approximate and
+there is no exact likelihood (has_log_prob is False); the loss, the one-step denoising x_t exp(s_j K_j score) and
+DPoser's optimization (score distillation) are what it is for.
+
 Inputs of the score network. The rotations of a pose are relative to the parent joints, so the orientation of a
 hand is a product along the chain root-spine-shoulder-arm-elbow-hand, which a plain MLP has to learn to multiply.
 inputs = "local+global" also gives it these products (the forward kinematics along the SMPL tree, no root rotation),
@@ -52,6 +66,23 @@ sigma_j the std of each of the 3 coordinates of log(M_j^T x_j) (z_statistics; th
 vectors of M_j, and z_std, kept as buffers). Joints of small spread (the wrists, the spine) move their 9 matrix numbers
 little and their z by about 1. The matrices stay in the input: near angle pi from M_j the log jumps (large t), they
 do not. A function of x only, like "local+global".
+inputs = "local+wigner" gives it, next to the matrices, the Wigner D-matrices D^l(x_j) of every joint for l in
+WIGNER_DEGREES (2 and 3: 25 + 49 numbers per joint; the matrix itself is D^1 in the real basis): the harmonics of
+SO(3) of higher frequency, as Fourier features of the input, which a plain MLP finds hard to build from the 9 matrix
+numbers (its bias towards low frequencies), while the score at small noise changes fast. They are taken in the real
+basis of the orthonormal real spherical harmonics, D^l(R) = Y_l(R p) Y_l(p)^+ on fixed points p of the sphere
+(hp.models.so3_harmonics.wigner_d): exact, polynomials of degree l in the entries of R, orthogonal, and
+D^l(R1 R2) = D^l(R1) D^l(R2).
+inputs = "local+wigner+pairs" adds to those the products of the harmonics of joints that are not neighbours in the
+tree, contracted as in the two-body terms of the atomic cluster expansion: D^l(G_i^T G_k) = D^l(G_i)^T D^l(G_k), the
+sum over m of the products of the harmonics of the two joints, for l = 1, 2, 3, with G the rotations relative to the
+root (global_rotations): for every joint with the root (D^l(G_j), the contractions along its chain) and for the pairs
+of WIGNER_PAIRS (left and right, siblings), (19 + 11) x 83 numbers more. For a parent and its child the relative
+rotation is x_j itself, already in the input.
+inputs = "local+pairs" is its control with l = 1 only (D^1 is the rotation matrix itself): the matrices G_j and
+G_i^T G_k of the same joints and pairs, (19 + 11) x 9 numbers more, the relations of the joints without the higher
+harmonics.
+A function of x only, like "local+global".
 """
 import math
 from typing import Optional, Sequence
@@ -63,7 +94,9 @@ from torch.func import jacfwd, vmap
 
 from hp.data.amass_cfg import AmassJoints4Learning
 from hp.models import conditioning, igso3
+from hp.models.graph_nets import GraphScoreNet
 from hp.models.score_nets import TimeResNet
+from hp.models.so3_harmonics import PAIR_INDEX, WIGNER_PAIRS, pair_wigner_features, wigner_features
 from hp.models.base import PoseModel
 from hp.models.conditioning import move  # noqa: F401  (also imported from here by other models)
 from hp.models.registry import register_model
@@ -76,6 +109,8 @@ class Sin(nn.Module):
 
 ACTIVATIONS = {"sin": Sin, "silu": nn.SiLU, "relu": nn.ReLU}
 S_CAP = 20.0  # the largest Brownian time of a joint with joint_scale (see the module doc)
+S_ANISO, S_ISO = 0.05, 1.0  # joint_cov: the full shape of K_j below S_ANISO, IGSO(3) from S_ISO on (module doc)
+IMAGES = 3  # the preimages of exp on each side in the density of the wrapped normal
 SAMPLERS = {"euler_maruyama": 1, "euler": 1, "heun": 2}  # and the network calls of a step
 
 
@@ -111,6 +146,20 @@ def global_rotations(x: torch.Tensor) -> torch.Tensor:
     return torch.stack(out, dim=-3)
 
 
+def graph_edges() -> list:
+    """The directed edges (target, source) of net="mace": the kinematic tree among the 19 joints (PARENTS19; the
+    joints whose parent is the root have no edge to it) and the pairs of WIGNER_PAIRS (left and right, siblings),
+    each in both directions."""
+    pairs = [(p, j) for j, p in enumerate(PARENTS19) if p >= 0] + list(PAIR_INDEX)
+    return [e for i, k in pairs for e in ((i, k), (k, i))]
+
+
+# the harmonics of SO(3) (hp.models.so3_harmonics): the degrees of the inputs "local+wigner" (D^l(x_j) next to the
+# matrices, D^1) and of the pairs of "local+wigner+pairs"
+WIGNER_DEGREES = (2, 3)
+PAIR_DEGREES = (1, 2, 3)
+
+
 @torch.no_grad()
 def z_statistics(poses: torch.Tensor, iterations: int = 50, chunk: int = 1_000_000):
     """(z_mean, z_std) [3J] of inputs="local+z" from training poses [N, J, 3, 3], as lists for the model's arguments:
@@ -139,11 +188,63 @@ def z_statistics(poses: torch.Tensor, iterations: int = 50, chunk: int = 1_000_0
     return roma.rotmat_to_rotvec(m).reshape(-1).tolist(), std.reshape(-1).tolist()
 
 
-def fit_joint_scale(z_std) -> list:
-    """joint_scale c [J] from the per-coordinate std [3J] of z_statistics: c_j = sigma_j^2 / min_k sigma_k^2, sigma_j
-    the RMS of the three stds of joint j (the RMS angle of the joint around its mean)."""
+def joint_covariance(poses: torch.Tensor, z_mean, chunk: int = 500_000) -> list:
+    """The covariance (N - 1) [J * 9] of log(M_j^T x_j) of every joint over training poses [N, J, 3, 3], M_j the rotation
+    vectors z_mean [3J] of z_statistics (the Karcher means): the argument joint_cov of RSGM (aniso_x)."""
+    m = roma.rotvec_to_rotmat(torch.as_tensor(z_mean, dtype=torch.float64).reshape(-1, 3))
+    n, joints = len(poses), m.shape[0]
+    first = torch.zeros(joints, 3, dtype=torch.float64)
+    second = torch.zeros(joints, 3, 3, dtype=torch.float64)
+    for i in range(0, n, chunk):
+        v = roma.rotmat_to_rotvec(m.transpose(-1, -2) @ poses[i:i + chunk].double())
+        first += v.sum(0)
+        second += torch.einsum("nja,njb->jab", v, v)
+    mean = first / n
+    return ((second - n * mean[:, :, None] * mean[:, None, :]) / (n - 1)).reshape(-1).tolist()
+
+
+def wrapped_normal_score(eps: torch.Tensor, s: torch.Tensor, axes: torch.Tensor, k: torch.Tensor,
+                         images: int = IMAGES) -> torch.Tensor:
+    """The score [..., 3] (coordinates in the frame of x_t) of the wrapped normal at x_t = x0 exp(eps): the density of
+    exp(e), e ~ N(0, s V diag(k) V^T) (s [...], the axes V [..., 3, 3] as columns, k [..., 3]), with respect to the
+    Haar measure, sum over the preimages e_m = u (theta + 2 pi m) of exp of N(e_m) / J(e_m), J(e) = 4 sin^2(theta / 2)
+    / |e|^2, theta and u the angle and axis of x_t relative to x0. In float64; the gradient d/d delta of the log density
+    at x_t exp(delta), by autograd."""
+    with torch.enable_grad():
+        delta = torch.zeros_like(eps, requires_grad=True)
+        v = log_rotations(roma.rotvec_to_rotmat(eps) @ roma.rotvec_to_rotmat(delta))
+        theta = v.norm(dim=-1).clamp_min(1e-9)
+        u = v / theta[..., None]
+        var = s[..., None] * k
+        terms = []
+        for m in range(-images, images + 1):
+            phi = theta + 2 * math.pi * m
+            y = (axes.transpose(-1, -2) @ (u * phi[..., None])[..., None])[..., 0]  # coordinates on the principal axes
+            if m == 0:  # J -> 1 at theta -> 0: 2 log sinc
+                log_j = 2 * torch.log(torch.sinc(theta / (2 * math.pi)))
+            else:
+                log_j = torch.log(4 * torch.sin(theta / 2) ** 2) - torch.log(phi ** 2)
+            terms.append(-0.5 * (y ** 2 / var).sum(-1) - log_j)
+        log_p = torch.logsumexp(torch.stack(terms), dim=0)
+        (grad,) = torch.autograd.grad(log_p.sum(), delta)
+    return grad
+
+
+def fit_joint_scale(z_std, alpha: float = 1.0) -> list:
+    """joint_scale c [J] from the per-coordinate std [3J] of z_statistics: c_j = (sigma_j^2 / min_k sigma_k^2)^alpha,
+    sigma_j the RMS of the three stds of joint j (the RMS angle of the joint around its mean). alpha = 1: every joint at
+    the same signal-to-noise ratio (as DPoser's z-scoring); 0: isotropic; in between or beyond: the family of the
+    alpha study (scripts/train_rsgm_posedflow.py, ALPHA)."""
     sigma2 = torch.as_tensor(z_std, dtype=torch.float64).reshape(-1, 3).pow(2).mean(-1)
-    return (sigma2 / sigma2.min()).tolist()
+    return ((sigma2 / sigma2.min()) ** alpha).tolist()
+
+
+def joint_cov_power(joint_cov, alpha: float = 1.0) -> list:
+    """The covariances [J * 9] raised to the power alpha (the same axes, the eigenvalues to the power alpha): the shape
+    of the per-axis noise (joint_cov) of the alpha study, with the eigenvalue ratios lambda^alpha."""
+    cov = torch.as_tensor(joint_cov, dtype=torch.float64).reshape(-1, 3, 3)
+    lam, vec = torch.linalg.eigh(0.5 * (cov + cov.transpose(-1, -2)))
+    return (vec @ torch.diag_embed(lam ** alpha) @ vec.transpose(-1, -2)).reshape(-1).tolist()
 
 
 @register_model("rsgm")
@@ -183,7 +284,8 @@ class RSGM(PoseModel):
         z_mean: Optional[Sequence[float]] = None,  # of inputs="local+z": the rotation vectors of the means M_j [3J],
         z_std: Optional[Sequence[float]] = None,  # and the std of log(M_j^T x_j) [3J] (z_statistics)
         time_features: int = 0,  # sin and cos of t at this many frequencies, next to t itself; 0: t alone
-        net: str = "mlp",  # "mlp": Linear-activation layers of `hidden`, t at the input; "timeres": score_nets.TimeResNet
+        net: str = "mlp",  # "mlp": Linear-activation layers of `hidden`, t at the input; "timeres": score_nets.TimeResNet;
+        # "mace": graph_nets.GraphScoreNet on the joints and graph_edges() (its channels net_width, layers net_blocks)
         net_width: int = 1024,  # of net="timeres": the width,
         net_blocks: int = 2,  # its residual blocks (of two layers),
         net_embed: int = 256,  # the size of its embedding of the noise level,
@@ -194,22 +296,28 @@ class RSGM(PoseModel):
         net_residual: bool = True,  # residual,
         net_norm: bool = True,  # norm,
         net_zero_init: bool = True,  # zero_init
+        net_global: bool = False,  # of net="mace": a virtual node connected to every joint (graph_nets)
         joint_scale: Optional[Sequence[float]] = None,  # c [J]: the Brownian time c_j s(t) per joint (module doc)
+        joint_cov: Optional[Sequence[float]] = None,  # [J * 9]: the noise of each joint shaped by it (aniso_x, module doc)
     ):
         if representation != "matrix":
             raise ValueError("RSGM works on rotation matrices directly; use representation='matrix'.")
-        if net not in ("mlp", "timeres"):
-            raise ValueError(f"Unknown net '{net}'. Use 'mlp' or 'timeres'.")
+        if net not in ("mlp", "timeres", "mace"):
+            raise ValueError(f"Unknown net '{net}'. Use 'mlp', 'timeres' or 'mace'.")
+        if net == "mace" and (num_joints != len(PARENTS19) or inputs != "local" or cond_dim or condition):
+            raise ValueError("net='mace' needs the 19 joints of AmassJoints4Learning, inputs='local' (the graph takes "
+                             "the relations itself) and no condition.")
         if net_level not in ("log_s", "t"):
             raise ValueError(f"Unknown net_level '{net_level}'. Use 'log_s' or 't'.")
         if net == "timeres" and time_features:
             raise ValueError("net='timeres' embeds the noise level itself; use time_features=0.")
-        if inputs not in ("local", "local+global", "local+z"):
-            raise ValueError(f"Unknown inputs '{inputs}'. Use 'local', 'local+global' or 'local+z'.")
+        if inputs not in ("local", "local+global", "local+z", "local+wigner", "local+wigner+pairs", "local+pairs"):
+            raise ValueError(f"Unknown inputs '{inputs}'. Use 'local', 'local+global', 'local+z', 'local+wigner', "
+                             f"'local+wigner+pairs' or 'local+pairs'.")
         if (inputs == "local+z") != (z_mean is not None and z_std is not None):
             raise ValueError("inputs='local+z' needs z_mean and z_std (z_statistics of the training poses), and only it.")
-        if inputs == "local+global" and num_joints != len(PARENTS19):
-            raise ValueError(f"inputs='local+global' needs the {len(PARENTS19)} joints of AmassJoints4Learning, got {num_joints}.")
+        if inputs in ("local+global", "local+wigner+pairs", "local+pairs") and num_joints != len(PARENTS19):
+            raise ValueError(f"inputs='{inputs}' needs the {len(PARENTS19)} joints of AmassJoints4Learning, got {num_joints}.")
         cond_dim = conditioning.resolve(condition, cond_dim, cond_mask)
         super().__init__(num_joints, "matrix", cond_dim)
         self.condition, self.cond_mask = condition, cond_mask
@@ -235,8 +343,16 @@ class RSGM(PoseModel):
             self.register_buffer("z_rot", roma.rotvec_to_rotmat(z_mean.reshape(num_joints, 3)))
             self.register_buffer("z_std", z_std.reshape(num_joints, 3))
         rotations = 9 * num_joints * (2 if inputs == "local+global" else 1) + (3 * num_joints if inputs == "local+z" else 0)
+        if inputs in ("local+wigner", "local+wigner+pairs"):
+            rotations += num_joints * sum((2 * l + 1) ** 2 for l in WIGNER_DEGREES)
+        if inputs == "local+wigner+pairs":
+            rotations += (num_joints + len(WIGNER_PAIRS)) * sum((2 * l + 1) ** 2 for l in PAIR_DEGREES)
+        if inputs == "local+pairs":
+            rotations += (num_joints + len(WIGNER_PAIRS)) * 9
         self.net_kind, self.net_level = net, net_level
-        if net == "timeres":
+        if net == "mace":
+            self.net = GraphScoreNet(num_joints, graph_edges(), net_width, net_blocks, dropout, global_node=net_global)
+        elif net == "timeres":
             self.net = TimeResNet(rotations + (cond_features if cond_dim else 0), 3 * num_joints, net_width, net_blocks,
                                   net_embed, dropout, net_time_in, net_time_embed, net_residual, net_norm,
                                   net_zero_init)
@@ -254,6 +370,20 @@ class RSGM(PoseModel):
                 raise ValueError(f"joint_scale must have {num_joints} positive entries, got {c.tolist()}.")
             c = c.float()
         self.register_buffer("joint_scale", c)
+        axes = shape = None  # joint_cov: buffers of the principal axes [J, 3, 3] and the eigenvalues over their mean [J, 3]
+        if joint_cov is not None:
+            if joint_scale is None:
+                raise ValueError("joint_cov needs joint_scale (its eigenvalues give the shape, c_j the size).")
+            cov = torch.as_tensor(joint_cov, dtype=torch.float64).reshape(-1, 3, 3)
+            if cov.shape[0] != num_joints:
+                raise ValueError(f"joint_cov must have {9 * num_joints} entries (3 x 3 per joint), got {cov.numel()}.")
+            lam, vec = torch.linalg.eigh(0.5 * (cov + cov.transpose(-1, -2)))
+            if not (lam > 0).all():
+                raise ValueError("joint_cov must be positive definite.")
+            axes, shape = vec.float(), (lam / lam.mean(-1, keepdim=True)).float()
+            self.has_log_prob = False  # this instance: the kernels are not the transitions of one SDE (module doc)
+        self.register_buffer("joint_axes", axes)
+        self.register_buffer("joint_shape", shape)
         c_lo, c_hi = (1.0, 1.0) if joint_scale is None else (float(c.min()), float(c.max()))
         s_lo, s_hi = c_lo * self.s(torch.tensor(min(eps, loss_t_min))), c_hi * self.s(torch.tensor(1.0))
         s_hi = s_hi if joint_scale is None else min(s_hi, torch.tensor(S_CAP))
@@ -298,6 +428,45 @@ class RSGM(PoseModel):
         if c is None:
             return b.expand(-1, self.num_joints)
         return torch.where(self.s(t)[:, None] * c < S_CAP, b * c, torch.zeros_like(b * c))
+
+    def joint_k(self, s: torch.Tensor) -> torch.Tensor:
+        """The eigenvalues k [B, J, 3] of the shape K_j(s_j) of the noise at the Brownian times s [B, J] (joint_cov)."""
+        w = ((math.log(S_ISO) - torch.log(s)) / math.log(S_ISO / S_ANISO)).clamp(0, 1)
+        return 1 + w[..., None] * (self.joint_shape.to(s.device).to(s.dtype) - 1)
+
+    def shape_apply(self, v: torch.Tensor, s: torch.Tensor, power: float = 1.0) -> torch.Tensor:
+        """K_j(s_j)^power v for tangent coordinates v [B, J, 3] and Brownian times s [B, J]; v itself without
+        joint_cov."""
+        if self.joint_axes is None:
+            return v
+        axes = self.joint_axes.to(v.device).to(v.dtype)
+        y = torch.einsum("jca,bjc->bja", axes, v)
+        return torch.einsum("jca,bja->bjc", axes, self.joint_k(s.to(v.dtype)) ** power * y)
+
+    def tangent_noise(self, s: torch.Tensor, generator: torch.Generator = None) -> torch.Tensor:
+        """Noise eps [B, J, 3] (float64, on the device of s) of the Brownian times s [B, J]: x_t = x0 exp(eps), IGSO(3)
+        without joint_cov, the wrapped normal of covariance s K_j(s) below S_ISO with it (module doc)."""
+        # with joint_cov IGSO(3) is used only from S_ISO on: drawn there (also for times below the range of `angles`)
+        omega = self.angles.sample(s if self.joint_axes is None else s.clamp_min(S_ISO), generator)
+        iso = omega[..., None] * igso3.random_axes(s.shape, generator, device=s.device)
+        if self.joint_axes is None:
+            return iso
+        g = torch.randn(*s.shape, 3, generator=generator, device=s.device, dtype=torch.float64)
+        gauss = self.shape_apply(s.sqrt()[..., None] * g, s, 0.5)
+        return torch.where((s < S_ISO)[..., None], gauss, iso)
+
+    def noise_score(self, eps: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+        """The score [B, J, 3] of the noise kernel at x_t = x0 exp(eps) in the frame of x_t, for eps of tangent_noise
+        (float64)."""
+        omega = eps.norm(dim=-1)
+        iso_s = s if self.joint_axes is None else s.clamp_min(S_ISO)  # with joint_cov only used from S_ISO on
+        iso = igso3.d_log_density(omega, iso_s)[..., None] * eps / omega.clamp_min(1e-12)[..., None]
+        if self.joint_axes is None:
+            return iso
+        axes = self.joint_axes.to(eps.device).double().expand(*s.shape, 3, 3)
+        small = s < S_ISO
+        wrapped = wrapped_normal_score(eps, s.clamp_max(S_ISO), axes, self.joint_k(s))
+        return torch.where(small[..., None], wrapped, iso)
 
     def t_of_s(self, s: torch.Tensor) -> torch.Tensor:
         """The time t of the Brownian time s: s = beta_0 t + (beta_f - beta_0) t^2 / 2, solved for t."""
@@ -345,12 +514,20 @@ class RSGM(PoseModel):
         elif self.inputs == "local+z":
             z = log_rotations(self.z_rot.to(x.dtype).transpose(-1, -2) @ x) / self.z_std.to(x.dtype)
             inputs.append(z.reshape(b, -1))
-        if self.net_kind == "timeres":  # the time goes to every layer, as the noise level log(s) / 4
-            features = torch.cat(inputs + ([] if f is None else [f]), dim=1)
+        elif self.inputs in ("local+wigner", "local+wigner+pairs"):
+            inputs.append(wigner_features(x, WIGNER_DEGREES))
+            if self.inputs == "local+wigner+pairs":
+                inputs.append(pair_wigner_features(global_rotations(x), PAIR_DEGREES))
+        elif self.inputs == "local+pairs":
+            inputs.append(pair_wigner_features(global_rotations(x), (1,)))
+        if self.net_kind in ("timeres", "mace"):  # the time goes to every layer, as the noise level log(s) / 4
             if self.net_level == "log_s":
                 level = torch.log(self.s(t.to(x.dtype))) / 4  # s(t) >= beta_0 eps ~ 2e-7: fine in float32
             else:
                 level = t.to(x.dtype)
+            if self.net_kind == "mace":
+                return self._unscale(self.net(x, global_rotations(x), level), t, x.dtype)
+            features = torch.cat(inputs + ([] if f is None else [f]), dim=1)
             return self._unscale(self.net(features, level), t, x.dtype)
         inputs.append(t_col)
         if self.time_features:  # frequencies pi, 2 pi, 4 pi, ...: periods from 2 down to 2^(2 - K) in t
@@ -360,10 +537,14 @@ class RSGM(PoseModel):
         return self._unscale(self.net(features), t, x.dtype)
 
     def _unscale(self, out: torch.Tensor, t: torch.Tensor, dtype) -> torch.Tensor:
-        """The output [B, 3J] of the network divided by std (per joint with joint_scale), as [B, J, 3]."""
+        """The output [B, 3J] of the network divided by std (per joint with joint_scale), as [B, J, 3]; with joint_cov
+        it is read in whitened coordinates: K_j^(-1/2) out / std_j."""
         if self.joint_scale is None:
             return (out / self.std(t)[:, None].to(dtype)).reshape(out.shape[0], self.num_joints, 3)
-        return out.reshape(out.shape[0], self.num_joints, 3) / self.joint_std(t.to(dtype))[..., None]
+        out = out.reshape(out.shape[0], self.num_joints, 3)
+        if self.joint_axes is not None:
+            out = self.shape_apply(out, self.joint_s(t.to(dtype)), -0.5)
+        return out / self.joint_std(t.to(dtype))[..., None]
 
     def loss(self, pose: torch.Tensor, cond: Optional[torch.Tensor] = None) -> torch.Tensor:
         """Denoising score matching: E || std(t) * (score(x_t, t) - grad log p_t(x_t | x_0)) ||^2.
@@ -384,14 +565,21 @@ class RSGM(PoseModel):
         t = self.loss_times(torch.rand(batch, dtype=torch.float64, device=work, generator=generator))
         s = self.joint_s(t)  # [B, J], float64
         std = self.joint_std(t)
-        omega = self.angles.sample(s, generator)
-        axis = igso3.random_axes((batch, joints), generator, device=work)
         x0 = move(pose.detach().reshape(batch, joints, 3, 3), work, torch.float64)
-        xt = exp_frame(x0, omega[..., None] * axis)
-        target = std[..., None] * igso3.d_log_density(omega, s)[..., None] * axis
+        if self.joint_axes is None:
+            omega = self.angles.sample(s, generator)
+            axis = igso3.random_axes((batch, joints), generator, device=work)
+            xt = exp_frame(x0, omega[..., None] * axis)
+            target = std[..., None] * igso3.d_log_density(omega, s)[..., None] * axis
+        else:  # whitened: std K^(1/2) (score - target), the weighting of the covariance (module doc)
+            eps = self.tangent_noise(s, generator)
+            xt = exp_frame(x0, eps)
+            target = std[..., None] * self.shape_apply(self.noise_score(eps, s), s, 0.5)
         dtype = self.dtype
-        xt, target, t, std = (move(v, self.device, dtype) for v in (xt, target, t, std))
+        xt, target, t, std, s = (move(v, self.device, dtype) for v in (xt, target, t, std, s))
         scaled = self.score(xt, t, self.cond_features(cond, batch)) * std[..., None]
+        if self.joint_axes is not None:
+            scaled = self.shape_apply(scaled, s, 0.5)
         return ((scaled - target) ** 2).sum(dim=(1, 2)).mean()
 
     # ---- sampling: the time reversal, by geodesic Euler-Maruyama or the probability flow ODE ----
@@ -430,7 +618,9 @@ class RSGM(PoseModel):
             h = t_next - t  # negative: the ODE runs backwards in time
             if self.sampler == "euler_maruyama":
                 dt, beta = -h, self.joint_beta(t.expand(n))[..., None]
-                step = beta * self.score(x, t.expand(n), f) * dt + torch.sqrt(beta * dt) * torch.randn(n, self.num_joints, 3, device=self.device, dtype=dtype)
+                s_j = self.joint_s(t.expand(n))  # joint_cov: K_j(s_j) shapes the drift and the noise (approximate)
+                noise = self.shape_apply(torch.randn(n, self.num_joints, 3, device=self.device, dtype=dtype), s_j, 0.5)
+                step = beta * self.shape_apply(self.score(x, t.expand(n), f), s_j) * dt + torch.sqrt(beta * dt) * noise
                 x = exp_frame(x, step)
                 continue
             v = self.velocity(x, t.expand(n), f)
@@ -461,8 +651,9 @@ class RSGM(PoseModel):
     # ---- the likelihood: probability flow ODE with the exact divergence ----
 
     def velocity(self, x: torch.Tensor, t: torch.Tensor, f: Optional[torch.Tensor] = None) -> torch.Tensor:
-        """The probability flow -beta_j(t)/2 * score, coordinates [B, J, 3] in the frame of x."""
-        return -0.5 * self.joint_beta(t)[..., None] * self.score(x, t, f)
+        """The probability flow -beta_j(t)/2 * score (K_j score with joint_cov, approximate), coordinates [B, J, 3] in
+        the frame of x."""
+        return -0.5 * self.joint_beta(t)[..., None] * self.shape_apply(self.score(x, t, f), self.joint_s(t))
 
     def velocity_and_divergence(self, x: torch.Tensor, t: torch.Tensor, f: Optional[torch.Tensor] = None):
         """The velocity and its Riemannian divergence [B]. The frame fields x @ hat(e_i) are divergence free
@@ -484,6 +675,8 @@ class RSGM(PoseModel):
         """log p(pose) relative to the uniform distribution on SO(3)^J (log p(pose | cond) for a conditional model):
         midpoint steps of the ODE from eps to 1, log p_eps(x) = log p_1(x_1) + int div, with p_1 taken as uniform
         (log p_1 = 0)."""
+        if self.joint_axes is not None:
+            raise NotImplementedError("no exact likelihood with joint_cov: its kernels are not one SDE (module doc).")
         self.check_cond(cond, len(pose))
         dtype = self.dtype
         x = move(pose.reshape(-1, self.num_joints, 3, 3), self.device, dtype)

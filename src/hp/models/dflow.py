@@ -132,6 +132,8 @@ class ScorePrior(_RotationLatent):
 
 class DPoserPrior:
     def __init__(self, model: DPoser, ode_steps: int = 100, invert: bool = False, guess_weight: float = 0.25):
+        if not model.isotropic_noise:
+            raise NotImplementedError("DPoserPrior assumes N(0, I) noise; this DPoser has a noise_scale.")
         self.model, self.ode_steps, self.joints, self.invert = model, ode_steps, model.num_joints, invert
         self.guess_weight = guess_weight
 
