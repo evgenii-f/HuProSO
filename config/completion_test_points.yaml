@@ -244,6 +244,188 @@ DPoser inpaint:
       guidance: 0.19819570280497467
       resample: 1
       replace: true
+NA_x dposer:
+- label: NA_x factorial/rsgm_posedflow_fact_NA_x_s10, rsgm_sds_mean_apd_na_x t0
+  study: rsgm_sds_mean_apd_na_x
+  trial: 0
+  thresholds:
+  - 4.0
+  validation:
+    mean: 81.498
+    best_of_k: 55.389
+    apd: 4.0
+  spec:
+    run: ~/data/experiments/factorial/rsgm_posedflow_fact_NA_x_s10/run_0001
+    method: dposer
+    prior:
+      start: noise
+      scale: std
+      t_max: 0.0068
+      lr: 0.1
+      prior_weight: 0.1
+      steps_per_iter: 100
+      t_min: 0.0007003999999999999
+- label: NA_x factorial/rsgm_posedflow_fact_NA_x_s10, rsgm_sds_mean_apd_na_x t10
+  study: rsgm_sds_mean_apd_na_x
+  trial: 10
+  thresholds:
+  - 4.5
+  validation:
+    mean: 83.731
+    best_of_k: 53.664
+    apd: 4.811
+  spec:
+    run: ~/data/experiments/factorial/rsgm_posedflow_fact_NA_x_s10/run_0001
+    method: dposer
+    prior:
+      start: noise
+      scale: std
+      t_max: 0.0027647589374442884
+      lr: 0.1704265928295069
+      prior_weight: 0.03445890737749739
+      steps_per_iter: 200
+      t_min: 0.0014019634631099562
+- label: NA_x factorial/rsgm_posedflow_fact_NA_x_s10, rsgm_sds_mean_apd_na_x t3
+  study: rsgm_sds_mean_apd_na_x
+  trial: 3
+  thresholds:
+  - 5.0
+  - 5.5
+  validation:
+    mean: 87.444
+    best_of_k: 52.031
+    apd: 5.863
+  spec:
+    run: ~/data/experiments/factorial/rsgm_posedflow_fact_NA_x_s10/run_0001
+    method: dposer
+    prior:
+      start: noise
+      scale: std
+      t_max: 0.0068
+      lr: 0.2
+      prior_weight: 0.1
+      steps_per_iter: 100
+      t_min: 0.0007003999999999999
+- label: NA_x factorial/rsgm_posedflow_fact_NA_x_s10, rsgm_sds_mean_apd_na_x t14
+  study: rsgm_sds_mean_apd_na_x
+  trial: 14
+  thresholds:
+  - 6.0
+  validation:
+    mean: 89.754
+    best_of_k: 51.908
+    apd: 6.383
+  spec:
+    run: ~/data/experiments/factorial/rsgm_posedflow_fact_NA_x_s10/run_0001
+    method: dposer
+    prior:
+      start: noise
+      scale: std
+      t_max: 0.0033007724407682535
+      lr: 0.2558104004025213
+      prior_weight: 0.0525216967979892
+      steps_per_iter: 100
+      t_min: 0.0023283011627236385
+- label: NA_x factorial/rsgm_posedflow_fact_NA_x_s10, rsgm_sds_mean_apd_na_x t26
+  study: rsgm_sds_mean_apd_na_x
+  trial: 26
+  thresholds:
+  - 6.5
+  validation:
+    mean: 92.49
+    best_of_k: 52.027
+    apd: 6.976
+  spec:
+    run: ~/data/experiments/factorial/rsgm_posedflow_fact_NA_x_s10/run_0001
+    method: dposer
+    prior:
+      start: noise
+      scale: std
+      t_max: 0.007450865557848997
+      lr: 0.2758850031695507
+      prior_weight: 0.19594679540543566
+      steps_per_iter: 100
+      t_min: 0.0030456663852431887
+- label: NA_x factorial/rsgm_posedflow_fact_NA_x_s10, rsgm_sds_mean_apd_na_x t49
+  study: rsgm_sds_mean_apd_na_x
+  trial: 49
+  thresholds:
+  - 7.0
+  validation:
+    mean: 93.023
+    best_of_k: 52.128
+    apd: 7.008
+  spec:
+    run: ~/data/experiments/factorial/rsgm_posedflow_fact_NA_x_s10/run_0001
+    method: dposer
+    prior:
+      start: noise
+      scale: std
+      t_max: 0.0040588450766404745
+      lr: 0.2070995348593084
+      prior_weight: 0.8745339226271035
+      steps_per_iter: 100
+      t_min: 0.0013158953735309515
+- label: NA_x factorial/rsgm_posedflow_fact_NA_x_s10, rsgm_sds_mean_apd_na_x t27
+  study: rsgm_sds_mean_apd_na_x
+  trial: 27
+  thresholds:
+  - 7.5
+  validation:
+    mean: 95.588
+    best_of_k: 52.69
+    apd: 7.531
+  spec:
+    run: ~/data/experiments/factorial/rsgm_posedflow_fact_NA_x_s10/run_0001
+    method: dposer
+    prior:
+      start: noise
+      scale: std
+      t_max: 0.003308109288038927
+      lr: 0.2627362759606977
+      prior_weight: 0.16886699729242313
+      steps_per_iter: 100
+      t_min: 0.0017081984751003898
+- label: NA_x factorial/rsgm_posedflow_fact_NA_x_s10, rsgm_sds_mean_apd_na_x t81
+  study: rsgm_sds_mean_apd_na_x
+  trial: 81
+  thresholds:
+  - 8.0
+  validation:
+    mean: 97.988
+    best_of_k: 52.616
+    apd: 8.005
+  spec:
+    run: ~/data/experiments/factorial/rsgm_posedflow_fact_NA_x_s10/run_0001
+    method: dposer
+    prior:
+      start: noise
+      scale: std
+      t_max: 0.019269317268124926
+      lr: 0.4925711285629646
+      prior_weight: 0.5482622427212019
+      steps_per_iter: 100
+      t_min: 0.006423190193885191
+- label: NA_x factorial/rsgm_posedflow_fact_NA_x_s10, rsgm_sds_mean_apd_na_x t118
+  study: rsgm_sds_mean_apd_na_x
+  trial: 118
+  thresholds:
+  - 8.5
+  validation:
+    mean: 101.013
+    best_of_k: 53.201
+    apd: 8.567
+  spec:
+    run: ~/data/experiments/factorial/rsgm_posedflow_fact_NA_x_s10/run_0001
+    method: dposer
+    prior:
+      start: noise
+      scale: std
+      t_max: 0.015035382195950648
+      lr: 0.3752683535804887
+      prior_weight: 0.6282733077622217
+      steps_per_iter: 100
+      t_min: 0.0020089440309963244
 PoseD-Flow dflow:
 - label: PoseD-Flow their checkpoint, posedflow_dflow_guess_mean_apd t14
   study: posedflow_dflow_guess_mean_apd

@@ -30,6 +30,13 @@ lower; worse if the band mean is higher by at least 1 mm; otherwise no differenc
 before the validation fronts were looked at (2026-11-24); there D-Flow and SDS came out better and inpaint without a
 difference.
 
+THE PER-AXIS SDS FRONT (added 2026-11-29, before any of its points ran on the test): the study
+rsgm_sds_mean_apd_na_x (RSGM's own SDS on fact_NA_x, per-axis noise) is the family "NA_x", apart from RSGM, so the
+fronts above keep their points. Its points follow the rule above. Its rule of comparison, fixed in the study's file
+before the study: against DPoser's own method on DPoser c10 (dposer_c10_method_mean_apd), better if the band mean is
+lower by at least 1 mm and the hypervolume of best of 10 not lower, worse if higher by at least 1 mm, otherwise on par;
+on validation it came out on par (90.93 against 90.72 mm), which sends its points to the test.
+
 A point whose spec equals that of a row of evaluate_completion.MODELS keeps the label of that row (its test is in the
 cache already). The other labels: "<family> <run folder>, <study> t<trial>".
 """
@@ -52,9 +59,12 @@ OUT = Path(__file__).resolve().parents[1] / "config" / "completion_test_points.y
 
 
 WEIGHTING = re.compile(r"_rdw_(b[0-9p]+)$")  # the studies of data weighting: a family of their own (see above)
+OWN_FAMILIES = {"rsgm_sds_mean_apd_na_x": "NA_x"}  # other studies with a family of their own (see above)
 
 
 def family_of(model: str, study: str = "") -> str:
+    if study in OWN_FAMILIES:
+        return OWN_FAMILIES[study]
     match = WEIGHTING.search(study)
     if match:
         return f"RDW {match.group(1)}"
