@@ -5,6 +5,8 @@ numpy
 omegaconf
 tensorboard
 matplotlib
+plotly>=6
+kaleido>=1
 roma
 ipykernel
 tqdm
