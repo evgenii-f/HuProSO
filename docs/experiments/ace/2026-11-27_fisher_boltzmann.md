@@ -26,6 +26,12 @@ energy is made at small noise (s < 0.04).
 - **A mixture of linear energies is not built.** A component fitted on one k-means cluster places its own wrong legs
   below the truth (0.70 of them at s = 0.002), the rule fixed before the run failed. Mixtures and ensembles are deferred
   by the user until the Fisher model is exhausted.
+- **2026-11-28, pair terms of degree 2 on the tree: closed.** D^1⊗D^2, D^2⊗D^1, D^2⊗D^2 on 19 edges (20,425 more
+  parameters). With the old proposal (16% accepted) the persistent chains stay near the data, look like perfect samples
+  (Wasserstein 15.84°) and hide holes: from uniform starts 47.47°, inpainting 159.80 mm. A new proposal, the matrix
+  Fisher linearized at the state, is exact and mixes (60% accepted); then a short run gives 110.60 mm (−2.26 [−4.20,
+  −0.14] against D^{2,3}, arms −13.5 mm), below the 3 mm rule, and the full run overfits the pair terms (|Q| 58 → 370,
+  train 55 nats below validation): 122.38 mm, 45.38°. ML D^{2,3} stays the Fisher model of the line.
 - **Where it stands:** all Fisher models are far from P+L (Wasserstein 15.93°, inpainting 97.49 mm) and the network
   (14.86°, 85.23 mm) as generators and completers; they are the best judges of hypotheses in the line. Next, to be
   discussed: pair terms of higher degree (D^1⊗D^2, D^2⊗D^2) between neighbours in the tree, since completion is a
@@ -205,6 +211,106 @@ rule fails and no full mixture is built.
   D^{2,3}.
 - The mixture probe used one cluster of one k-means (K = 8) and took the cluster from the truth.
 
+## 2026-11-28: pair terms of degree 2 on the tree, and a linearized proposal
+
+**Question.** The one-body D^{2,3} terms shape the marginals but not the conditionals of hidden joints given visible
+ones. Do pair terms of degree 2 between neighbours, which make the shape of a joint's conditional depend on its
+neighbours, improve completion?
+
+**Model** (`boltzmann.py --pairs`). With $u_j = (x_j, D^2(x_j))$, on 19 edges (every joint with its parent among the
+19, and the three children of the root with each other) the energy gets
+$-[x_p^\top Q^{12} D^2(x_k) + D^2(x_p)^\top Q^{21} x_k + D^2(x_p)^\top Q^{22} D^2(x_k)]$, 1075 coefficients per edge.
+The conditional of joint j stays $\exp\langle h_j, (x_j, D^{2,3}(x_j))\rangle$; the pair terms add to $F_j$ and to the
+coefficients of $D^2(x_j)$. `boltzmann.py --check`: the conditional equals the energy differences to 7e-14 nats for
+random coefficients; with zero pair terms the energy is that of the model without them.
+
+**Training** (cheaper than the first phase): start `energy_bm_w123.pt` (new blocks zero), PCD with 2000 chains and
+2000 poses per step, 1 Metropolis step per update, 1000 burn-in sweeps, lr 0.02 cosine, ridge 1e-4 on all blocks. A
+control: the same without pair terms. Evaluation: inpainting (200 validation poses, K = 10, 3 Metropolis steps per
+update) and generation from uniform starts, as in the first phase.
+
+**Rule, fixed before the first run:** inpainting at least 3 mm better than D^{2,3} (112.87 mm), the interval excluding
+0; best of 10 at most 1.5 mm worse; completion energies within ±2 nats of the truth. For the full run a fourth point
+was added before it started: generation at most 22.52° (`pl/rule_pairs_lin_full.md`).
+
+### Persistent chains are not samples of the model
+
+| model | proposal | steps | start of the chains | Wasserstein (°) | recall | precision | FID_val | APD (cm) | E chains, E valid (nats) |
+|---|---|---|---|---|---|---|---|---|---|
+| D^{2,3} (first phase) | Fisher | 5000 | uniform, 3000 sweeps | **21.52** | 14.61 | 19.75 | **0.149** | 20.34 | −3474.9, −3472.7 |
+| pairs | Fisher | 2000 | persistent, 200 sweeps | 15.84 | 14.25 | 13.80 | 0.039 | 15.74 | – |
+| control, no pairs | Fisher | 2000 | persistent, 200 sweeps | 16.02 | 14.40 | 13.60 | 0.042 | 14.99 | – |
+| pairs | Fisher | 2000 | uniform, 3000 sweeps | 47.47 | 24.09 | 38.94 | 1.795 | 29.23 | −3810.5, −3718.8 |
+| control, no pairs | Fisher | 2000 | uniform, 3000 sweeps | 22.82 | 17.06 | 19.53 | 0.300 | 16.84 | −3930.7, −3670.2 |
+| pairs | linear | 2000 | uniform, 3000 sweeps | 31.07 | 15.62 | 27.64 | 0.489 | 23.37 | −3639.2, −3607.1 |
+| pairs | linear | 5000 | uniform, 3000 sweeps | 45.38 | 17.78 | 38.78 | 2.056 | 33.68 | −4531.0, −5395.1 |
+
+Generated from the persistent chains of training, both 2000-step models look like the data (15.84° and 16.02°, APD
+15.0–15.7 cm against 15.48 cm for training poses), with or without pairs; from uniform starts the same models give
+22.82° and 47.47°. With 16% of the Metropolis steps accepted the persistent chains hardly move and stay near the data,
+the gradient never sees the regions where the model is wrong, and the pair model ends 91 nats below the data there.
+`gibbs.py --from-chains` is kept as a diagnostic only.
+
+### A linearized matrix Fisher proposal
+
+The old proposal draws joint j from $\exp\langle F_j, x_j\rangle$ and ignores the D^{2,3} part
+$g(x) = \langle \gamma_j, D^{2,3}(x)\rangle$, which the pair terms make large. The new one (`gibbs.py --proposal
+linear`) draws from $\exp\langle F_j + G(y), x\rangle$, $G(y)$ the tangent part of the gradient of $g$ at the current
+state $y$, and accepts with the Metropolis–Hastings ratio, both normalizers $c(F_j + G)$ by `log_c`. $g$ and its
+gradient are written as quadratic and cubic forms in the 9 entries of $x$ (`boltzmann.Poly`; against autograd 4e-14),
+so a sweep costs about 1.5 times the old one.
+
+| pose, joint | proposal | accepted | error after 60 steps (x / D^2) | after 400 steps |
+|---|---|---|---|---|
+| 0, 4 | Fisher | 0.09–0.11 | 0.045 / 0.088 | 0.025 / 0.048 |
+| 0, 4 | **linear** | 0.27 | **0.002 / 0.003** | 0.001 / 0.002 |
+| 1, 13 | Fisher | 0.13–0.18 | 0.025 / 0.047 | 0.005 / 0.011 |
+| 1, 13 | **linear** | 0.78 | **0.002 / 0.005** | 0.003 / 0.008 |
+
+Error: the largest deviation of the mean of $x_j$ and of $D^2(x_j)$ over 20,000 chains of one joint (the 2000-step pair
+model, the others fixed at a validation pose) from an importance-sampling reference (effective sample sizes 2,592 and
+5,730). The new proposal reaches the reference within 60 steps; the old one is still off after 400. From uniform
+starts it reaches lower energy per sweep (−3803.7 against −3739.1 after 300 sweeps, 65% against 25% accepted).
+
+### Inpainting (200 validation poses, K = 10, MPVPE mm)
+
+| model | sweeps | left leg | legs | arms | trunk | **mean** | best of 10 | APD (cm) | against D^{2,3} (112.87) |
+|---|---|---|---|---|---|---|---|---|---|
+| D^{2,3} (first phase) | 3000 | 120.97 | 129.67 | 145.41 | 55.42 | 112.87 | 60.08 | 9.53 | – |
+| control, no pairs, 2000 steps | 1000 | 120.08 | 140.00 | 145.94 | 54.15 | 115.04 | 61.72 | 9.20 | +2.18 [−0.66, +5.13] |
+| pairs, Fisher proposal, 2000 steps | 1000 | 157.57 | 254.65 | 172.01 | 54.97 | 159.80 | 90.42 | 11.77 | |
+| pairs, linear, 2000 steps | 1000 | 120.80 | 133.22 | **131.93** | 56.47 | **110.60** | 59.92 | 9.06 | −2.26 [−4.20, −0.14] |
+| pairs, linear, 5000 steps | 3000 | 123.92 | 141.96 | 164.47 | 59.18 | 122.38 | 60.95 | 10.88 | +9.52 [+6.59, +12.57] |
+
+| model | E completion − E truth (nats) / share below the truth: left leg | legs | arms | trunk |
+|---|---|---|---|---|
+| control, no pairs | −1.3 / 0.56 | −1.8 / 0.59 | −0.4 / 0.61 | +1.1 / 0.52 |
+| pairs, Fisher proposal | −5.9 / 0.83 | −5.0 / 0.84 | −5.6 / 0.60 | −0.5 / 0.54 |
+| pairs, linear, 2000 steps | +1.1 / 0.58 | +0.3 / 0.59 | −2.3 / 0.62 | +5.3 / 0.47 |
+| pairs, linear, 5000 steps | +0.6 / 0.58 | +22.6 / 0.77 | +23.9 / 0.55 | +16.6 / 0.47 |
+
+- With the old proposal the pairs open holes (completions 5–6 nats below the truth, legs 254.65 mm): +44.76 [+40.08,
+  +49.30] mm against the control trained alike.
+- With the linear proposal the holes close and the arms gain: 131.93 against 145.41 mm (−13.48 [−18.46, −8.47]); the
+  mean is −2.26 mm against D^{2,3} and −4.44 [−7.27, −1.78] against its control. By the rule it fails: the gain is
+  below 3 mm and the trunk is +5.3 nats from the truth.
+- The full run (5000 steps, workstation1 GPU, 0.27 s per step) fails all four points. The pair blocks grow all along
+  (|Q| 97 at step 1000, 220 at 2000, 370 at 5000; 58 at the end of the short run), the training poses end 55 nats
+  below the validation poses (12 in the short run), and at the end the chains are 64 nats above the data: the model
+  digs narrow wells at training poses that the chains do not reach. Its completions are most of the time below the
+  truth (0.77 on the legs) and sometimes far above it.
+
+**Conclusions of the phase.** The direction "pair terms of degree 2 on the tree, ML by PCD" fails its rule and is
+closed in this form; ML D^{2,3} (`energy_bm_w123.pt`) stays the Fisher model of the line. Kept from it: generation
+from persistent chains is not a measure of the model; the linearized matrix Fisher proposal is an exact sampler that
+mixes where the independent one does not; pair terms of degree 2 can shape conditionals (arms −13.5 mm in the short
+run), but with ridge 1e-4 and longer training they overfit. A ridge on the pair blocks of its own, chosen on
+validation, would be a grid (to be announced); it is not proposed now.
+
+**What it does not show.** One run per setting, one seed. The short pair run was evaluated at 1000 sweeps, the first
+phase at 3000. The 2000-step runs ran on the Mac next to other jobs, the full run on a GPU, with other random streams.
+The energies of models trained for different lengths drift by hundreds of nats and are compared only within a model.
+
 ## Where things are
 
 - **Code** (`explore/ace_energy/`): `pseudo_lik.py` (the energy, its normalizer, the pseudo-likelihood fit, the holes
@@ -220,6 +326,10 @@ rule fails and no full mixture is built.
   `inpaint_*.log` (`inpaint_bm_w123_long3000.log` for 3000 sweeps).
 - **Tests:** `tests.log` (pseudo-likelihood), `tests_bm.log`, `tests_bm_w123.log` (ranking, holes),
   `refine_bm.log`, `completion_energy.log` (the holes and convergence table).
+- **2026-11-28** (same folder): fits `energy_bm_pairs.pt`, `energy_bm_w123_ft.pt` (control), `energy_bm_pairs_lin.pt`,
+  `energy_bm_pairs_lin_full.pt` with logs `bm_pairs*.log`, `bm_w123_ft.log`; their `generate_*` and `inpaint_*` files
+  (`_uniform` and `_lin*` for uniform starts); `completion_energy_pairs*.log`, `completion_energy_ft.log`,
+  `proposal_check.log` (`proposal_check.py`), `rule_pairs_lin_full.md`.
 - **Mixture probe** (`~/data/experiments/ace/`): `mixture_clusters.pt`, `energy_cluster8_4.pt`, `cluster8_4.log`,
   `cluster/` (`tests.log`, `tests_holes_mac.log`, `inpaint.log`, `inpaint_cluster8_4.pt`).
 
@@ -234,5 +344,11 @@ Commands, from the root:
     python explore/ace_energy/gibbs.py --fit ~/data/experiments/ace/pl/energy_bm_w123.pt --inpaint --sweeps 3000 \
         --device cuda:0 --out ~/data/experiments/ace/pl/inpaint_bm_w123_long.pt
     python explore/ace_energy/refine.py --fit ~/data/experiments/ace/pl/energy_bm.pt
+    python explore/ace_energy/boltzmann.py --init ~/data/experiments/ace/pl/energy_bm_w123.pt --degrees 2 3 --pairs \
+        --chains 2000 --batch 2000 --steps 2000 --mh 1 --burn 1000 --proposal linear \
+        --out ~/data/experiments/ace/pl/energy_bm_pairs_lin.pt
+    python explore/ace_energy/gibbs.py --fit ~/data/experiments/ace/pl/energy_bm_pairs_lin.pt --inpaint --sweeps 1000 \
+        --proposal linear --out ~/data/experiments/ace/pl/inpaint_bm_pairs_lin.pt
+    python explore/ace_energy/proposal_check.py --fit ~/data/experiments/ace/pl/energy_bm_pairs.pt
     python explore/ace_energy/completion_energy.py pl/energy_bm.pt:pl/inpaint_bm_200.pt \
         pl/energy_pl.pt:pl/inpaint_gibbs_1000.pt pl/energy_bm_w123.pt:pl/inpaint_bm_w123_long_3000.pt
