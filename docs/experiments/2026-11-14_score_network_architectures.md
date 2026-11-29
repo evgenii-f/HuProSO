@@ -8,7 +8,7 @@ puts the three networks side by side and proposes the one to try.
 
 ## Summary
 
-Updated 2026-11-29 (sections 6-23). Validation numbers only; no test was run for this line of work.
+Updated 2026-11-29 (sections 6-24). Validation numbers only; no test was run for this line of work.
 
 - **Skip connections or LayerNorm in the score network remove the drift of SDS at the smallest noise** and improve the
   hybrid (DPoser's optimization with the RSGM denoiser) by 15-17 mm on the legs and 10-14 mm on the arms over a plain
@@ -125,6 +125,9 @@ Updated 2026-11-29 (sections 6-23). Validation numbers only; no test was run for
   (10.7M) is level with RDW at 2 (4.4M: 87.94 against 87.63 mm). Without residual the 5-block network does not train
   (FID_val 0.42; at lr 1e-3 worse, still falling). In motion denoising at 40 mm every isotropic network is within
   18.58-18.80 mm. Decision: `fact_RDW` at 2 blocks stays the network.
+- **The input in every layer does not help** (section 24, a quick probe, negative): `fact_RDW` with a shared embedding
+  of the rotations added to every layer is level in the inpainting mean (87.65 against 87.63 mm) and slightly worse
+  in best of 10 (+0.46 mm) and FID_val (+0.0015). One seed; the line is closed by its rule.
 
 ## 1. The three networks
 
@@ -1555,6 +1558,39 @@ LayerNorm nor per-joint noise improves it in inpainting, generation or denoising
 the parameters and about 1.3 times the time per sample (38 / 64 against 26 / 50 us per pose at width 512 / 1024, the
 sampling time of the harness: Euler-Maruyama with 100 steps, batch 2000, RTX 4090, shared GPU, the minimum over the
 cells of an architecture).
+
+## 24. 2026-11-29: The input in every layer (plan of a quick probe, written before the run)
+
+Question: does `fact_RDW` gain when the pose reaches every layer, not only the first? `net_input_in="layers"` in
+`score_nets.TimeResNet`: a shared embedding xemb = SiLU(Linear(rotations)) of size 128 is added to every layer
+through its own projection, as the time with `time_in="layers"` (an input skip, as in NeRF or DenseNet).
+Expectation, from sections 6, 21 and 23: small or none (the time in every layer did nothing, the network is only 5
+layers deep, the limit is generalization at small noise); the probe is cheap.
+
+Design: `fact_RDW_xin` = `fact_RDW` + `net_input_in=layers` (5.12M parameters against 4.43M), seed 10, c10, 30k x
+4096, lr 2e-3, under `~/data/experiments/factorial`; responses of `scripts/evaluate_factorial.py` (inpainting at the
+fixed point, generation with both samplers, the hybrid) and motion denoising (section 23.2 settings), validation only.
+Control: `fact_RDW` seed 10 (87.63 / 48.82 mm, APD 6.31 cm, FID_val 0.0327, denoising 18.66 / 30.84 mm).
+
+Rule, fixed now: one seed, so the probe decides only whether to spend a second seed and depth 5 on it. Go on if the
+inpainting mean is lower by more than 1 mm (about the SE of one seed) with best of 10 not worse by more than 0.5 mm and
+FID_val not worse by more than 0.003; stop (the line is closed) if the mean is not lower by 1 mm. Denoising and the
+hybrid are reported, not used for the decision. The extra 0.7M parameters are a confound only if it helps.
+
+### Result (2026-11-29, validation, seed 10): no gain, the line is closed
+
+| network | params | mean | best of 10 | APD | FID_val Heun | FID_val EM | hybrid | denoising 40 / 100 mm | valid loss |
+|---|---|---|---|---|---|---|---|---|---|
+| `fact_RDW` | 4.43M | 87.63 | 48.82 | 6.31 | 0.0327 | 0.0364 | 92.9 | 18.66 / 30.84 | 5.847 |
+| `fact_RDW_xin` | 5.12M | 87.65 | 49.28 | 6.24 | 0.0342 | 0.0378 | 94.0 | 18.63 / 30.78 | 5.865 |
+
+(inpainting mean and best of 10 in mm, APD in cm, hybrid: mean MPVPE over the four occlusions in mm, denoising:
+MPJPE in mm.) The inpainting mean is +0.02 mm (the rule asked for -1 mm), best of 10 +0.46 mm, FID_val +0.0015,
+the validation loss slightly higher; denoising and the hybrid move within the noise of one seed. By the rule the
+probe stops: the input in every layer does not help `fact_RDW`, as the time in every layer did not (section 6).
+The option stays in the code (default "first", old checkpoints unchanged). Numbers from
+`~/data/experiments/factorial/responses_xin.jsonl`, the run `rsgm_posedflow_fact_RDW_xin_s10` (workstation1, its
+`history.json` on the Mac) and `~/data/experiments/denoising/cache_factorial/RSGM_fact_d2_RDW_xin`.
 
 ## Conclusions
 

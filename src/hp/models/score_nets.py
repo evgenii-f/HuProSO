@@ -20,7 +20,10 @@ Every component can be switched off, for the ablation of what makes the network 
   - residual: the skip connection of the blocks (off: the layers in a row);
   - norm: LayerNorm in every layer (off: none);
   - dropout: in every layer (0: none);
-  - zero_init: the last layer starts at zero (off: PyTorch's default initialization).
+  - zero_init: the last layer starts at zero (off: PyTorch's default initialization);
+  - input_in: "first" (the input enters the first layer only) or "layers" (in addition, a shared embedding
+    xemb = SiLU(Linear(features)) of size input_embed goes to every layer through its own projection, as the time
+    with time_in="layers": z = Linear(h) + Linear_x(xemb) [+ Linear_t(temb)]). Default "first".
 With everything off (time_in="input", time_embed="scalar", residual, norm and zero_init off, dropout 0) it is a plain
 MLP of 1 + 2 B layers with the level at the input, as RSGM's net="mlp".
 (Which level, log s or t, is RSGM's choice: its net_level.)
@@ -41,37 +44,45 @@ def timestep_embedding(levels: torch.Tensor, dim: int, max_positions: int = 10_0
 
 
 class _Layer(nn.Module):
-    """Linear(h) [+ Linear_t(temb)], then Norm (or nothing), SiLU and Dropout."""
+    """Linear(h) [+ Linear_t(temb)] [+ Linear_x(xemb)], then Norm (or nothing), SiLU and Dropout."""
 
-    def __init__(self, width_in: int, width: int, time_width: int, norm: bool, dropout: float):
+    def __init__(self, width_in: int, width: int, time_width: int, norm: bool, dropout: float, input_width: int = 0):
         super().__init__()
         self.dense = nn.Linear(width_in, width)
         self.dense_t = nn.Linear(time_width, width) if time_width else None
+        self.dense_x = nn.Linear(input_width, width) if input_width else None
         self.norm = nn.LayerNorm(width) if norm else nn.Identity()
         self.act, self.dropout = nn.SiLU(), nn.Dropout(dropout)
 
-    def forward(self, h: torch.Tensor, temb: torch.Tensor) -> torch.Tensor:
+    def forward(self, h: torch.Tensor, temb: torch.Tensor, xemb: torch.Tensor = None) -> torch.Tensor:
         z = self.dense(h)
         if self.dense_t is not None:
             z = z + self.dense_t(temb)
+        if self.dense_x is not None:
+            z = z + self.dense_x(xemb)
         return self.dropout(self.act(self.norm(z)))
 
 
 class TimeResNet(nn.Module):
     def __init__(self, dim_in: int, dim_out: int, width: int = 1024, blocks: int = 2, embed: int = 256,
                  dropout: float = 0.0, time_in: str = "layers", time_embed: str = "sinusoidal", residual: bool = True,
-                 norm: bool = True, zero_init: bool = True):
+                 norm: bool = True, zero_init: bool = True, input_in: str = "first", input_embed: int = 128):
         super().__init__()
         if time_in not in ("layers", "input") or time_embed not in ("sinusoidal", "scalar"):
             raise ValueError(f"time_in must be 'layers' or 'input', time_embed 'sinusoidal' or 'scalar'; "
                              f"got {time_in}, {time_embed}.")
+        if input_in not in ("first", "layers"):
+            raise ValueError(f"input_in must be 'first' or 'layers', got {input_in}.")
+        self.input = nn.Sequential(nn.Linear(dim_in, input_embed), nn.SiLU()) if input_in == "layers" else None
+        x_width = input_embed if input_in == "layers" else 0
         self.embed, self.time_in, self.time_embed, self.residual = embed, time_in, time_embed, residual
         time_width = embed if time_embed == "sinusoidal" else 1
         self.time = nn.Sequential(nn.Linear(embed, embed), nn.SiLU()) if time_embed == "sinusoidal" else None
         per_layer = time_width if time_in == "layers" else 0
-        self.first = _Layer(dim_in + (time_width if time_in == "input" else 0), width, per_layer, norm, dropout)
-        self.blocks = nn.ModuleList(nn.ModuleList([_Layer(width, width, per_layer, norm, dropout) for _ in range(2)])
-                                    for _ in range(blocks))
+        self.first = _Layer(dim_in + (time_width if time_in == "input" else 0), width, per_layer, norm, dropout,
+                            x_width)
+        self.blocks = nn.ModuleList(nn.ModuleList([_Layer(width, width, per_layer, norm, dropout, x_width)
+                                                   for _ in range(2)]) for _ in range(blocks))
         self.last = nn.Linear(width, dim_out)
         if zero_init:
             nn.init.zeros_(self.last.weight)
@@ -83,12 +94,13 @@ class TimeResNet(nn.Module):
             temb = self.time(timestep_embedding(1000 * level, self.embed).to(features.dtype))
         else:
             temb = level[:, None].to(features.dtype)
+        xemb = self.input(features) if self.input is not None else None
         if self.time_in == "input":
             features = torch.cat([features, temb], dim=1)
-        h = self.first(features, temb)
+        h = self.first(features, temb, xemb)
         for block in self.blocks:
             h1 = h
             for layer in block:
-                h1 = layer(h1, temb)
+                h1 = layer(h1, temb, xemb)
             h = h + h1 if self.residual else h1
         return self.last(h)
