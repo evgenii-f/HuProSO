@@ -2,7 +2,8 @@
 
 A synthesis of the experiment reports in `docs/experiments/` (2026-10-14 to 2026-11-29), of the lines on the branches
 `experimental/fisher-energy` and `experimental/energy-head` (the ACE line, its README and the energy head report),
-and of the joint search of the RSGM training (`~/data/experiments/rsgm_joint/PLAN.md`, no report yet). No new run was
+and of the joint search of the RSGM training
+(`docs/experiments/2026-11-27_rsgm_joint_training_search.md`). No new run was
 made for it; the one new number is the decomposition of section 3, computed from test points already run. Every
 number says whether it is validation or test. The growth points of section 4 are proposals to be discussed, not plans.
 
@@ -168,7 +169,8 @@ section 15.
 Closed with enough evidence, not to be reopened without a new reason: richer inputs (harmonics of SO(3), pair
 products, the pairs as plain rotations, MACE-lite), depth (5 blocks), residual together with LayerNorm, the time
 distribution of the loss (likelihood weighting, log-normal), the z input, mirror augmentation, D-optimality and hard
-example mining, the energy head as a replacement of the score.
+example mining, the energy head as a replacement of the score, the joint search of the network and training at
+the budget of 123M training poses (`2026-11-27_rsgm_joint_training_search.md`, negative).
 
 Still running on their own branches and not judged here: the ACE and Fisher energy line, the rarity-conditioned RSGM,
 the input in every layer of TimeResNet.
@@ -178,8 +180,6 @@ included, until the Fisher model is exhausted.
 
 ## 6. Gaps in the record
 
-- The joint search of the training (`scripts/tune_rsgm_joint.py`, study `rsgm_joint_inpaint_w`), the test of its
-  trial 15 and the follow-up around it are written only in `~/data/experiments/rsgm_joint/PLAN.md`; there is no report
-  in `docs/experiments/`. Trials 40-51 of the study did not finish ("database or disk is full" on workstation2): 33 of
-  40 planned trials are complete.
 - Completion never ran D-Flow with RiemannianAdam, and no inpainting study searched resampling above 5 (4.1, 4.2).
+- The joint search of the training has its report (`2026-11-27_rsgm_joint_training_search.md`, with the 33 complete
+  trials of 40 planned and the failed trials 40-51); the first version of this note said it had none.
