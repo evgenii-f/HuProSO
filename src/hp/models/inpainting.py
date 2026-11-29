@@ -13,7 +13,8 @@ q(x_t^visible | y) is exact: the observed rotations noised by IGSO(3) of time s(
                   (RePaint's known part; Lugmayr et al. 2022)
     resampling:   `resample` = r > 1 repeats the step r times, with the pose at t_next noised back to t in between
                   (x <- x exp(IGSO(3) noise of s(t) - s(t_next)), the forward Brownian motion), so that the hidden
-                  joints adapt to the visible ones (RePaint with jump length 1)
+                  joints adapt to the visible ones (RePaint with jump length 1); `resample_above` = t_c > 0 does so
+                  only at the steps with t > t_c (one pass below: there the visible joints are nearly fixed already)
     guidance:     the reverse step is moved by -guidance * grad / sqrt(loss) of the loss sum over the visible joints of
                   d(x0_hat, y)^2, x0_hat = x_t exp(s(t) score(x_t, t)) the one-step denoising (Tweedie on SO(3)),
                   the gradient taken through the network in the tangent coordinates of x_t (DPS, Chung et al. 2023,
@@ -85,12 +86,14 @@ def _guidance(model: RSGM, x: torch.Tensor, t: torch.Tensor, y: torch.Tensor, vi
 @torch.no_grad()
 def rsgm_inpaint(model: RSGM, observed: torch.Tensor, visible: torch.Tensor, steps: int = 200,
                  schedule: str = "uniform", resample: int = 1, guidance: float = 0.0, replace: bool = True,
-                 init: Optional[torch.Tensor] = None) -> torch.Tensor:
+                 init: Optional[torch.Tensor] = None, resample_above: float = 0.0) -> torch.Tensor:
     """Poses [B, J, 3, 3] that keep the visible joints (bool [J]) of `observed` [B, J, 3, 3] and fill the others by
     the reverse process of RSGM (see the module doc). steps: reverse steps from t = 1 to eps, on the grid `schedule`
     ("uniform" or "edm", RSGM.sample_times); resample: r of RePaint; guidance: the step size of the DPS term (0: none);
-    replace: the replacement of the visible joints; init: the start at t = 1 (default: uniform rotations).
-    Network calls: steps * resample (with a backward pass each when guidance > 0)."""
+    replace: the replacement of the visible joints; init: the start at t = 1 (default: uniform rotations);
+    resample_above: resample only at the steps with t > resample_above (default 0: at every step).
+    Network calls: resample per step with t > resample_above, one per other step (with a backward pass each when
+    guidance > 0); steps * resample by default (resample_calls)."""
     if resample < 1 or steps < 1:
         raise ValueError(f"steps and resample must be >= 1, got {steps}, {resample}.")
     if not replace and guidance <= 0:
@@ -118,7 +121,8 @@ def rsgm_inpaint(model: RSGM, observed: torch.Tensor, visible: torch.Tensor, ste
             beta = model.joint_beta(t64.reshape(1))[0].to(device, dtype)[:, None]
             s_t, s_next = model.joint_s(t64.reshape(1))[0], model.joint_s(t_next64.reshape(1))[0]
         everyone = torch.ones(joints, dtype=torch.bool)
-        for r in range(resample):
+        repeats = resample if float(t64) > resample_above else 1
+        for r in range(repeats):
             if replace and n_vis:
                 x[:, vis] = exp_frame(y[:, vis], _noise(model, s_t, vis.cpu(), n))
             if guidance > 0:
@@ -129,9 +133,17 @@ def rsgm_inpaint(model: RSGM, observed: torch.Tensor, visible: torch.Tensor, ste
             if guidance > 0:
                 step = step - guidance * grad
             x = exp_frame(x, step)
-            if r < resample - 1:  # back from t_next to t by the forward Brownian motion
+            if r < repeats - 1:  # back from t_next to t by the forward Brownian motion
                 x = exp_frame(x, _noise(model, s_t - s_next, everyone, n))
     return torch.where(seen, y, x)
+
+
+def resample_calls(model: RSGM, steps: int, schedule: str = "uniform", resample: int = 1,
+                   resample_above: float = 0.0) -> int:
+    """The network calls per hypothesis of rsgm_inpaint with these settings."""
+    times = model.sample_times(steps, schedule)[:-1]
+    above = int((times > resample_above).sum())
+    return above * resample + (steps - above)
 
 
 # ---- the same for DPoser: the reverse sub-VP SDE in its z-scored axis-angle space ----
