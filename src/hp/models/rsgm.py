@@ -304,7 +304,7 @@ class RSGM(PoseModel):
         dropout: float = 0.0,  # and its dropout;
         net_level: str = "log_s",  # its noise level: "log_s" (log of the Brownian time, / 4) or "t"
         net_time_in: str = "layers",  # the ablation switches of score_nets.TimeResNet: time_in,
-        net_time_embed: str = "sinusoidal",  # time_embed,
+        net_time_embed: str = "sinusoidal",  # time_embed ("sinusoidal" of 1000 level as DPoser's, "fitted", "scalar"),
         net_residual: bool = True,  # residual,
         net_norm: bool = True,  # norm,
         net_zero_init: bool = True,  # zero_init
@@ -323,6 +323,9 @@ class RSGM(PoseModel):
                              "the relations itself) and no condition.")
         if net_level not in ("log_s", "t"):
             raise ValueError(f"Unknown net_level '{net_level}'. Use 'log_s' or 't'.")
+        if net_time_embed == "fitted" and (net != "timeres" or net_level != "log_s"):
+            raise ValueError("net_time_embed='fitted' is made for net='timeres' with net_level='log_s' (its frequencies "
+                             "are fitted to the range of log(s) / 4).")
         if net == "timeres" and time_features:
             raise ValueError("net='timeres' embeds the noise level itself; use time_features=0.")
         if inputs not in ("local", "local+global", "local+z", "local+wigner", "local+wigner+pairs", "local+pairs",
@@ -379,6 +382,9 @@ class RSGM(PoseModel):
             self.register_buffer("ace_std", ace_std)
             rotations += self.ace.dim
         self.net_kind, self.net_level = net, net_level
+        # the fitted embedding knows only the levels of training: below loss_t_min (the samplers go down to eps) the network
+        # gets the level of loss_t_min, while the scale of the score keeps the true t (section 25.1 of the score report)
+        self.level_t_min = loss_t_min if net_time_embed == "fitted" else 0.0
         if net == "mace":
             self.net = GraphScoreNet(num_joints, graph_edges(), net_width, net_blocks, dropout, global_node=net_global)
         elif net == "timeres":
@@ -552,8 +558,8 @@ class RSGM(PoseModel):
         elif self.inputs == "local+ace":
             inputs.append((self.ace(x) - self.ace_mean.to(x.dtype)) / self.ace_std.to(x.dtype))
         if self.net_kind in ("timeres", "mace"):  # the time goes to every layer, as the noise level log(s) / 4
-            if self.net_level == "log_s":
-                level = torch.log(self.s(t.to(x.dtype))) / 4  # s(t) >= beta_0 eps ~ 2e-7: fine in float32
+            if self.net_level == "log_s":  # s(t) >= beta_0 eps ~ 2e-7: fine in float32
+                level = torch.log(self.s(t.to(x.dtype).clamp_min(self.level_t_min))) / 4
             else:
                 level = t.to(x.dtype)
             if self.net_kind == "mace":

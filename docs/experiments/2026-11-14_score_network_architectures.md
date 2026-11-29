@@ -8,7 +8,7 @@ puts the three networks side by side and proposes the one to try.
 
 ## Summary
 
-Updated 2026-11-29 (sections 6-24). Validation numbers only; no test was run for this line of work.
+Updated 2026-11-29 (sections 6-25). Validation numbers only; no test was run for this line of work.
 
 - **Skip connections or LayerNorm in the score network remove the drift of SDS at the smallest noise** and improve the
   hybrid (DPoser's optimization with the RSGM denoiser) by 15-17 mm on the legs and 10-14 mm on the arms over a plain
@@ -128,6 +128,12 @@ Updated 2026-11-29 (sections 6-24). Validation numbers only; no test was run for
 - **The input in every layer does not help** (section 24, a quick probe, negative): `fact_RDW` with a shared embedding
   of the rotations added to every layer is level in the inpainting mean (87.65 against 87.63 mm) and slightly worse
   in best of 10 (+0.46 mm) and FID_val (+0.0015). One seed; the line is closed by its rule.
+- **A richer time does not help either** (section 25, a quick probe, negative): `fact_RDW` with log s, the DPoser
+  sinusoidal embedding and the time in every layer is level (inpainting mean 87.52 against 87.63 mm, best of 10
+  +0.19 mm). An embedding with frequencies fitted to the training range of log s breaks inpainting and Heun
+  (478.6 mm) because the samplers go below the smallest training time (t = 2e-4 against 0.002); with the level held
+  at the training minimum below it (section 25.1) it works and is worse (89.16 mm, +1.53). t as one number at the
+  input stays; the line of the time conditioning is closed.
 
 ## 1. The three networks
 
@@ -1592,6 +1598,102 @@ The option stays in the code (default "first", old checkpoints unchanged). Numbe
 `~/data/experiments/factorial/responses_xin.jsonl`, the run `rsgm_posedflow_fact_RDW_xin_s10` (workstation1, its
 `history.json` on the Mac) and `~/data/experiments/denoising/cache_factorial/RSGM_fact_d2_RDW_xin`.
 
+## 25. 2026-11-29: The time of the full TimeResNet in fact_RDW (plan of a quick probe, written before the run)
+
+Question: does `fact_RDW` gain from a richer time than t as one number at the input? Section 6 switched log s, the
+sinusoidal embedding and the time in every layer on one at a time in `abl_base` (no residual) and saw nothing beyond
++-5 mm in the hybrid, but with one seed, the hybrid only, and not in the network we use. The argument for it: SDS and
+inpainting work at t = 0.002-0.05, which is 0.05 of the scale of t but half of the scale of c = log(s) / 4 (c
+from -2.75 to -1.17 of a range from -2.75 to +0.33), where s changes 500-fold. A second question is the frequencies: the DPoser
+embedding of 1000 c spans 0.016 to 160 periods per unit c, so about half of its channels either alias over the range
+of c or hardly move.
+
+Design: two cells, seed 10, c10, 30k x 4096, lr 2e-3, under `~/data/experiments/factorial`, everything else as
+`fact_RDW` (2 blocks, width 1024, dropout 0.1, residual, no LayerNorm):
+
+- `fact_RDW_time`: `net_level=log_s`, `net_time_embed=sinusoidal` (DPoser's, of 1000 c, 256 channels, shared MLP),
+  `net_time_in=layers` (a projection of it in every layer): the time of the full TimeResNet.
+- `fact_RDW_time_fit`: the same with `net_time_embed=fitted`, sinusoids of c itself at 128 frequencies spaced
+  geometrically from 0.15 to 5 periods per unit c (`score_nets.FITTED_PERIODS`): the slowest turns about half a period
+  over the range of c, the fastest half a period over 0.1 in c. Unit norm (a constant scale, as every sin/cos pair has
+  norm 1).
+
+Both have 5.81M parameters against 4.43M (the projections of the time into the five layers). Responses of
+`scripts/evaluate_factorial.py` (inpainting at the fixed point, generation with both samplers, the hybrid) and motion
+denoising (section 23.2 settings), validation only. Control: `fact_RDW` seed 10 (87.63 / 48.82 mm, APD 6.31 cm,
+FID_val 0.0327, denoising 18.66 / 30.84 mm).
+
+Rule, fixed now, the rule of section 24 for each cell against `fact_RDW`: go on (a second seed, then depth 5) if the
+inpainting mean is lower by more than 1 mm with best of 10 not worse by more than 0.5 mm and FID_val not worse by more
+than 0.003; otherwise that cell stops. If both pass, the one with the lower inpainting mean goes on. If only
+`fact_RDW_time_fit` passes, the frequencies were what stopped the time embedding. If neither passes, the time
+conditioning of `fact_RDW` stays as it is and the line is closed. Denoising, the hybrid and the validation loss are
+reported, not used for the decision. The extra 1.4M parameters are a confound only if a cell helps; the input in every
+layer (section 24, +0.7M) did not.
+
+### Result (2026-11-29, validation, seed 10): no gain; the fitted embedding breaks below the training range
+
+| network | params | mean | best of 10 | APD | FID_val Heun | FID_val EM | hybrid | denoising 40 / 100 mm | valid loss |
+|---|---|---|---|---|---|---|---|---|---|
+| `fact_RDW` | 4.43M | 87.63 | 48.82 | 6.31 | 0.0327 | 0.0364 | 92.9 | 18.66 / 30.84 | 5.847 |
+| `fact_RDW_time` | 5.81M | 87.52 | 49.01 | 6.21 | 0.0333 | 0.0392 | 92.1 | 18.60 / 30.80 | 5.877 |
+| `fact_RDW_time_fit` | 5.81M | 478.64 | 399.91 | 16.70 | 1.2274 | 0.0392 | 93.6 | 18.62 / 30.87 | 5.860 |
+
+(inpainting mean and best of 10 in mm, APD in cm, hybrid: mean MPVPE over the four occlusions in mm, denoising:
+MPJPE in mm.)
+
+- `fact_RDW_time`: the inpainting mean is -0.11 mm (the rule asked for -1 mm), best of 10 +0.19 mm, FID_val Heun
+  +0.0006; the hybrid -0.8 mm and denoising -0.06 / -0.04 mm are within the noise of one seed. By the rule it stops:
+  log s, the sinusoidal embedding and the time in every layer do not help `fact_RDW`, as they did not help
+  `abl_base` (section 6).
+- `fact_RDW_time_fit` fails where the sampler goes below the smallest training time, and only there. Training
+  draws t from [0.002, 1] (c from about -2.8), but the samplers stop at eps = 2e-4 (c = -3.74): 8 of the 51 times of
+  Heun on the EDM grid, used by inpainting (200 EDM steps) and by FID_val Heun, lie below 0.002, while
+  Euler-Maruyama on the uniform grid evaluates the network at t >= 0.01 only, and DPoser's optimization in denoising
+  and the hybrid stays inside the training range. Its FID_val EM, hybrid, denoising and loss are those of the other
+  cells. The fast channels of the fitted band (up to 5 periods per unit c) turn several times over the extra unit of
+  c, so the network sees embeddings it never trained on; the scalar t and the DPoser embedding (whose fast channels
+  alias already in training and whose slow ones extrapolate smoothly) do not have this problem. This is a fault of
+  the probe (the band was fitted to the training range, not to the range of the samplers), so it does not answer
+  whether fitted frequencies help.
+
+By the rule neither cell goes on. The time conditioning of `fact_RDW` (t as one number at the input) stays. The
+question of the frequencies is open only in the form "fitted to the range the samplers use" (for example, c clamped
+at the smallest training level, or the band and the training range extended down to eps); that would be a new probe.
+The option `time_embed="fitted"` stays in the code with a warning. Numbers from
+`~/data/experiments/factorial/responses_time.jsonl`, the runs `rsgm_posedflow_fact_RDW_time{,_fit}_s10`
+(workstation1, their `history.json` on the Mac) and `~/data/experiments/denoising/cache_factorial/RSGM_fact_d2_RDW_time{,_fit}`.
+
+### 25.1. 2026-11-29: The fitted embedding held at the smallest training level (plan, written before the run)
+
+The probe of `fact_RDW_time_fit` did not answer its question (above). Fix, in the model and only for
+`time_embed="fitted"`: below `loss_t_min` = 0.002 the network gets the level c(0.002), while the scale of the score
+1 / std(t) keeps the true t (`RSGM.level_t_min`, as EDM implementations clamp sigma). No new training: the same
+checkpoint `rsgm_posedflow_fact_RDW_time_fit_s10/run_0001` is evaluated again with `scripts/evaluate_factorial.py
+--parts inpaint generation_ode` into `~/data/experiments/factorial/responses_time_clamp.jsonl`, validation only.
+Denoising, the hybrid and generation with Euler-Maruyama do not go below t = 0.002 and are unchanged (table above).
+
+Rule, fixed now, as in section 25 against `fact_RDW`: go on if the inpainting mean is lower by more than 1 mm with
+best of 10 not worse by more than 0.5 mm and FID_val Heun not worse by more than 0.003; otherwise the line of the time
+conditioning is closed. Confound: the clamp is part of the fitted cell only; if it passes, the control is `fact_RDW`
+evaluated with the same clamp (again no training) before anything else.
+
+Result (2026-11-29, validation, seed 10): the clamp repairs the cell, and it is worse than `fact_RDW`.
+
+| network | inpainting mean | best of 10 | APD | FID_val Heun | left leg / legs / arms / trunk (mean) |
+|---|---|---|---|---|---|
+| `fact_RDW` | 87.63 | 48.82 | 6.31 | 0.0327 | 83.7 / 107.8 / 114.5 / 44.6 |
+| `fact_RDW_time` | 87.52 | 49.01 | 6.21 | 0.0333 | 83.8 / 107.3 / 114.6 / 44.3 |
+| `fact_RDW_time_fit`, no clamp | 478.64 | 399.91 | 16.70 | 1.2274 | 631.9 / 563.5 / 359.9 / 359.2 |
+| `fact_RDW_time_fit`, clamped | 89.16 | 49.81 | 6.40 | 0.0331 | 85.8 / 109.2 / 116.2 / 45.3 |
+
+(mm, APD in cm.) With the level held at c(0.002) the inpainting mean is +1.53 mm against `fact_RDW` (the rule asked
+for -1 mm), best of 10 +0.99 mm, worse on all four occlusions; FID_val Heun +0.0004 is level. By the rule the cell
+stops, and with it the line of the time conditioning: neither DPoser's embedding nor one fitted to the range of c,
+both with log s and the time in every layer, helps `fact_RDW`. The control (`fact_RDW` with the clamp) is not
+needed, as the cell did not pass. Numbers from `~/data/experiments/factorial/responses_time_clamp.jsonl` and
+`time_clamp.log` (the same checkpoint as above, re-evaluated on workstation1 with 0d8a0e2).
+
 ## Conclusions
 
 1. Residual connections or LayerNorm are what a score network on SO(3) needs for score distillation at small noise:
@@ -1640,8 +1742,17 @@ The option stays in the code (default "first", old checkpoints unchanged). Numbe
    width in the inpainting mean disappears, and no cell beats `fact_RDW` at 2 blocks. Without residual the deeper
    network does not train in 30k steps. In motion denoising at 40 mm all isotropic networks are within 0.2 mm.
    `fact_RDW` (2 blocks, width 1024, 4.4M) stays the network.
+9. Neither the input nor a richer time in every layer helps `fact_RDW` (sections 24, 25). A time embedding must cover
+   the range of the samplers (down to t = 2e-4), not only the training range (from t = 0.002): Heun on the EDM grid
+   and inpainting evaluate the network below it. Held at the training minimum there, the fitted embedding works and
+   is 1.5 mm worse in inpainting (section 25.1): the time conditioning of `fact_RDW` stays t at the input.
 
 ## What it does not show
+
+- The time probes (sections 25, 25.1): one seed each. The clamp of section 25.1 holds the network at the level of
+  t = 0.002 for the last 8 of 51 Heun steps and for the small-t end of inpainting; part of the +1.5 mm may be the clamp
+  rather than the frequencies. For the fitted embedding to have passed, the clamp would have had to cost more than
+  2.5 mm, which nothing suggests.
 
 - The depth check (section 23): one seed per cell, so effects below about 1 mm in the inpainting mean are not
   resolved; inpainting at the one fixed point of section 13, so cells of different spread are compared at different
