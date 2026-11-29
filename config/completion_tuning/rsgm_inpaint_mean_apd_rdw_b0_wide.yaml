@@ -1,0 +1,31 @@
+# Inpainting of RSGM fact_RDW at beta 0 with more resampling: the study rsgm_inpaint_mean_apd_rdw_b0 had its best
+# points at the edge of its space (resample 5, steps 400), and its front does not go below APD 6.25 cm. A probe on the
+# same 1000 validation poses (2026-11-29, ~/data/experiments/rsgm_rprobe/probe.log, guidance of t99, no replacement):
+# resample 10 x steps 400 gave 83.30 / 48.05 mm, APD 5.68 against t99's 86.17 / 48.04 / 6.21; steps 800 x resample 5
+# gave 87.00 / 48.64 / 6.34. So resample is searched up to 15 and steps stop at 400. Replacement is fixed off (no
+# point of the old front used it). The 13 finished trials of the old study inside this space are imported, not run
+# again. The same model, method, poses, K and batch as the old study, so both fronts are on the same validation poses.
+# Choice for the test, written before the study: as for the other fronts (scripts/select_test_points.py, thresholds
+# of APD 4.0 / 4.5 / 5.0 / 5.5 / 6.0 cm: the lowest mean with APD at or above the threshold); one test per point,
+# reported with the network calls per hypothesis (steps x resample).
+model: ~/data/experiments/factorial/rsgm_posedflow_fact_RDW_s10/run_0001
+method: inpaint
+objective: mean_apd
+poses: 1000
+n_trials: 53  # 13 imported + 40 run
+batch: 500
+params:
+  steps: [200, 400]
+  guidance: {low: 0.01, high: 0.5, log: true}
+  resample: [5, 7, 10, 12, 15]
+fixed:
+  schedule: edm
+  replace: false
+import:
+  study: rsgm_inpaint_mean_apd_rdw_b0
+  trials: [0, 3, 12, 13, 19, 46, 91, 92, 95, 99, 106, 115, 116]
+first:
+  - {steps: 400, guidance: 0.059887721615271915, resample: 10}  # the probe point
+  - {steps: 400, guidance: 0.059887721615271915, resample: 15}
+  - {steps: 400, guidance: 0.059887721615271915, resample: 7}
+  - {steps: 200, guidance: 0.059887721615271915, resample: 10}
