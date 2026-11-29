@@ -37,6 +37,11 @@ before the study: against DPoser's own method on DPoser c10 (dposer_c10_method_m
 lower by at least 1 mm and the hypervolume of best of 10 not lower, worse if higher by at least 1 mm, otherwise on par;
 on validation it came out on par (90.93 against 90.72 mm), which sends its points to the test.
 
+THE WIDER INPAINTING OF RDW b0 (added 2026-11-29, before any of its points ran on the test): the study
+rsgm_inpaint_mean_apd_rdw_b0_wide (the same model, poses and method as rsgm_inpaint_mean_apd_rdw_b0, resample up to 15)
+belongs to the family "RDW b0", so its trials join that inpaint front; its 13 imported trials are not candidates again.
+The rule above chooses the points; the thresholds where the front does not change keep their points (tested already).
+
 A point whose spec equals that of a row of evaluate_completion.MODELS keeps the label of that row (its test is in the
 cache already). The other labels: "<family> <run folder>, <study> t<trial>".
 """
@@ -59,7 +64,7 @@ OUT = Path(__file__).resolve().parents[1] / "config" / "completion_test_points.y
 
 
 WEIGHTING = re.compile(r"_rdw_(b[0-9p]+)$")  # the studies of data weighting: a family of their own (see above)
-OWN_FAMILIES = {"rsgm_sds_mean_apd_na_x": "NA_x"}  # other studies with a family of their own (see above)
+OWN_FAMILIES = {"rsgm_sds_mean_apd_na_x": "NA_x", "rsgm_inpaint_mean_apd_rdw_b0_wide": "RDW b0"}  # other studies with a family of their own (see above)
 
 
 def family_of(model: str, study: str = "") -> str:

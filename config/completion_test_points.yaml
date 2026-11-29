@@ -882,14 +882,48 @@ RDW b0 dposer:
       steps_per_iter: 100
       t_min: 0.006083076219405482
 RDW b0 inpaint:
-- label: RDW b0 factorial/rsgm_posedflow_fact_RDW_s10, rsgm_inpaint_mean_apd_rdw_b0 t99
-  study: rsgm_inpaint_mean_apd_rdw_b0
-  trial: 99
+- label: RDW b0 factorial/rsgm_posedflow_fact_RDW_s10, rsgm_inpaint_mean_apd_rdw_b0_wide t14
+  study: rsgm_inpaint_mean_apd_rdw_b0_wide
+  trial: 14
   thresholds:
   - 4.0
   - 4.5
   - 5.0
+  validation:
+    mean: 82.412
+    best_of_k: 48.328
+    apd: 5.374
+  spec:
+    run: ~/data/experiments/factorial/rsgm_posedflow_fact_RDW_s10/run_0001
+    method: inpaint
+    prior:
+      schedule: edm
+      replace: false
+      steps: 400
+      guidance: 0.059887721615271915
+      resample: 15
+- label: RDW b0 factorial/rsgm_posedflow_fact_RDW_s10, rsgm_inpaint_mean_apd_rdw_b0_wide t13
+  study: rsgm_inpaint_mean_apd_rdw_b0_wide
+  trial: 13
+  thresholds:
   - 5.5
+  validation:
+    mean: 83.089
+    best_of_k: 47.7
+    apd: 5.654
+  spec:
+    run: ~/data/experiments/factorial/rsgm_posedflow_fact_RDW_s10/run_0001
+    method: inpaint
+    prior:
+      schedule: edm
+      replace: false
+      steps: 400
+      guidance: 0.059887721615271915
+      resample: 10
+- label: RDW b0 factorial/rsgm_posedflow_fact_RDW_s10, rsgm_inpaint_mean_apd_rdw_b0 t99
+  study: rsgm_inpaint_mean_apd_rdw_b0
+  trial: 99
+  thresholds:
   - 6.0
   validation:
     mean: 86.161
