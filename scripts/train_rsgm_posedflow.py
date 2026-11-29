@@ -34,6 +34,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from hp.evaluation.data import load_reference  # noqa: E402
+from hp.models.fisher_energy import FisherEnergy  # noqa: E402
 from hp.models.io import load_model  # noqa: E402
 from hp.models.rsgm import fit_joint_scale, joint_cov_power, joint_covariance, z_statistics  # noqa: E402
 from hp.training import cli  # noqa: E402
@@ -251,6 +252,14 @@ CONFIGS["rdw_strong"] = RDW + ["train.sample_weights=~/data/experiments/data_wei
 # the beta grid (rarity.py BETAS; soft and strong are beta 1.16 and 2.52)
 for _beta in (0.6, 1.8, 3.3, 4.2):
     CONFIGS[f"rdw_b{_beta}"] = RDW + [f"train.sample_weights=~/data/experiments/data_weighting/weights_b{_beta}.pt"]
+# Conditioned on rarity (condition="rarity", hp.models.fisher_energy): the network of rdw / fact_RDW with the energies
+# of the legs, the spine and the arms under the ML Fisher energy of branch experimental/fisher-energy as a condition,
+# hidden in the loss with probability 0.2 (the whole condition, then each group). Its statistics on the training poses
+# are fitted once (fitted_rarity_statistics). Without a condition it is an unconditional model (inpainting, SDS); its
+# own sampler draws the conditions of training poses. --run-root ~/data/experiments/rarity_cond
+RARITY_FIT = "~/data/experiments/ace/pl/energy_bm_w123.pt"
+CONFIGS["rdw_rarity"] = RDW + ["model.args.condition=rarity", f"model.args.rarity_fit={RARITY_FIT}"]
+RARITY = {"rdw_rarity"}
 # ----------------------------------------------------------------------------------------
 
 
@@ -292,6 +301,26 @@ def fitted_z_statistics(rotations: str, split: str, run_root: str, frames: int) 
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(stats, indent=1))
         print(f"z statistics fitted on {len(train):,} training poses, written to {path}", flush=True)
+    return stats
+
+
+def fitted_rarity_statistics(rotations: str, split: str, run_root: str, frames: int, fit: str) -> dict:
+    """rarity_mean and rarity_std of condition="rarity": the mean and std of the three group energies of the Fisher
+    energy `fit` on the training poses, from <run root>/rsgm_rarity_statistics.json or fitted now (and written there)
+    when the file is missing or of other data or another fit."""
+    path = Path(run_root).expanduser() / "rsgm_rarity_statistics.json"
+    stats = json.loads(path.read_text()) if path.is_file() else None
+    key = (rotations, split, frames, str(Path(fit).expanduser()))
+    if stats is None or (stats["rotations"], stats["split"], stats["poses"], stats["fit"]) != key:
+        energy = FisherEnergy().double()
+        energy.load_fit(fit)
+        train = load_reference("train", rotations, split)
+        groups = torch.cat([energy.groups(train[i:i + 100_000].double()) for i in range(0, len(train), 100_000)])
+        stats = {"rotations": rotations, "split": split, "poses": len(train), "fit": key[3],
+                 "rarity_mean": groups.mean(0).tolist(), "rarity_std": groups.std(0).tolist()}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(stats, indent=1))
+        print(f"rarity statistics fitted on {len(train):,} training poses, written to {path}", flush=True)
     return stats
 
 
@@ -366,6 +395,10 @@ def main() -> int:
             argv += [f"model.args.joint_scale={json.dumps(fit_joint_scale(stats['z_std'], alpha))}"]
             if config in ANISO_X:
                 argv += [f"model.args.joint_cov={json.dumps(joint_cov_power(stats['z_cov'], alpha))}"]
+        if config in RARITY:
+            stats = fitted_rarity_statistics(rotations, split, args.run_root, frames, RARITY_FIT)
+            argv += [f"model.args.rarity_mean={json.dumps(stats['rarity_mean'])}",
+                     f"model.args.rarity_std={json.dumps(stats['rarity_std'])}"]
         runs = runs_of(Path(args.run_root).expanduser() / name)
         done = [r for r in runs if finished(r)]
         stopped = [r for r in runs if resumable(r)]

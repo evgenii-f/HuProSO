@@ -31,6 +31,15 @@ of the condition MLP are concatenated to the input of the score network. Samplin
 score(x, t, c); log_prob is log p(pose | c). cond_mask = "random" hides joints at random in the loss, "none": all
 joints are observed. Without `condition`, cond_dim > 0 makes a model with a generic condition vector [B, cond_dim].
 
+Rarity (`condition` = "rarity"): the condition is how rare the pose is, the energies of the legs, the spine and the arms
+under a frozen pairwise matrix Fisher energy (hp.models.fisher_energy, the fit `rarity_fit`), z-scored by their mean
+and std on the training poses (rarity_mean, rarity_std). The loss computes them from the clean poses and hides them
+(conditioning.drop_groups, probability rarity_drop): the whole condition, or single groups. An unknown entry is NaN,
+and a missing condition (cond None, or f None in score) is the null one, all entries unknown: inpainting, SDS, D-Flow
+and the likelihood, which call score(x, t), use the model as an unconditional one. sample(n) without a condition draws
+the conditions from those of training poses (a bank of the last rarity_bank conditions of the loss, a buffer saved
+with the weights), so that the rare poses are drawn as often as in the data: p(x) = E_c p(x | c).
+
 Per-joint noise (`joint_scale` = c [J]): joint j diffuses with the Brownian time s_j(t) = c_j s(t), i.e. with
 beta_j = c_j beta, so x_t | x_0 is still IGSO(3) per joint and the target of the loss stays exact. With c_j proportional
 to the spread of the joint over the data (fit_joint_scale), every joint has the same signal-to-noise ratio at a given
@@ -85,6 +94,7 @@ harmonics.
 A function of x only, like "local+global".
 """
 import math
+from pathlib import Path
 from typing import Optional, Sequence
 
 import roma
@@ -95,6 +105,7 @@ from torch.func import jacfwd, vmap
 from hp.data.amass_cfg import AmassJoints4Learning
 from hp.models import conditioning, igso3
 from hp.models.graph_nets import GraphScoreNet
+from hp.models.fisher_energy import FisherEnergy
 from hp.models.score_nets import TimeResNet
 from hp.models.so3_harmonics import PAIR_INDEX, WIGNER_PAIRS, pair_wigner_features, wigner_features
 from hp.models.base import PoseModel
@@ -299,6 +310,11 @@ class RSGM(PoseModel):
         net_global: bool = False,  # of net="mace": a virtual node connected to every joint (graph_nets)
         joint_scale: Optional[Sequence[float]] = None,  # c [J]: the Brownian time c_j s(t) per joint (module doc)
         joint_cov: Optional[Sequence[float]] = None,  # [J * 9]: the noise of each joint shaped by it (aniso_x, module doc)
+        rarity_fit: Optional[str] = None,  # condition="rarity": the Fisher energy (a fit of boltzmann.py, module doc),
+        rarity_mean: Optional[Sequence[float]] = None,  # the mean of its three group energies on the training poses,
+        rarity_std: Optional[Sequence[float]] = None,  # and their std,
+        rarity_drop: float = 0.2,  # the probability of hiding the whole condition, and then each group, in the loss,
+        rarity_bank: int = 65536,  # the conditions of training poses kept for sample(n) without a condition
     ):
         if representation != "matrix":
             raise ValueError("RSGM works on rotation matrices directly; use representation='matrix'.")
@@ -333,6 +349,24 @@ class RSGM(PoseModel):
         self.check_sampler()
         self.inputs, self.time_features = inputs, time_features
         self.cond_net = conditioning.make_net(cond_dim, condition, cond_hidden, cond_features)
+        if condition == "rarity":
+            if num_joints != len(PARENTS19) or rarity_mean is None or rarity_std is None:
+                raise ValueError("condition='rarity' needs the 19 joints of AmassJoints4Learning, rarity_mean and "
+                                 "rarity_std (the statistics of the group energies on the training poses).")
+            if not 0 <= rarity_drop < 1 or rarity_bank < 1:
+                raise ValueError("rarity_drop must be in [0, 1) and rarity_bank positive.")
+            self.rarity_energy = FisherEnergy(num_joints)
+            if rarity_fit is not None and Path(rarity_fit).expanduser().is_file():
+                self.rarity_energy.load_fit(rarity_fit)  # else from the saved weights (checked when used)
+            mean = torch.as_tensor(rarity_mean, dtype=torch.float64).reshape(-1)
+            std = torch.as_tensor(rarity_std, dtype=torch.float64).reshape(-1)
+            if mean.shape != (conditioning.RARITY_DIM,) or std.shape != mean.shape or not (std > 0).all():
+                raise ValueError("rarity_mean and rarity_std must have 3 entries, the std positive.")
+            self.register_buffer("rarity_mean", mean)
+            self.register_buffer("rarity_std", std)
+            self.register_buffer("rarity_bank", torch.zeros(rarity_bank, conditioning.RARITY_DIM))
+            self.register_buffer("rarity_count", torch.zeros((), dtype=torch.long))
+            self.rarity_drop = float(rarity_drop)
         if inputs == "local+z":  # buffers: saved with the weights, never trained
             z_mean = torch.as_tensor(z_mean, dtype=torch.float32).reshape(-1)
             z_std = torch.as_tensor(z_std, dtype=torch.float32).reshape(-1)
@@ -501,13 +535,50 @@ class RSGM(PoseModel):
 
     def cond_features(self, cond: Optional[torch.Tensor], batch: int) -> torch.Tensor:
         """Features [B, cond_features] of the condition [B, cond_dim] (NaN: joint not observed), on the model's device
-        in its dtype; [B, 0] for an unconditional model."""
+        in its dtype; [B, 0] for an unconditional model. condition="rarity": None is the null condition."""
+        if self.condition == "rarity" and cond is None:
+            cond = torch.full((batch, self.cond_dim), float("nan"))
         return conditioning.features(self.cond_net, self.condition, cond, batch, self.device, self.dtype)
+
+    def check_cond(self, cond: Optional[torch.Tensor], batch: int) -> None:
+        if self.condition == "rarity" and cond is None:
+            return  # the null condition (score, likelihood) or the bank (sample)
+        super().check_cond(cond, batch)
+
+    # ---- the rarity condition ----
+
+    @torch.no_grad()
+    def rarity_condition(self, pose: torch.Tensor) -> torch.Tensor:
+        """The z-scored energies [B, 3] of the legs, the spine and the arms of poses [B, J, 3, 3] (float32, on the
+        model's device): the condition of condition="rarity"."""
+        if not self.rarity_energy.loaded:
+            raise RuntimeError("condition='rarity': the Fisher energy is not loaded (rarity_fit missing and no weights).")
+        dtype = torch.float32 if self.device.type == "mps" else torch.float64
+        x = move(pose.detach().reshape(-1, self.num_joints, 3, 3), self.device, dtype)
+        z = (self.rarity_energy.groups(x) - self.rarity_mean.to(dtype)) / self.rarity_std.to(dtype)
+        return z.float()
+
+    @torch.no_grad()
+    def _bank_add(self, cond: torch.Tensor) -> None:
+        size, n = self.rarity_bank.shape[0], min(cond.shape[0], self.rarity_bank.shape[0])
+        start = int(self.rarity_count) % size
+        index = (start + torch.arange(n, device=self.rarity_bank.device)) % size
+        self.rarity_bank[index] = cond[:n].to(self.rarity_bank)
+        self.rarity_count += n
+
+    def draw_conditions(self, n: int) -> torch.Tensor:
+        """n rarity conditions [n, 3] of training poses, drawn from the bank (on the model's device)."""
+        filled = min(int(self.rarity_count), self.rarity_bank.shape[0])
+        if filled == 0:
+            raise RuntimeError("condition='rarity': the bank of conditions is empty (the model was not trained).")
+        return self.rarity_bank[torch.randint(filled, (n,), device=self.rarity_bank.device)]
 
     def score(self, x: torch.Tensor, t: torch.Tensor, f: Optional[torch.Tensor] = None) -> torch.Tensor:
         """Score of p_t at x [B, J, 3, 3] and times t [B], as coordinates [B, J, 3] in the frame of x; f [B, F] are
         the features of the condition (cond_features; None or [B, 0] for an unconditional model)."""
         b, t_col = x.shape[0], t[:, None].to(x.dtype)
+        if f is None and self.condition == "rarity":
+            f = self.cond_features(None, b).to(x.dtype)  # the null condition
         inputs = [x.reshape(b, -1)]
         if self.inputs == "local+global":
             inputs.append(global_rotations(x).reshape(b, -1))
@@ -555,6 +626,12 @@ class RSGM(PoseModel):
         generator = None if self.training else torch.Generator().manual_seed(0)
         batch, joints = pose.shape[0], self.num_joints
         cond = conditioning.of_poses(pose, cond, self.condition)
+        if self.condition == "rarity":
+            if cond is None:
+                cond = self.rarity_condition(pose)
+                if self.training:
+                    self._bank_add(cond)
+            cond = conditioning.drop_groups(cond, self.rarity_drop, generator)
         self.check_cond(cond, batch)
         if self.cond_mask == "random":
             cond = conditioning.hide_random(cond, generator)
@@ -611,6 +688,8 @@ class RSGM(PoseModel):
         self.check_cond(cond, n)
         self.check_sampler()
         dtype = self.dtype
+        if self.condition == "rarity" and cond is None:
+            cond = self.draw_conditions(n)
         f = self.cond_features(cond, n)
         x = roma.random_rotmat(n * self.num_joints, device=self.device, dtype=dtype).reshape(n, self.num_joints, 3, 3)
         times = self.sample_times(self.sample_steps).to(self.device, dtype)
@@ -637,6 +716,8 @@ class RSGM(PoseModel):
         the condition. So the same start with slowly changing conditions gives slowly changing poses."""
         self.check_cond(cond, n)
         dtype = self.dtype
+        if self.condition == "rarity" and cond is None:
+            cond = self.draw_conditions(n)
         f = self.cond_features(cond, n)
         if start is None:
             start = roma.random_rotmat(n * self.num_joints, device=self.device, dtype=dtype)
