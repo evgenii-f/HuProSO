@@ -355,6 +355,9 @@ class RSGM(PoseModel):
         if inputs == "local+pairs":
             rotations += (num_joints + len(WIGNER_PAIRS)) * 9
         self.net_kind, self.net_level = net, net_level
+        # the fitted embedding knows only the levels of training: below loss_t_min (the samplers go down to eps) the network
+        # gets the level of loss_t_min, while the scale of the score keeps the true t (section 25.1 of the score report)
+        self.level_t_min = loss_t_min if net_time_embed == "fitted" else 0.0
         if net == "mace":
             self.net = GraphScoreNet(num_joints, graph_edges(), net_width, net_blocks, dropout, global_node=net_global)
         elif net == "timeres":
@@ -526,8 +529,8 @@ class RSGM(PoseModel):
         elif self.inputs == "local+pairs":
             inputs.append(pair_wigner_features(global_rotations(x), (1,)))
         if self.net_kind in ("timeres", "mace"):  # the time goes to every layer, as the noise level log(s) / 4
-            if self.net_level == "log_s":
-                level = torch.log(self.s(t.to(x.dtype))) / 4  # s(t) >= beta_0 eps ~ 2e-7: fine in float32
+            if self.net_level == "log_s":  # s(t) >= beta_0 eps ~ 2e-7: fine in float32
+                level = torch.log(self.s(t.to(x.dtype).clamp_min(self.level_t_min))) / 4
             else:
                 level = t.to(x.dtype)
             if self.net_kind == "mace":

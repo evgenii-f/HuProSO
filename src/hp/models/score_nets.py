@@ -48,6 +48,9 @@ def timestep_embedding(levels: torch.Tensor, dim: int, max_positions: int = 10_0
 # -2.75 (t = 0.002) to +0.33 (t = 1); the slowest channel turns about half a period over that range, the fastest one
 # half a period over 0.1 in c (s changing by a factor of 1.5), finer than the levels that inpainting and SDS use
 # (t = 0.002 and 0.005 are 0.44 apart). The DPoser embedding of 1000 c spans 0.016 to 160 periods per unit c.
+# Fitted to the training range only: the samplers go down to eps = 2e-4 (c = -3.74), where the fast channels give
+# embeddings never seen in training, and inpainting and Heun break (section 25 of the score report); RSGM therefore
+# holds the level at loss_t_min below it (RSGM.level_t_min, section 25.1).
 FITTED_PERIODS = (0.15, 5.0)
 
 

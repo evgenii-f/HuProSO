@@ -962,3 +962,21 @@ def test_the_fitted_time_embedding_needs_log_s_and_is_saved(tmp_path):
     save_model(model, tmp_path)
     loaded = load_model(tmp_path)
     assert loaded.net.time_embed == "fitted" and torch.allclose(loaded.score(x, t), model.score(x, t))
+
+
+def test_the_fitted_time_embedding_holds_the_level_below_the_training_range():
+    torch.manual_seed(0)
+    kw = dict(num_joints=19, net="timeres", net_width=32, net_blocks=2, net_embed=16, net_level="log_s",
+              loss_t_min=0.002)
+    model = build_model("rsgm", **kw, net_time_embed="fitted").eval()
+    plain = build_model("rsgm", **kw, net_time_embed="sinusoidal").eval()
+    assert model.level_t_min == 0.002 and plain.level_t_min == 0.0
+    with torch.no_grad():
+        model.net.last.weight.normal_()
+    x = roma.random_rotmat((1, 19)).expand(3, 19, 3, 3)
+    t = torch.tensor([2e-4, 1e-3, 0.002])
+    seen = []
+    model.net.register_forward_hook(lambda m, inp, out: seen.append(inp[1].clone()))
+    model.score(x, t)
+    assert torch.allclose(seen[0], seen[0][2].expand(3))  # one level below 0.002
+    assert not torch.allclose(model.score(x, t)[0], model.score(x, t)[2])  # the score still scales with the true t
