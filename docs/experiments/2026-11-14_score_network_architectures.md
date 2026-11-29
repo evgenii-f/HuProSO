@@ -8,7 +8,7 @@ puts the three networks side by side and proposes the one to try.
 
 ## Summary
 
-Updated 2026-11-25 (sections 6-22). Validation numbers only; no test was run for this line of work.
+Updated 2026-11-29 (sections 6-23). Validation numbers only; no test was run for this line of work.
 
 - **Skip connections or LayerNorm in the score network remove the drift of SDS at the smallest noise** and improve the
   hybrid (DPoser's optimization with the RSGM denoiser) by 15-17 mm on the legs and 10-14 mm on the arms over a plain
@@ -119,6 +119,12 @@ Updated 2026-11-25 (sections 6-22). Validation numbers only; no test was run for
 - **Take-away of the input line (harmonics, pairs, graphs; sections 18-21): closed.** No richer input improved the
   completion protocol; the limit we see is generalization at small noise, not the input, and neither the denoising loss
   nor the diagnostics (phase, hybrid) predicts the protocol. The list is in section 21.
+- **Depth does not help** (section 23, 17 cells at 5 blocks against their twins at 2): the findings of the factorial
+  hold (dropout, per-joint noise, the cost of LayerNorm: +2.00 mm on eight pairs, at the edge of its rule), the gain
+  of width in the inpainting mean disappears, depth itself moves nothing (+0.25 mm on 16 cells), and RDW at 5 blocks
+  (10.7M) is level with RDW at 2 (4.4M: 87.94 against 87.63 mm). Without residual the 5-block network does not train
+  (FID_val 0.42; at lr 1e-3 worse, still falling). In motion denoising at 40 mm every isotropic network is within
+  18.58-18.80 mm. Decision: `fact_RDW` at 2 blocks stays the network.
 
 ## 1. The three networks
 
@@ -1481,6 +1487,75 @@ batch 5 and 10). Responses: MPJPE and MPVPE per noise level. Validation only, no
 below about 0.3 mm in MPJPE are not read as effects. Reported as the tables of inpainting: depth 2 to 5 per cell, and
 every cell against fact_0.
 
+### 23.3. 2026-11-29: Results (validation, seed 10)
+
+All numbers from `explore/evaluation/factorial_depth/results.py`, its output in
+[2026-11-14_score_network_architectures_depth.txt](2026-11-14_score_network_architectures_depth.txt) (every cell at both
+depths, the rule per hypothesis, the LayerNorm pairs, denoising). Inpainting: 1000 validation poses, four occlusions,
+K = 10, the fixed point of section 13; generation: FID_val with Heun (50 network calls); hybrid: mean MPVPE over the
+four occlusions; denoising: MPJPE on 100 validation sequences.
+
+The leaders, inpainting mean / best of 10 (mm), APD (cm), FID_val:
+
+| cell | parameters | mean | best of 10 | APD | FID_val |
+|---|---|---|---|---|---|
+| RDW, 2 blocks | 4.4M | **87.63** | **48.82** | 6.31 | 0.0327 |
+| RDW, 5 blocks | 10.7M | 87.94 | 49.36 | 6.31 | **0.0318** |
+| RADW, 2 blocks | 4.4M | 88.08 | 50.65 | 5.87 | 0.0349 |
+| RAD, 5 blocks | 2.7M | 89.13 | 51.14 | 6.07 | 0.0414 |
+| fact_0 (plain TimeResNet) | 1.2M | 91.45 | 50.61 | 6.77 | 0.0334 |
+
+Depth does not change the best network: RDW at 5 blocks is level with RDW at 2 (0.3 mm in the mean, within the SE of
+about 1 mm of one seed; 0.5 mm worse in best of 10, 0.0009 better in FID_val) with 2.4 times the parameters.
+
+The rule of section 23 per hypothesis (mean effect over its pairs at 2 and 5 blocks; "reversed" needs the sign to
+flip and the two effects to differ by more than 2 mm in the mean, 0.5 mm in best of 10, 0.005 in FID_val or 6 mm in
+the hybrid):
+
+| hypothesis | pairs | mean | best of 10 | FID_val | hybrid |
+|---|---|---|---|---|---|
+| H1 width | 5 | -1.52 / +0.15, unresolved | -0.18 / -0.25, holds | -0.0043 / -0.0024, holds | -2.4 / -1.6, holds |
+| H2 dropout | 2 | -0.81 / -0.91, holds | -1.21 / -2.06, holds | +0.0019 / +0.0018, holds | -2.0 / -2.8, holds |
+| H3 LayerNorm, 8 pairs (23.1) | 8 | +2.33 / +2.00, holds | +0.95 / +0.17, unresolved | -0.0003 / -0.0022, holds | +3.8 / +2.7, holds |
+| H4 per-joint noise | 4 | +0.60 / +0.74, holds | +1.76 / +0.83, unresolved | +0.0064 / +0.0050, holds | -8.9 / -9.0, holds |
+| H6 no residual (RDW to DW) | 1 | +3.89 / +10.72, holds | +0.55 / +1.64, holds | +0.0021 / +0.3920, holds | +6.9 / +11.0, holds |
+
+(depth 2 / depth 5; inpainting in mm, hybrid in mm)
+
+- **The findings of the factorial hold at 5 blocks**: dropout helps, per-joint noise trades the hybrid (-9 mm at both
+  depths) for inpainting and generation, LayerNorm costs about 2 mm in the inpainting mean. The gain of width in the
+  inpainting mean is gone at depth 5 (-1.52 to +0.15 mm); in best of 10, FID_val and the hybrid it stays.
+- **LayerNorm (23.1)**: by the rule of 23.1 its penalty holds, at the edge: +2.00 mm on the mean of the eight pairs
+  against a threshold of 2 mm, six of eight pairs worse by 1.5-4.2 mm, RW to RNW and RADW to RNADW better by 1.0-1.3
+  mm. The two pairs of the first round alone (R, RW) looked neutral (+0.10 mm); they were the exception. With
+  LayerNorm the hypotheses are wider (APD +0.43 cm on average) and FID_val is lower in five of eight pairs, so part of
+  the higher mean at the fixed point is spread, not accuracy. The deciding pair, RDW to RNDW, is +3.30 mm: RDW stays.
+- **H5, depth itself**: over the 16 cells with residual, 5 blocks minus 2 blocks is +0.25 mm in the mean (range -1.8
+  to +4.4), -0.13 mm in best of 10, -0.0013 in FID_val, -0.7 mm in the hybrid: nothing beyond the noise of one seed.
+- **H6, residual matters more when deeper**: without residual the network at 5 blocks fails (DW: FID_val 0.42,
+  inpainting mean +7.1 mm over its depth-2 twin, validation loss 6.65 against 5.84). At lr 1e-3 it is far worse
+  (FID_val 2.25, inpainting mean 189 mm), and its validation loss is still falling at 30k (11.08 against 6.65
+  at lr 2e-3): the plain 11-layer network trains slowly, so it fails by its structure, not by a too large
+  learning rate. The narrowed lr rule of 23.1 is thus answered; the other cells were not rerun.
+
+Motion denoising (23.2), MPJPE on 100 validation sequences:
+
+- **At 40 mm the network does not matter**: every cell without per-joint noise, at both depths, is within 18.58-18.80
+  mm (fact_0 18.70, RDW 18.66 / 18.73), below the 0.3 mm the plan reads as an effect.
+- **At 100 mm** the cells are within 30.79-31.06 mm except D and DW at 2 blocks (31.98, 31.78), ND (31.25) and RDW and
+  DW at 5 blocks (34.57, 34.16). RDW at 5 blocks is worse on most sequences (median +2.9 mm against RDW at 2 blocks),
+  not on a few; RNDW and RND at 5 blocks are not (31.00, 31.04), so it is not a rule of dropout, width and depth.
+  One seed; we do not read more into it.
+- **The cells with per-joint noise are 10 mm worse** (28.7-29.4 / 40.8-41.3 mm): the SDS settings are those of an
+  isotropic network, and with the noise c_j s(t) the same t is up to 42 times more noise on the wide joints. Tuned,
+  per-joint noise reached 19.47 mm at 40 mm (report of 2026-11-18); these rows compare the settings, not the networks.
+
+Decision: **`fact_RDW` at 2 blocks stays the network** (it is the one of the completion fronts). Neither depth,
+LayerNorm nor per-joint noise improves it in inpainting, generation or denoising; the 5-block network costs 2.4 times
+the parameters and about 1.3 times the time per sample (38 / 64 against 26 / 50 us per pose at width 512 / 1024, the
+sampling time of the harness: Euler-Maruyama with 100 steps, batch 2000, RTX 4090, shared GPU, the minimum over the
+cells of an architecture).
+
 ## Conclusions
 
 1. Residual connections or LayerNorm are what a score network on SO(3) needs for score distillation at small noise:
@@ -1524,8 +1599,20 @@ every cell against fact_0.
    input is the limit (section 21, with the take-aways of the line). Reopen only with a new reason to expect a
    different result, such as a change of the data or of the noise that closes the gap. The pairs are neutral in
    generation and denoising too (section 22), so this line closes on completion, generation and denoising.
+8. Depth does not help (section 23): at 5 blocks (11 layers, 2.7-10.7M parameters) the findings of the factorial
+   hold (dropout helps, per-joint noise trades the hybrid for inpainting, LayerNorm costs about 2 mm), the gain of
+   width in the inpainting mean disappears, and no cell beats `fact_RDW` at 2 blocks. Without residual the deeper
+   network does not train in 30k steps. In motion denoising at 40 mm all isotropic networks are within 0.2 mm.
+   `fact_RDW` (2 blocks, width 1024, 4.4M) stays the network.
 
 ## What it does not show
+
+- The depth check (section 23): one seed per cell, so effects below about 1 mm in the inpainting mean are not
+  resolved; inpainting at the one fixed point of section 13, so cells of different spread are compared at different
+  APD (LayerNorm widens the hypotheses); one depth (5 blocks) and one budget (30k x 4096, lr 2e-3); the lr rule was
+  narrowed after the first round, and only DW was rerun. Denoising uses the SDS settings of RSGM 512x4 for every
+  network, so it compares the networks at one untuned point, and the cells with per-joint noise not at all; the
+  failure of RDW at 5 blocks at 100 mm is one run. Validation only; no test.
 
 - The pairs in generation and denoising (section 22): the SDS settings are those of another RSGM, and the same for all
   models; two seeds; validation only; the thresholds were set by the spread of two seeds of one model, so effects of
@@ -1593,6 +1680,17 @@ every cell against fact_0.
   model's, so the hybrid of an aniso model also uses DPoser-like noise per joint.
 
 ## Where things are
+
+- The depth check (section 23): branch `experimental/factorial-depth`; configs `fact_d5_<cell>` and `fact_d5_DW_lr0001`
+  in `scripts/train_rsgm_posedflow.py`; runs `~/data/experiments/factorial_depth/rsgm_posedflow_fact_d5_*_s10` (the
+  first 11 on workstation1, the next 7 trained on workstation2; weights of the 6 LayerNorm cells also on workstation1
+  and the Mac; on the Mac otherwise only `history.json`); responses `~/data/experiments/factorial_depth/responses.jsonl`
+  (first round) and `responses_round2.jsonl` (second), logs `run.log` and `run2.log` there, made by
+  `scripts/evaluate_factorial.py`; denoising cache `~/data/experiments/denoising/cache_factorial` (49 networks, logs
+  `factorial_ws1.log` and `factorial_ws1b.log` next to it), made by
+  `scripts/evaluate_denoising.py --split valid --match "RSGM fact"`; all numbers by
+  `explore/evaluation/factorial_depth/results.py`, its output
+  [2026-11-14_score_network_architectures_depth.txt](2026-11-14_score_network_architectures_depth.txt).
 
 - Per-axis noise and the alpha family (section 15): runs `~/data/experiments/factorial/rsgm_posedflow_fact_NA_x{,_a05,_a15}_s10`,
   `rsgm_posedflow_fact_NA_x_s11`, `rsgm_posedflow_fact_NA_s11` (on the Mac; seed 10 also on workstation2, the alpha
