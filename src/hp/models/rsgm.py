@@ -362,8 +362,8 @@ class RSGM(PoseModel):
             std = torch.as_tensor(rarity_std, dtype=torch.float64).reshape(-1)
             if mean.shape != (conditioning.RARITY_DIM,) or std.shape != mean.shape or not (std > 0).all():
                 raise ValueError("rarity_mean and rarity_std must have 3 entries, the std positive.")
-            self.register_buffer("rarity_mean", mean)
-            self.register_buffer("rarity_std", std)
+            self.register_buffer("rarity_mean", mean.float())  # float32: loadable on mps
+            self.register_buffer("rarity_std", std.float())
             self.register_buffer("rarity_bank", torch.zeros(rarity_bank, conditioning.RARITY_DIM))
             self.register_buffer("rarity_count", torch.zeros((), dtype=torch.long))
             self.rarity_drop = float(rarity_drop)
