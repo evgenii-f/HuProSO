@@ -919,3 +919,19 @@ def test_the_global_node_lets_a_joint_see_the_whole_pose_in_one_layer():
                 d[:, joint, i] = 1e-5
                 numeric += (model.velocity(exp_frame(x2, d), t) - model.velocity(exp_frame(x2, -d), t))[:, joint, i] / 2e-5
     assert torch.allclose(divergence, numeric, atol=1e-6)
+
+
+def test_the_timeres_net_with_the_input_in_every_layer_starts_at_zero_and_is_saved(tmp_path):
+    torch.manual_seed(0)
+    model = build_model("rsgm", num_joints=19, net="timeres", net_width=32, net_blocks=2, net_embed=16,
+                        net_input_in="layers", net_input_embed=8).eval()
+    plain = build_model("rsgm", num_joints=19, net="timeres", net_width=32, net_blocks=2, net_embed=16).eval()
+    assert model.num_parameters() > plain.num_parameters()
+    assert model.net.input is not None and model.net.first.dense_x is not None
+    x, t = roma.random_rotmat((4, 19)), torch.full((4,), 0.3)
+    assert torch.allclose(model.score(x, t), torch.zeros(4, 19, 3), atol=1e-6)  # zero-initialized last layer
+    with torch.no_grad():
+        model.net.last.weight.normal_()
+    save_model(model, tmp_path)
+    loaded = load_model(tmp_path)
+    assert loaded.net.input is not None and torch.allclose(loaded.score(x, t), model.score(x, t))

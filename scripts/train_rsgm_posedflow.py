@@ -173,6 +173,9 @@ for cell in DEPTH5:
         ANISO.add(f"fact_d5_{cell}")
 # The control without residual at lr 1e-3: did DW fail at depth 5 by its learning rate or by its structure?
 CONFIGS["fact_d5_DW_lr0001"] = CONFIGS["fact_d5_DW"] + ["train.lr=1e-3"]
+# The input in every layer (section 24 of the report): fact_RDW with a shared embedding of the rotations (128) added to
+# every layer through its own projection, as the time with time_in="layers". A quick probe, one seed.
+CONFIGS["fact_RDW_xin"] = CONFIGS["fact_RDW"] + ["model.args.net_input_in=layers"]
 # Outside the design: fact_NA with the small noise of the wide joints trained (section 13). With joint_scale the
 # smallest training noise of joint j is c_j s(loss_t_min), sqrt(c_j) times wider in angle than without it (1.4 deg for
 # the knees). tmin: loss_t_min = 2.2e-4, where max_j c_j s(t) equals s(0.002) of the isotropic networks; lik: the

@@ -1556,6 +1556,24 @@ the parameters and about 1.3 times the time per sample (38 / 64 against 26 / 50 
 sampling time of the harness: Euler-Maruyama with 100 steps, batch 2000, RTX 4090, shared GPU, the minimum over the
 cells of an architecture).
 
+## 24. 2026-11-29: The input in every layer (plan of a quick probe, written before the run)
+
+Question: does `fact_RDW` gain when the pose reaches every layer, not only the first? `net_input_in="layers"` in
+`score_nets.TimeResNet`: a shared embedding xemb = SiLU(Linear(rotations)) of size 128 is added to every layer
+through its own projection, as the time with `time_in="layers"` (an input skip, as in NeRF or DenseNet).
+Expectation, from sections 6, 21 and 23: small or none (the time in every layer did nothing, the network is only 5
+layers deep, the limit is generalization at small noise); the probe is cheap.
+
+Design: `fact_RDW_xin` = `fact_RDW` + `net_input_in=layers` (5.12M parameters against 4.43M), seed 10, c10, 30k x
+4096, lr 2e-3, under `~/data/experiments/factorial`; responses of `scripts/evaluate_factorial.py` (inpainting at the
+fixed point, generation with both samplers, the hybrid) and motion denoising (section 23.2 settings), validation only.
+Control: `fact_RDW` seed 10 (87.63 / 48.82 mm, APD 6.31 cm, FID_val 0.0327, denoising 18.66 / 30.84 mm).
+
+Rule, fixed now: one seed, so the probe decides only whether to spend a second seed and depth 5 on it. Go on if the
+inpainting mean is lower by more than 1 mm (about the SE of one seed) with best of 10 not worse by more than 0.5 mm and
+FID_val not worse by more than 0.003; stop (the line is closed) if the mean is not lower by 1 mm. Denoising and the
+hybrid are reported, not used for the decision. The extra 0.7M parameters are a confound only if it helps.
+
 ## Conclusions
 
 1. Residual connections or LayerNorm are what a score network on SO(3) needs for score distillation at small noise:

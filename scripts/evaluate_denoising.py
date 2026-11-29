@@ -104,6 +104,9 @@ MODELS.update({f"RSGM fact d2 {c}": dict(run=f"~/data/experiments/factorial/rsgm
 D5_ROOT = "~/data/experiments/factorial_depth"
 MODELS.update({f"RSGM fact d5 {c}": dict(run=f"{D5_ROOT}/rsgm_posedflow_fact_d5_{c}_s10/run_0001", method="dposer",
                                          settings=SDS) for c in D5})
+# the input in every layer (section 24 of the score report)
+MODELS["RSGM fact d2 RDW_xin"] = dict(run="~/data/experiments/factorial/rsgm_posedflow_fact_RDW_xin_s10/run_0001",
+                                      method="dposer", settings=SDS)
 
 
 def main() -> int:
