@@ -157,7 +157,7 @@ def make_objective(args, tag: str):
         _, row = evaluate(["generation", "--run", f"{label}={best}", "--like", "own", "--split", "valid", "--quick",
                            "--device", args.device])[label]
         w = row["wasserstein"]
-        for key in ("wasserstein", "recall", "precision", "FID", "APD"):
+        for key in ("wasserstein", "recall", "precision", "FID_val", "APD"):
             if key in row:
                 trial.set_user_attr(key, row[key])
         inp = f"{label} inp"
