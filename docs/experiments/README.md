@@ -9,7 +9,9 @@ A report: the question, a summary with the answer, the setup (data, models, sett
 numbers, the conclusions, what it does not show, and where the runs and caches are. Settings chosen on validation are
 reported with the rule that chose them; a test is run once. When to write one and the checklist are in `CLAUDE.md`
 and the skill `.claude/skills/experiment-report/SKILL.md` (agents use it; anyone can follow it). A line of work keeps
-one report: a later phase adds a dated section and updates the summary.
+one report: a later phase adds a dated section and updates the summary. A long line may instead keep a folder
+(`ace/`): its `README.md` is the one report (question, where the line stands, a row per phase) and each phase is a
+dated file next to it; the index links the folder's `README.md`.
 
 | date | report | in one line |
 |---|---|---|
@@ -25,4 +27,5 @@ one report: a later phase adds a dated section and updates the summary.
 | 2026-11-16 | [Motion denoising: RSGM against DPoser and PoseD-Flow](2026-11-16_motion_denoising_rsgm_vs_dposer.md) | PoseD-Flow's Tab. 3 protocol, test of 190 HumanEva chunks: tuned alike, RSGM 1536x6 with SDS ties DPoser in MPJPE with half the steps (−0.02 / −0.10 mm) and beats it by 0.19 mm at the same steps; MPVPE better at 40 mm, level at 100 mm; PoseD-Flow 0.9 / 5.2 mm behind; D-Flow does not suit diffusion priors; closed for now, HPS open |
 | 2026-11-18 | [Per-joint noise in motion denoising](2026-11-18_denoising_per_joint_noise.md) | Negative on validation: tuned, abl_residual_aniso 19.47 / 32.68 mm against isotropic abl_residual 18.63 / 30.83 (40 / 100 mm); the SDS of denoising now uses the model's per-joint noise |
 | 2026-11-22 | [Sampling rare training poses more often](2026-11-22_data_weighting.md) | A trade, not a gain: weights by rarity improve best of 10 of inpainting (0.4 mm at the allowed price) and lose generation (Wasserstein, precision); test: β 3.3 better with D-Flow (band mean 91.53 → 87.76 mm), no difference with inpainting and SDS; D-optimality, loss and seed disagreement not better than rarity; uniform sampling kept, D-Flow left open |
+| 2026-11-23 | [ACE energy (folder)](ace/README.md) | Negative as an input of the score network (ace_RDW: inpainting mean 89.36 against 86.64 mm). As an energy: linear with products of local rotations and joint densities (P+L) on a plateau, Wasserstein 15.93° against 14.86° for fact_RDW, inpainting 97.49 against 85.23 mm, ranks the network's hypotheses to 79.32 mm; an MLP embedding on P+L improves generation (15.31°, loss 6.090 against 5.951) and completion by 1.8 mm, below its rule; exact speed-ups of the score 2-4x; mixing with the network deferred, a cluster block on fact_RDW fails its gate |
 | 2026-11-27 | [Joint search of the RSGM training](2026-11-27_rsgm_joint_training_search.md) | Negative: 33 trials over network and training; the rule's trial 15 gains only by narrower hypotheses and fails 100 mm denoising (46.6 against 30.9 mm), its fixes lose the gains; `fact_RDW` stays |
