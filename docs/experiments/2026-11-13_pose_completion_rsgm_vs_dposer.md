@@ -40,6 +40,10 @@ hypervolume over APD 4.0-8.5 cm (band mean in mm, lower is better):
   recall and precision (16.05 / 11.35 / 12.13 deg against 16.21 / 11.42 / 12.42) and worse in FID; Heun 50 calls
   understates generation (W 17.07); denoising MPJPE 17.71-17.74 / 28.55-28.57 mm, level with the tuned DPoser.
 
+- **More resampling (section 20, test).** RePaint resampling up to 15 extends the inpainting front of `fact_RDW`
+  β 0 to APD 5.5 cm (81.65 mm at 5.52 cm, 6000 network calls per hypothesis): band mean 90.03 → 88.88 mm, still
+  behind DPoser's optimization (86.85); at equal APD DPoser's tuned t3 is 2.1 mm lower in the mean on the test.
+
 The dated bullets below are the history that led there.
 
 - **Best RSGM row: 512×4 with D-Flow and Heun EDM inside, 50 network calls**: best of 10 49.92 (PoseD-Flow 50.26,
@@ -1127,6 +1131,86 @@ run.
 `explore/evaluation/completion_diagnostics/seeds_fronts.py`; generation caches on workstation2 and workstation1 in
 `~/data/experiments/posedflow_comparison/cache` (rows `fact_RDW_s1{0,1}`, `rdw_s12`, `*_n{300,500,1000}`); the leaders'
 validation targets in `config/references/posedflow.yaml`.
+
+## 20. 2026-11-29: More resampling in the inpainting of `fact_RDW` β 0 (validation and test)
+
+**Question.** The inpainting front of `fact_RDW` β 0 (section 18) has no point below APD 6.25 cm on validation,
+and its best trials sat at the edge of the space of its study (resample r = 5, steps 400). Does more RePaint
+resampling extend it to lower APD, where DPoser's optimization and PoseD-Flow lead?
+
+**Probe** (1000 validation poses, K = 10, the guidance of t99, no replacement; `~/data/experiments/rsgm_rprobe/
+probe.log`): t99 again (r 5, steps 400) 86.17 / 48.04 mm / 6.21 cm; r 10, steps 400: 83.30 / 48.05 / 5.68; r 5,
+steps 800: 87.00 / 48.64 / 6.34. Resampling is the lever, steps are not.
+
+**Study** `rsgm_inpaint_mean_apd_rdw_b0_wide` (`config/completion_tuning/rsgm_inpaint_mean_apd_rdw_b0_wide.yaml`,
+rule written in its header before the study): the same model, method, 1000 validation poses, K and batch as
+`rsgm_inpaint_mean_apd_rdw_b0`; steps {200, 400}, guidance 0.01-0.5 (log), r {5, 7, 10, 12, 15}, EDM schedule,
+no replacement; the 13 trials of the old study inside this space imported, 40 run (workstation1, one GPU, about
+3 minutes per trial). Its trials join the "RDW b0 inpaint" front of `scripts/select_test_points.py`, the points
+chosen by the rule of section 15; the thresholds where the front did not change keep their points (tested already).
+Two new points, each run once on the 5000 test poses (`~/data/experiments/completion/test_wide.log`):
+
+| point | thresholds (cm) | r × steps = network calls per hypothesis | validation | test | test min per occlusion |
+|---|---|---|---|---|---|
+| wide t14 | 4.0, 4.5, 5.0 | 15 × 400 = 6000 | 82.41 / 48.33 / 5.37 | 81.65 / 47.91 / 5.52 | 47 |
+| wide t13 | 5.5 | 10 × 400 = 4000 | 83.09 / 47.70 / 5.65 | 82.13 / 46.75 / 5.79 | 31 |
+| t99 (unchanged) | 6.0 | 5 × 400 = 2000 | 86.16 / 47.64 / 6.25 | 84.61 / 46.31 / 6.36 | – |
+
+Guidance 0.0599 for both new points (that of t99). Mean / best of 10 MPVPE in mm, APD in cm, mean of the four
+occlusions. The points from 6.5 cm up (t40, t111, t105, t65, t56) are those of section 18.
+
+**The front over APD** (the measure of section 15; "≥ a": the lowest test mean among the points with APD ≥ a cm):
+
+| front | split | band mean | HV best of 10 | ≥ 4.0-5.5 | ≥ 6.0 | ≥ 6.5 | ≥ 7.0 | ≥ 7.5 | ≥ 8.0 | ≥ 8.5 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| RDW b0 inpaint, r ≤ 5 | validation | 91.39 | 71.41 | | | | | | | |
+| RDW b0 inpaint, r ≤ 15 | validation | 90.05 | 71.41 | | | | | | | |
+| DPoser, own optimization | validation | 89.24 | 71.46 | | | | | | | |
+| RDW b0 inpaint, r ≤ 5 | test | 90.03 | 76.45 | 84.6 | 84.6 | 90.1 | 91.1 | 99.2 | 99.2 | 104.8 |
+| RDW b0 inpaint, r ≤ 15 | test | **88.88** | 76.45 | 81.7 | 84.6 | 90.1 | 91.1 | 99.2 | 99.2 | 104.8 |
+| DPoser, own optimization | test | 86.85 | 82.04 | 79.6 | 88.0 | 88.0 | 88.0 | 90.7 | 94.7 | – |
+| PoseD-Flow, D-Flow | test | 93.28 | 59.11 | 79.3-86.0 | 88.7 | 88.7 | 92.7 | 105.6 | 105.6 | – |
+
+The band means and hypervolumes by `hp.evaluation.fronts.hypervolume` on the numbers of the points; the 90.03
+recomputed here from the test logs is the 90.05 of section 18 up to rounding.
+
+**Against the nearest points of the leaders on the test:**
+
+| row | mean | best of 10 | APD | network calls per hypothesis |
+|---|---|---|---|---|
+| RSGM `fact_RDW` β 0, inpaint wide t14 | 81.65 | 47.91 | 5.52 | 6000 |
+| RSGM `fact_RDW` β 0, inpaint wide t13 | 82.13 | 46.75 | 5.79 | 4000 |
+| DPoser full, own optimization t3 (tuned) | **79.59** | **44.95** | 5.63 | – |
+| DPoser full, own optimization (their protocol) | 81.19 | 47.22 | 5.36 | – |
+| PoseD-Flow, D-Flow t17 | 81.40 | 49.13 | 5.10 | – |
+| PoseD-Flow, their protocol | 79.65 | 50.26 | 4.61 | – |
+
+**Reading.**
+
+1. **More resampling moves the inpainting front down to APD 5.4-5.8 cm**: the band mean drops by 1.34 mm on
+   validation and 1.15 mm on the test; the best of 10 hypervolume does not change (t99 already had the lowest best
+   of 10 from 6.36 cm down).
+2. **It does not overtake DPoser's own optimization.** On validation t14 / t13 lay 0.6 mm below DPoser full t3 in the
+   mean at equal APD; on the test t3 is 2.1 mm lower in the mean and 1.8 mm lower in best of 10. t3 gains 4.1 mm
+   from validation to test, our points 0.8-1.0 mm (PoseD-Flow's 4-5 mm), so the order at equal APD turns between
+   the splits; the fronts as a whole keep their order (DPoser 89.24 / 86.85 against 90.05 / 88.88).
+3. **Against the papers' protocols** t14 is level with DPoser's defaults (0.5 mm worse in the mean, 0.7 mm in best of
+   10, 0.16 cm more APD) and with PoseD-Flow's tuned D-Flow t17 in the mean (+0.25 mm) with 1.2 mm better best of
+   10.
+4. **The price is the network calls**: 2-3 times those of t99, 31-47 minutes per occlusion on the test.
+5. The rule of the data-weighting fronts calls a band-mean difference of at least 1 mm a difference: the gain of
+   1.15 mm is just above it, on one seed of one network.
+
+**Not shown.** One training seed; the new points are tested once each. DPoser full is trained on the full data,
+`fact_RDW` on c10. The network calls of DPoser's optimization and PoseD-Flow's D-Flow are not counted here. The
+refinement of inpainted hypotheses with a short SDS (a new method) is not tried.
+
+**Where.** Study `~/data/experiments/completion/optuna/rsgm_inpaint_mean_apd_rdw_b0_wide.{db,json,log}`; test rows
+`RDW b0 factorial/rsgm_posedflow_fact_RDW_s10, rsgm_inpaint_mean_apd_rdw_b0_wide t1{3,4}` in
+`config/completion_test_points.yaml`, caches in `~/data/experiments/completion/cache/` (copied with their
+modification times: the cache checks them); the validation fronts by
+`explore/evaluation/rsgm_joint/plot_inpaint_wide_fronts.py`, all fronts on both splits in
+`explore/evaluation/completion_fronts.ipynb` (family "RDW β 0, r ≤ 15").
 
 ## What it does not show
 
