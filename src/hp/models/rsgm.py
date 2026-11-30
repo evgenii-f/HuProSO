@@ -87,8 +87,18 @@ inputs = "local+ace" gives it, next to the matrices, the ACE descriptors of the 
 distances and angles between the joint positions in Chebyshev and Legendre polynomials and the twist of the bones,
 z-scored by their mean and std on the training poses (ace_statistics; the arguments ace_mean and ace_std, kept as
 buffers). Also a function of x only.
+
+base = "fisher" makes the network a correction to the score of a fixed pairwise matrix-Fisher energy E_F of the clean
+poses (hp.models.fisher_energy, a fit of explore/ace_energy/boltzmann.py, kept as buffers):
+score(x, t) = a(s) (-grad E_F(x)) + net(x, t), a(s) = 1 / (1 + s_j(t) / base_s0). At small noise p_t is near p_0 and
+the base is near the true score; at large noise the score of the clean energy is wrong and a(s) takes it out. The
+shrinkage follows the least-squares scale of the base against the denoising target per noise band
+(explore/ace_energy/fisher_base_check.py: s0 = 0.0023 on validation poses). The loss, the samplers and the likelihood
+use score() and so the sum.
 """
 import math
+import warnings
+from pathlib import Path
 from typing import Optional, Sequence
 
 import roma
@@ -99,6 +109,7 @@ from torch.func import jacfwd, vmap
 from hp.data.amass_cfg import AmassJoints4Learning
 from hp.models import conditioning, igso3
 from hp.models.ace_features import AceFeatures
+from hp.models.fisher_energy import FisherEnergy
 from hp.models.graph_nets import GraphScoreNet
 from hp.models.score_nets import TimeResNet
 from hp.models.so3_harmonics import PAIR_INDEX, WIGNER_PAIRS, pair_wigner_features, wigner_features
@@ -313,9 +324,17 @@ class RSGM(PoseModel):
         net_input_embed: int = 128,  # (score_nets.TimeResNet input_in, input_embed)
         joint_scale: Optional[Sequence[float]] = None,  # c [J]: the Brownian time c_j s(t) per joint (module doc)
         joint_cov: Optional[Sequence[float]] = None,  # [J * 9]: the noise of each joint shaped by it (aniso_x, module doc)
+        base: Optional[str] = None,  # "fisher": the network is a correction to the score of a Fisher energy (module doc)
+        base_fit: Optional[str] = None,  # of base="fisher": the fit (explore/ace_energy/boltzmann.py) read at construction
+        base_degrees: Sequence[int] = (2, 3),  # its one-body Wigner degrees
+        base_s0: float = 0.0023,  # the shrinkage a(s) = 1 / (1 + s / s0) of its score with the noise
     ):
         if representation != "matrix":
             raise ValueError("RSGM works on rotation matrices directly; use representation='matrix'.")
+        if base not in (None, "fisher"):
+            raise ValueError(f"Unknown base '{base}'. Use None or 'fisher'.")
+        if base is not None and (num_joints != len(PARENTS19) or base_s0 <= 0):
+            raise ValueError(f"base='{base}' needs the {len(PARENTS19)} joints of AmassJoints4Learning and base_s0 > 0.")
         if net not in ("mlp", "timeres", "mace"):
             raise ValueError(f"Unknown net '{net}'. Use 'mlp', 'timeres' or 'mace'.")
         if net == "mace" and (num_joints != len(PARENTS19) or inputs != "local" or cond_dim or condition):
@@ -417,6 +436,14 @@ class RSGM(PoseModel):
                 raise ValueError("joint_cov must be positive definite.")
             axes, shape = vec.float(), (lam / lam.mean(-1, keepdim=True)).float()
             self.has_log_prob = False  # this instance: the kernels are not the transitions of one SDE (module doc)
+        self.base, self.base_s0 = base, float(base_s0)
+        self.base_energy = None
+        if base == "fisher":  # buffers: the fit is saved with the weights; without base_fit they come from the weights
+            self.base_energy = FisherEnergy(num_joints, base_degrees)
+            if base_fit is not None and Path(base_fit).expanduser().is_file():
+                self.base_energy.from_fit(base_fit)
+            elif base_fit is not None:
+                warnings.warn(f"base_fit {base_fit} not found: the Fisher energy is zero until weights are loaded.")
         self.register_buffer("joint_axes", axes)
         self.register_buffer("joint_shape", shape)
         c_lo, c_hi = (1.0, 1.0) if joint_scale is None else (float(c.min()), float(c.max()))
@@ -541,7 +568,20 @@ class RSGM(PoseModel):
 
     def score(self, x: torch.Tensor, t: torch.Tensor, f: Optional[torch.Tensor] = None) -> torch.Tensor:
         """Score of p_t at x [B, J, 3, 3] and times t [B], as coordinates [B, J, 3] in the frame of x; f [B, F] are
-        the features of the condition (cond_features; None or [B, 0] for an unconditional model)."""
+        the features of the condition (cond_features; None or [B, 0] for an unconditional model). With a base, the
+        network's output is added to a(s) times the score of the base energy (module doc)."""
+        out = self.net_score(x, t, f)
+        if self.base_energy is None:
+            return out
+        return out + self.base_scale(t.to(x.dtype))[..., None] * self.base_energy.score(x)
+
+    def base_scale(self, t: torch.Tensor) -> torch.Tensor:
+        """a(s) = 1 / (1 + s_j(t) / s0) [B, J]: the score of the clean base energy shrunk with the noise (the
+        least-squares scale of explore/ace_energy/fisher_base_check.py follows this form)."""
+        return 1.0 / (1.0 + self.joint_s(t) / self.base_s0)
+
+    def net_score(self, x: torch.Tensor, t: torch.Tensor, f: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """The score network's part of the score (all of it without a base)."""
         b, t_col = x.shape[0], t[:, None].to(x.dtype)
         inputs = [x.reshape(b, -1)]
         if self.inputs == "local+global":

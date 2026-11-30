@@ -277,6 +277,12 @@ ACE_INPUT = ["model.args.inputs=local+ace"]
 CONFIGS["ace_RDW"] = CONFIGS["fact_RDW"] + ACE_INPUT
 CONFIGS["ace_N"] = CONFIGS["fact_N"] + ACE_INPUT
 STD_FLOOR = 0.1  # the smallest std of a descriptor (ace_statistics): |z| <= 20 at any noise
+# The network as a correction to the score of the Fisher energy (base="fisher", hp.models.fisher_energy): fact_RDW with
+# score = a(s) (-grad E_F) + net, E_F the maximum-likelihood pairwise matrix Fisher with one-body D^2, D^3
+# (docs/experiments/ace/2026-11-27_fisher_boltzmann.md), a(s) = 1 / (1 + s / 0.0023) (fisher_base_check.py). The pair
+# fact_RDW / fisher_RDW differs by the base only. Rule and plan: docs/experiments/ace/2026-11-30_fisher_residual.md.
+FISHER_FIT = "~/data/experiments/ace/pl/energy_bm_w123.pt"
+CONFIGS["fisher_RDW"] = CONFIGS["fact_RDW"] + ["model.args.base=fisher", f"model.args.base_fit={FISHER_FIT}"]
 # ----------------------------------------------------------------------------------------
 
 
@@ -411,6 +417,9 @@ def main() -> int:
             stats = fitted_ace_statistics(rotations, split, args.run_root, frames)
             argv += [f"model.args.ace_mean={json.dumps(stats['ace_mean'])}",
                      f"model.args.ace_std={json.dumps(stats['ace_std'])}"]
+        fits = [a.split("=", 1)[1] for a in argv if a.startswith("model.args.base_fit=")]
+        if fits and not Path(fits[-1]).expanduser().is_file():
+            raise SystemExit(f"{config}: the base fit {fits[-1]} is missing (copy it from the Mac first).")
         if config in ANISO:
             stats = fitted_z_statistics(rotations, split, args.run_root, frames)
             alpha = ALPHA.get(config, 1.0)
