@@ -109,9 +109,49 @@ rule does not use it.
   `fisher_RDW` on its own front (a study). The second is the only fair way to read the -0.44 mm to the front; it would
   be announced as a study first.
 
+## 2026-11-30: calibration of the judges
+
+**Question.** The network's log p and the Fisher energy pick among the network's 10 inpainting hypotheses equally well
+(76.67 against 76.43 mm, [energy head](2026-11-28_energy_head.md)). Do they recognise the true pose, or do they pick
+the most central hypothesis?
+
+**Setup.** `explore/ace_energy/calibration.py`: the first 200 poses of the 1000-pose validation draw, 4 occlusions, the
+10 hypotheses of the network (`diag2/inpaint_network_rank.pt`: `fact_RDW`-type reference network, DPS inpainting at a
+tuned point, 400 steps, EDM, guidance 0.049, resample 5) and the true pose. The rank of the truth among the 11 by a
+score (0: the truth scores best); if the hypotheses were draws of the true conditional and the judge preferred neither,
+the rank would be uniform (mean 5, P(0) = P(10) = 0.09). The visible joints of the hypotheses equal the truth, so only
+the hidden joints differ. Control: the Fisher energy ranks the truth among the Fisher model's own exact Gibbs
+completions of the same poses (`pl/inpaint_bm_w123_long_3000.pt`, 3000 sweeps).
+
+| judge, hypotheses | mean rank of the truth | P(best) | P(worst) | truth - median hypothesis (nats) |
+|---|---|---|---|---|
+| network log p, network completions | 8.03 [7.84, 8.21] | 0.01 | 0.45 | -5.63 [-6.05, -5.22] |
+| Fisher, network completions | 7.08 [6.86, 7.29] | 0.03 | 0.34 | -3.46 [-3.89, -3.05] |
+| Fisher, Fisher's own completions (control) | 4.63 [4.36, 4.90] | 0.22 | 0.17 | -1.33 [-1.87, -0.80] |
+
+800 pose-occlusion pairs; 95% intervals by bootstrap over them. Per occlusion the order is the same; the truth is
+ranked lowest for the trunk (log p 8.61, Fisher 8.05) and the arms (8.38, 7.39). Log:
+`~/data/experiments/ace/fisher_residual/calibration.log`.
+
+- **Neither judge recognises the truth.** Both put it below most of the network's hypotheses; the network's own
+  log p puts it last in 45% of the cases.
+- **The network's completions are more central than the truth, by an independent judge.** The same Fisher energy
+  ranks the truth near uniformly among the Fisher model's own exact draws (4.63; the histogram is U-shaped, as its
+  draws are too wide), but at 7.08 among the network's. So the network's hypotheses at this tuned point lie in
+  denser regions than the true poses: the sampler point is mode-seeking, which the tuning objective (the mean MPVPE
+  at an APD floor) rewards.
+- **Consequence for the judges.** The gain of selecting by log p or by Fisher (-9 mm against the mean of 10) is the
+  gain of taking the most central hypothesis, not of finding the true one; a judge is not a detector of correct
+  completions. The rank of the truth under a fixed judge is a cheap measure of the calibration of a completion sampler,
+  next to its APD.
+
+What it does not show: one sampler point and one network; whether a less mode-seeking point would trade mean MPVPE for
+best of 10 (that would be a study of the completion settings, not run).
+
 ## Where things are
 
 - Runs: `~/data/experiments/ace/fisher_residual/rsgm_posedflow_fisher_RDW_s{10,11,12}/run_0001` (Mac and workstation1);
   logs `train.log`, `valid.log`, reports `valid/fisher_RDW_s1N_valid.md`, check 0 `base_check.log`.
 - Code: `src/hp/models/fisher_energy.py`, RSGM `base="fisher"` (`src/hp/models/rsgm.py`), config `fisher_RDW`
-  (`scripts/train_rsgm_posedflow.py`), `explore/ace_energy/fisher_base_check.py`, `tests/test_fisher_energy.py`.
+  (`scripts/train_rsgm_posedflow.py`), `explore/ace_energy/fisher_base_check.py`, `tests/test_fisher_energy.py`,
+  `explore/ace_energy/calibration.py` (log p of the true poses: `fisher_residual/calibration_truth_logp.pt`).
