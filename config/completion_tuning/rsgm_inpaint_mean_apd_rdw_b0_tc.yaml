@@ -1,0 +1,38 @@
+# Inpainting of RSGM fact_RDW at beta 0 with resampling only above a time t_c (rsgm_inpaint resample_above, dev
+# 8a605aa): the r steps of RePaint are repeated only while t > t_c, one pass below. A probe on the same 1000 validation
+# poses (2026-11-30, ~/data/experiments/rsgm_tcprobe/probe.log, steps 400, guidance of t99, no replacement) put all four
+# of its points 1.3-2.0 mm below the front of rsgm_inpaint_mean_apd_rdw_b0(_wide) at equal APD, but at APD 6.9-7.8 cm:
+# r 20 / t_c 0.05 89.58 / 48.81 / 6.87; r 30 / 0.1 92.94 / 49.63 / 7.35; r 40 / 0.2 96.49 / 50.10 / 7.78; r 30 / 0.2
+# 97.30 / 50.54 / 7.84. On that front r sets the APD (r 15: 5.4 cm, r 10: 5.7, r 5: 6.2-7, r 2-3: 7-7.8), t_c moves it
+# right, steps 400 hold almost every front point at r >= 2 and guidance 0.03-0.09 tunes it. So: steps fixed at 400,
+# r from 10 to 40, t_c from 0 (resampling everywhere, as before) to 0.2, guidance searched. The six finished trials of
+# rsgm_inpaint_mean_apd_rdw_b0_wide inside this space (steps 400, r 10 / 15, t_c 0) are imported, not run again; the
+# probe's four settings are run first, so that they are trials of the study. Network calls per hypothesis
+# (hp.models.inpainting.resample_calls): 1480 (r 10, t_c 0.2) to 16000 (r 40, t_c 0), 5830 on average over the grid.
+# Choice for the test, written before the study: the family "RDW b0" (scripts/select_test_points.py, OWN_FAMILIES), so
+# its trials join that inpaint front, by the rule of that script (10 thresholds of APD from 4.0 to 8.5 cm: the lowest
+# mean with APD at or above the threshold); the thresholds where the front does not change keep their points (tested
+# already); one test per new point, reported with its network calls per hypothesis.
+model: ~/data/experiments/factorial/rsgm_posedflow_fact_RDW_s10/run_0001
+method: inpaint
+objective: mean_apd
+poses: 1000
+n_trials: 46  # 6 imported + 40 run
+batch: 500
+params:
+  resample: [10, 15, 20, 30, 40]
+  resample_above: [0.0, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2]
+  guidance: {low: 0.02, high: 0.2, log: true}
+fixed:
+  steps: 400
+  schedule: edm
+  replace: false
+import:
+  study: rsgm_inpaint_mean_apd_rdw_b0_wide
+  trials: [13, 14, 31, 34, 47, 49]
+  params: {resample_above: 0.0}
+first:  # the probe's settings
+  - {resample: 20, resample_above: 0.05, guidance: 0.059887721615271915}
+  - {resample: 30, resample_above: 0.1, guidance: 0.059887721615271915}
+  - {resample: 40, resample_above: 0.2, guidance: 0.059887721615271915}
+  - {resample: 30, resample_above: 0.2, guidance: 0.059887721615271915}
