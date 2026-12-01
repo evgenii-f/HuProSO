@@ -72,6 +72,37 @@ def test_resample_above_repeats_only_the_steps_above_it(monkeypatch):
     assert resample_calls(model, 4, "uniform", 3) == 12
 
 
+def test_a_late_start_runs_only_the_steps_below_it(monkeypatch):
+    model = small_rsgm()
+    calls = []
+    real = model.score
+    monkeypatch.setattr(model, "score", lambda x, t: calls.append(float(t[0])) or real(x, t))
+    observed = roma.random_rotmat(2 * 19).view(2, 19, 3, 3)
+    visible = torch.arange(19) < 5
+    times = model.sample_times(4, "uniform")  # 1, 0.75, 0.5, 0.25: the first time <= 0.6 is 0.5
+    rsgm_inpaint(model, observed, visible, steps=4, resample=3, resample_above=0.6, init=observed, start=0.6)
+    assert calls == pytest.approx([float(times[2]), float(times[3])], abs=1e-6)
+    assert len(calls) == resample_calls(model, 4, "uniform", 3, 0.6, start=0.6)
+    assert resample_calls(model, 4, "uniform", 3, 0.6, start=None) == resample_calls(model, 4, "uniform", 3, 0.6)
+    with pytest.raises(ValueError):
+        rsgm_inpaint(model, observed, visible, steps=4, start=0.6)
+
+
+def test_a_late_start_from_the_point_mass_stays_at_it(monkeypatch):
+    """Started at small noise from the pose x* of a point-mass prior, the hidden joints stay near x*; started at t = 1
+    with start=None the init is the state at t = 1, as before."""
+    model = small_rsgm()
+    target = roma.random_rotmat(19).view(1, 19, 3, 3)
+    monkeypatch.setattr(model, "score", lambda x, t: -roma.rotmat_to_rotvec(target.transpose(-1, -2) @ x)
+                        / model.s(t)[:, None, None])
+    observed = roma.random_rotmat(3 * 19).view(3, 19, 3, 3)
+    visible = torch.arange(19) < 10
+    torch.manual_seed(1)
+    out = rsgm_inpaint(model, observed, visible, steps=200, schedule="edm", init=target.expand(3, -1, -1, -1),
+                       start=0.05)
+    assert angle(out[:, ~visible], target[:, ~visible].expand(3, -1, -1, -1)).max() < 0.01
+
+
 def test_resample_above_zero_is_the_default():
     model = small_rsgm()
     observed = roma.random_rotmat(2 * 19).view(2, 19, 3, 3)

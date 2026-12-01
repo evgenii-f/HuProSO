@@ -24,6 +24,11 @@ A model with per-joint noise (RSGM.joint_scale) has the Brownian time s_j(t) of 
 the replacement and of the resampling, the one-step denoising and the drift and diffusion of the reverse step (beta_j)
 are then those of each joint; the isotropic model is unchanged.
 
+A late start (`start` = t_s with `init`): the loop begins at the first grid time t_0 <= t_s from the given poses
+noised by IGSO(3) of s(t_0) on every joint (as the forward process would, SDEdit, Meng et al. 2022), instead of
+uniform rotations at t = 1; the hidden joints of init (e.g. draws of another model of the conditional) choose the mode,
+the steps below t_0 refine it.
+
 At the end the visible joints are replaced by the observation. Replacement and guidance can be used alone or
 together; with neither, the result is an unconditional sample of the prior with the observed joints pasted in.
 """
@@ -86,20 +91,24 @@ def _guidance(model: RSGM, x: torch.Tensor, t: torch.Tensor, y: torch.Tensor, vi
 @torch.no_grad()
 def rsgm_inpaint(model: RSGM, observed: torch.Tensor, visible: torch.Tensor, steps: int = 200,
                  schedule: str = "uniform", resample: int = 1, guidance: float = 0.0, replace: bool = True,
-                 init: Optional[torch.Tensor] = None, resample_above: float = 0.0) -> torch.Tensor:
+                 init: Optional[torch.Tensor] = None, resample_above: float = 0.0,
+                 start: Optional[float] = None) -> torch.Tensor:
     """Poses [B, J, 3, 3] that keep the visible joints (bool [J]) of `observed` [B, J, 3, 3] and fill the others by
     the reverse process of RSGM (see the module doc). steps: reverse steps from t = 1 to eps, on the grid `schedule`
     ("uniform" or "edm", RSGM.sample_times); resample: r of RePaint; guidance: the step size of the DPS term (0: none);
     replace: the replacement of the visible joints; init: the start at t = 1 (default: uniform rotations);
-    resample_above: resample only at the steps with t > resample_above (default 0: at every step).
+    resample_above: resample only at the steps with t > resample_above (default 0: at every step); start: begin at the
+    first grid time t_0 <= start from init noised to s(t_0) (init then holds clean poses, and is required).
     Network calls: resample per step with t > resample_above, one per other step (with a backward pass each when
-    guidance > 0); steps * resample by default (resample_calls)."""
+    guidance > 0), over the steps from t_0; steps * resample by default (resample_calls)."""
     if resample < 1 or steps < 1:
         raise ValueError(f"steps and resample must be >= 1, got {steps}, {resample}.")
     if not replace and guidance <= 0:
         raise ValueError("use replace=True, guidance > 0 or both: with neither the observation is not used.")
     if model.joint_axes is not None:
         raise NotImplementedError("rsgm_inpaint has no per-axis noise (joint_cov) yet.")
+    if start is not None and init is None:
+        raise ValueError("start needs init: the poses that are noised to the first grid time <= start.")
     device, dtype = model.device, model.dtype
     n, joints = observed.shape[:2]
     y = observed.to(device, dtype)
@@ -111,7 +120,12 @@ def rsgm_inpaint(model: RSGM, observed: torch.Tensor, visible: torch.Tensor, ste
         x = init.to(device, dtype).reshape(n, joints, 3, 3)
     times = model.sample_times(steps, schedule)
     n_vis = int(vis.sum())
-    for i in range(steps):
+    first = _first_step(times, start)
+    if first:
+        t0 = times[first]
+        s0 = model.s(t0) if model.joint_scale is None else model.joint_s(t0.reshape(1))[0]
+        x = exp_frame(x, _noise(model, s0, torch.ones(joints, dtype=torch.bool), n))
+    for i in range(first, steps):
         t64, t_next64 = times[i], times[i + 1]
         t = t64.to(device, dtype).expand(n)
         dt = (t64 - t_next64).to(device, dtype)
@@ -138,12 +152,18 @@ def rsgm_inpaint(model: RSGM, observed: torch.Tensor, visible: torch.Tensor, ste
     return torch.where(seen, y, x)
 
 
+def _first_step(times: torch.Tensor, start: Optional[float]) -> int:
+    """The index of the first grid time <= start among the step times (0 without a start)."""
+    return 0 if start is None else int((times[:-1] > start).sum())
+
+
 def resample_calls(model: RSGM, steps: int, schedule: str = "uniform", resample: int = 1,
-                   resample_above: float = 0.0) -> int:
+                   resample_above: float = 0.0, start: Optional[float] = None) -> int:
     """The network calls per hypothesis of rsgm_inpaint with these settings."""
-    times = model.sample_times(steps, schedule)[:-1]
+    times = model.sample_times(steps, schedule)
+    times = times[_first_step(times, start):-1]
     above = int((times > resample_above).sum())
-    return above * resample + (steps - above)
+    return above * resample + (len(times) - above)
 
 
 # ---- the same for DPoser: the reverse sub-VP SDE in its z-scored axis-angle space ----
