@@ -43,6 +43,10 @@ hypervolume over APD 4.0-8.5 cm (band mean in mm, lower is better):
 - **More resampling (section 20, test).** RePaint resampling up to 15 extends the inpainting front of `fact_RDW`
   β 0 to APD 5.5 cm (81.65 mm at 5.52 cm, 6000 network calls per hypothesis): band mean 90.03 → 88.88 mm, still
   behind DPoser's optimization (86.85); at equal APD DPoser's tuned t3 is 2.1 mm lower in the mean on the test.
+- **Own SDS with the per-axis noise (2026-11-29, section 26 of the score network report).** A ninth front, RSGM's own
+  SDS on `fact_NA_x` (per-axis noise), tuned like the others and tested by the rule of section 15: on par with DPoser
+  c10 on validation (band mean 90.93 against 90.72 mm), 93.71 mm on the test against 86.85 for DPoser's own
+  optimization and 96.67 for `fact_RDW` with own SDS. The order of section 15 stands.
 
 The dated bullets below are the history that led there.
 
