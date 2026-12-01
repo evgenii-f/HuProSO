@@ -64,7 +64,7 @@ class TrainConfig:
     scheduler: str = "step"  # "step" as in the paper, "cosine" (decay to 0 after a linear warm-up), or "none"
     lr_step_fraction: float = 0.7  # StepLR: the learning rate decays at multiples of this share of max_iterations
     lr_gamma: float = 0.5
-    warmup_steps: int = 0  # cosine: steps of the linear warm-up
+    warmup_steps: int = 0  # cosine and step: steps of the linear warm-up
     clip_grad_norm: Optional[float] = 1.0  # None: no clipping
     ema_decay: Optional[float] = None  # e.g. 0.999; None: no EMA
     valid_interval: int = 500
@@ -233,7 +233,13 @@ class Trainer:
         self.ema = EMA(self.model, c.ema_decay) if c.ema_decay else None
         self.optimizer = make_optimizer(self.model.parameters(), c)
         self.scheduler = None
-        if c.scheduler == "step":
+        if c.scheduler == "step" and c.warmup_steps:  # a linear warm-up, then the steps of StepLR
+            def stepped(step):
+                return min(1.0, (step + 1) / c.warmup_steps) * c.lr_gamma ** int(
+                    step // (c.lr_step_fraction * c.max_iterations))
+
+            self.scheduler = torch.optim.lr_scheduler.LambdaLR(self.optimizer, stepped)
+        elif c.scheduler == "step":
             self.scheduler = torch.optim.lr_scheduler.StepLR(
                 self.optimizer, step_size=c.lr_step_fraction * c.max_iterations, gamma=c.lr_gamma
             )

@@ -247,6 +247,18 @@ ANISO_X.add("mace_x")
 CONFIGS["mace_g_x"] = CONFIGS["mace_x"] + ["model.args.net_global=true"]
 ANISO.add("mace_g_x")
 ANISO_X.add("mace_g_x")
+# Self-attention over the joints (net="attn", hp.models.attention_nets, docs/attention_score_plan.md): the noise, data
+# and budget of fact_RDW (isotropic, c10, 30k x 4096), 19 tokens, width 256, 4 blocks, 4 heads, dropout 0.1, a bias by
+# the distance on the tree, the time by AdaLN-zero (4.8M parameters against 4.4M). The lr check (3e-4, 1e-3, 2e-3,
+# 1000 warm-up steps) and the ablation with the rotations relative to the root in the tokens (attn_G; its lr is given
+# as train.lr=... once the check has chosen it).
+ATTN = ABL_BASE + ["model.args.net=attn", "model.args.net_width=256", "model.args.net_blocks=4",
+                   "model.args.net_heads=4", "model.args.dropout=0.1", "train.warmup_steps=1000",
+                   "train.data_on_device=true"]
+CONFIGS["attn_lr00003"] = ATTN + ["train.lr=3e-4"]
+CONFIGS["attn_lr0001"] = ATTN + ["train.lr=1e-3"]
+CONFIGS["attn_lr0002"] = ATTN + ["train.lr=2e-3"]
+CONFIGS["attn_G"] = ATTN + ["model.args.net_tokens=local+global"]
 # fact_RDW one step further along width, the strongest factor of the factorial for inpainting
 CONFIGS["fact_RDW_w2048"] = CONFIGS["fact_RDW"] + ["model.args.net_width=2048"]
 # The data-weighting study (explore/evaluation/data_weighting/rarity.py): the network of fact_RDW of the factorial
@@ -432,6 +444,7 @@ def main() -> int:
         kind = args_.get("net", "mlp")
         net = (f"timeres {args_.net_width} x {args_.net_blocks} blocks" if kind == "timeres"
                else f"graph {args_.net_width} channels x {args_.net_blocks} layers" if kind == "mace"
+               else f"attention {args_.net_width} x {args_.net_blocks} blocks" if kind == "attn"
                else f"hidden {list(args_.hidden)}")
         plan = (f"{net}, weighting {args_.weighting}, lr {t.lr}, {t.max_iterations:,} steps x batch {t.batch_size} = "
                 f"{t.max_iterations * t.batch_size / frames:.1f} epochs")

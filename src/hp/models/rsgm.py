@@ -99,6 +99,7 @@ from torch.func import jacfwd, vmap
 from hp.data.amass_cfg import AmassJoints4Learning
 from hp.models import conditioning, igso3
 from hp.models.ace_features import AceFeatures
+from hp.models.attention_nets import AttentionScoreNet
 from hp.models.graph_nets import GraphScoreNet
 from hp.models.score_nets import TimeResNet
 from hp.models.so3_harmonics import PAIR_INDEX, WIGNER_PAIRS, pair_wigner_features, wigner_features
@@ -297,7 +298,8 @@ class RSGM(PoseModel):
         ace_hops: int = 2,  # and the bones from the centre of a triple to its ends
         time_features: int = 0,  # sin and cos of t at this many frequencies, next to t itself; 0: t alone
         net: str = "mlp",  # "mlp": Linear-activation layers of `hidden`, t at the input; "timeres": score_nets.TimeResNet;
-        # "mace": graph_nets.GraphScoreNet on the joints and graph_edges() (its channels net_width, layers net_blocks)
+        # "mace": graph_nets.GraphScoreNet on the joints and graph_edges() (its channels net_width, layers net_blocks);
+        # "attn": attention_nets.AttentionScoreNet, self-attention over the joints (width net_width, net_blocks blocks)
         net_width: int = 1024,  # of net="timeres": the width,
         net_blocks: int = 2,  # its residual blocks (of two layers),
         net_embed: int = 256,  # the size of its embedding of the noise level,
@@ -309,6 +311,8 @@ class RSGM(PoseModel):
         net_norm: bool = True,  # norm,
         net_zero_init: bool = True,  # zero_init
         net_global: bool = False,  # of net="mace": a virtual node connected to every joint (graph_nets)
+        net_heads: int = 4,  # of net="attn": the heads of attention,
+        net_tokens: str = "local",  # and the tokens: "local" (x_j) or "local+global" (x_j and G_j, global_rotations)
         net_input_in: str = "first",  # of net="timeres": the input in the first layer only, or also in every layer
         net_input_embed: int = 128,  # (score_nets.TimeResNet input_in, input_embed)
         joint_scale: Optional[Sequence[float]] = None,  # c [J]: the Brownian time c_j s(t) per joint (module doc)
@@ -316,11 +320,13 @@ class RSGM(PoseModel):
     ):
         if representation != "matrix":
             raise ValueError("RSGM works on rotation matrices directly; use representation='matrix'.")
-        if net not in ("mlp", "timeres", "mace"):
-            raise ValueError(f"Unknown net '{net}'. Use 'mlp', 'timeres' or 'mace'.")
-        if net == "mace" and (num_joints != len(PARENTS19) or inputs != "local" or cond_dim or condition):
-            raise ValueError("net='mace' needs the 19 joints of AmassJoints4Learning, inputs='local' (the graph takes "
-                             "the relations itself) and no condition.")
+        if net not in ("mlp", "timeres", "mace", "attn"):
+            raise ValueError(f"Unknown net '{net}'. Use 'mlp', 'timeres', 'mace' or 'attn'.")
+        if net in ("mace", "attn") and (num_joints != len(PARENTS19) or inputs != "local" or cond_dim or condition):
+            raise ValueError(f"net='{net}' needs the {len(PARENTS19)} joints of AmassJoints4Learning, inputs='local' "
+                             f"(the network takes the relations itself) and no condition.")
+        if net_tokens not in ("local", "local+global"):
+            raise ValueError(f"Unknown net_tokens '{net_tokens}'. Use 'local' or 'local+global'.")
         if net_level not in ("log_s", "t"):
             raise ValueError(f"Unknown net_level '{net_level}'. Use 'log_s' or 't'.")
         if net_time_embed == "fitted" and (net != "timeres" or net_level != "log_s"):
@@ -385,8 +391,12 @@ class RSGM(PoseModel):
         # the fitted embedding knows only the levels of training: below loss_t_min (the samplers go down to eps) the network
         # gets the level of loss_t_min, while the scale of the score keeps the true t (section 25.1 of the score report)
         self.level_t_min = loss_t_min if net_time_embed == "fitted" else 0.0
+        self.net_tokens = net_tokens
         if net == "mace":
             self.net = GraphScoreNet(num_joints, graph_edges(), net_width, net_blocks, dropout, global_node=net_global)
+        elif net == "attn":
+            self.net = AttentionScoreNet(num_joints, PARENTS19, net_width, net_blocks, net_heads, dropout,
+                                         global_rot=net_tokens == "local+global", time_embed=net_embed)
         elif net == "timeres":
             self.net = TimeResNet(rotations + (cond_features if cond_dim else 0), 3 * num_joints, net_width, net_blocks,
                                   net_embed, dropout, net_time_in, net_time_embed, net_residual, net_norm,
@@ -557,13 +567,16 @@ class RSGM(PoseModel):
             inputs.append(pair_wigner_features(global_rotations(x), (1,)))
         elif self.inputs == "local+ace":
             inputs.append((self.ace(x) - self.ace_mean.to(x.dtype)) / self.ace_std.to(x.dtype))
-        if self.net_kind in ("timeres", "mace"):  # the time goes to every layer, as the noise level log(s) / 4
+        if self.net_kind in ("timeres", "mace", "attn"):  # the time goes to every layer, as the noise level log(s) / 4
             if self.net_level == "log_s":  # s(t) >= beta_0 eps ~ 2e-7: fine in float32
                 level = torch.log(self.s(t.to(x.dtype).clamp_min(self.level_t_min))) / 4
             else:
                 level = t.to(x.dtype)
             if self.net_kind == "mace":
                 return self._unscale(self.net(x, global_rotations(x), level), t, x.dtype)
+            if self.net_kind == "attn":
+                g = global_rotations(x) if self.net_tokens == "local+global" else None
+                return self._unscale(self.net(x, g, level), t, x.dtype)
             features = torch.cat(inputs + ([] if f is None else [f]), dim=1)
             return self._unscale(self.net(features, level), t, x.dtype)
         inputs.append(t_col)
