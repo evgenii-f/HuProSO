@@ -6,6 +6,7 @@ and of the joint search of the RSGM training
 (`docs/experiments/2026-11-27_rsgm_joint_training_search.md`). No new run was
 made for it; the one new number is the decomposition of section 3, computed from test points already run. Every
 number says whether it is validation or test. The growth points of section 4 are proposals to be discussed, not plans.
+Updated the same day with the result of growth point 4.4 (section 25 of the score network report).
 
 ## 1. Where RSGM stands
 
@@ -132,15 +133,20 @@ section 15.
   per group of joints. Either is a change of the rule and has to be applied to every method alike, DPoser's
   optimization included.
 
-### 4.4 The hybrid as a method of the protocol
+### 4.4 The hybrid as a method of the protocol (done 2026-11-29: negative on the test)
 
-- The gains of the per-joint and per-axis noise exist only in the hybrid (DPoser's optimization in its z-scored
-  axis-angle variable, RSGM as the one-step denoiser): `fact_NA_x` 81.7 mm at APD 4.37 cm against DPoser's own 84.2 at
-  5.26 (500 validation poses, DPoser's default settings; section 15 of the score network report). RSGM's own SDS on
-  SO(3) is the weakest front (96.69 mm, test).
-- It would give RSGM points at APD 4-5 cm. Costs: a second model, and the per-axis kernel is not the transition of an
-  SDE (no likelihood); `fact_NA` (IGSO(3) per joint, exact) is at 85.5 mm.
-- No training; a study of the hybrid's settings is cheap (SDS, about 3-4 hours for 120 trials).
+- Proposed because the gains of the per-joint and per-axis noise seemed to exist only in the hybrid (DPoser's
+  optimization in its z-scored axis-angle variable, RSGM as the one-step denoiser): `fact_NA_x` 81.7 mm at APD 4.37 cm
+  against DPoser's own 84.2 at 5.26 (500 validation poses; section 15 of the score network report). At equal APD
+  (≥ 4.0 cm) DPoser c10 has 80.6 mm: the difference was diversity.
+- Result (section 25 of the score network report): RSGM's own SDS on SO(3) with the hybrid's settings is the hybrid
+  (80.3 mm at APD 3.98 cm, 500 validation poses), so the hybrid is not needed as a separate method. Its front of 120
+  trials on `fact_NA_x` is on par with DPoser c10 on validation (band mean 90.93 against 90.72 mm) and 93.71 mm on the
+  test against 86.85 for DPoser's front (best of 10 hypervolume 54.39 against 82.04); within own SDS the per-axis noise
+  gains 3.0 mm over `fact_RDW` (96.67, test). The line is closed: own SDS stays the weakest procedure for RSGM.
+- Open from it: every own-SDS front of RSGM is worse on the test than on validation (+0.9 to +4.6 mm per point), the
+  other procedures better or level; and DPoser's test front is mostly its full-data network (4 of 7 points), so RSGM
+  c10 against DPoser c10 on the test is not measured (see 4.7).
 
 ### 4.5 The root: a score that holds away from the data at small noise (training)
 
@@ -171,6 +177,8 @@ products, the pairs as plain rotations, MACE-lite), depth (5 blocks), residual t
 distribution of the loss (likelihood weighting, log-normal), the z input, mirror augmentation, D-optimality and hard
 example mining, the energy head as a replacement of the score, the joint search of the network and training at
 the budget of 123M training poses (`2026-11-27_rsgm_joint_training_search.md`, negative).
+
+Closed on 2026-11-29: RSGM's own SDS with the per-axis noise as a route to DPoser's front (4.4).
 
 Still running on their own branches and not judged here: the ACE and Fisher energy line, the rarity-conditioned RSGM,
 the input in every layer of TimeResNet.

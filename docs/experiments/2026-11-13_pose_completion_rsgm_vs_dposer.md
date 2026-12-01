@@ -40,6 +40,11 @@ hypervolume over APD 4.0-8.5 cm (band mean in mm, lower is better):
   recall and precision (16.05 / 11.35 / 12.13 deg against 16.21 / 11.42 / 12.42) and worse in FID; Heun 50 calls
   understates generation (W 17.07); denoising MPJPE 17.71-17.74 / 28.55-28.57 mm, level with the tuned DPoser.
 
+- **Own SDS with the per-axis noise (2026-11-29, section 25 of the score network report).** A ninth front, RSGM's own
+  SDS on `fact_NA_x` (per-axis noise), tuned like the others and tested by the rule of section 15: on par with DPoser
+  c10 on validation (band mean 90.93 against 90.72 mm), 93.71 mm on the test against 86.85 for DPoser's own
+  optimization and 96.67 for `fact_RDW` with own SDS. The order of section 15 stands.
+
 The dated bullets below are the history that led there.
 
 - **Best RSGM row: 512×4 with D-Flow and Heun EDM inside, 50 network calls**: best of 10 49.92 (PoseD-Flow 50.26,

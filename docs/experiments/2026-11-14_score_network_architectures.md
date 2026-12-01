@@ -8,7 +8,7 @@ puts the three networks side by side and proposes the one to try.
 
 ## Summary
 
-Updated 2026-11-29 (sections 6-24). Validation numbers only; no test was run for this line of work.
+Updated 2026-11-29 (sections 6-25). Validation numbers only, except the test of section 25.
 
 - **Skip connections or LayerNorm in the score network remove the drift of SDS at the smallest noise** and improve the
   hybrid (DPoser's optimization with the RSGM denoiser) by 15-17 mm on the legs and 10-14 mm on the arms over a plain
@@ -89,7 +89,7 @@ Updated 2026-11-29 (sections 6-24). Validation numbers only; no test was run for
   best of 10 (53.9, 55.6, 59.1 mm): a more confident score, not a more accurate one. In the quick completion protocol
   (RSGM's own SDS on SO(3) with DPoser's default settings) every RSGM is at 102-110 mm against DPoser's 84, and there
   the per-joint and per-axis noise that helps the hybrid is worse than the isotropic noise (106.9 and 104.2 against
-  102.3 mm).
+  102.3 mm). (Revised in section 25: that was DPoser's settings; tuned, the per-axis noise is the better one.)
 - **The relations of the joints help, as plain rotations** (section 18, the control with l = 1): the rotations of the
   same joints and pairs without the higher harmonics (441 inputs instead of 4067) lower the first phase from 11.24 to
   11.00 deg and the end of SDS from 11.51 to 11.21 (DPoser 11.52), with the spread kept (6.13 against 6.17 deg) and
@@ -128,6 +128,13 @@ Updated 2026-11-29 (sections 6-24). Validation numbers only; no test was run for
 - **The input in every layer does not help** (section 24, a quick probe, negative): `fact_RDW` with a shared embedding
   of the rotations added to every layer is level in the inpainting mean (87.65 against 87.63 mm) and slightly worse
   in best of 10 (+0.46 mm) and FID_val (+0.0015). One seed; the line is closed by its rule.
+- **RSGM's own SDS with the per-axis noise, tuned, does not reach DPoser** (section 25, validation and test). With the
+  hybrid's settings own SDS reproduces the hybrid (`fact_NA_x` 80.3 mm at APD 3.98 cm against 81.1 at 4.36, 500
+  validation poses), so the 102-110 mm of the quick protocol were its settings, not the chart. A front of 120 trials is
+  on par with DPoser c10 on validation (band mean 90.93 against 90.72 mm) and 4.0 mm better than the isotropic
+  `fact_RDW`; on the test its 9 points give 93.71 mm against 86.85 for DPoser's own optimization (best of 10
+  hypervolume 54.39 against 82.04) and 96.67 for `fact_RDW`. Every own-SDS front of RSGM is worse on the test than on
+  validation (+0.9 to +4.6 mm per point), unlike the other procedures; why is open.
 
 ## 1. The three networks
 
@@ -1137,6 +1144,8 @@ settings (t from 0.15 to 0.05, the step size in radians) are DPoser's, while wit
 the wide joints reaches about 1 at t = 0.15, nearly uniform noise, and the step does not follow the scale of a joint;
 in the hybrid the variable is z-scored and the scales match. So the gains of sections 15-17 exist in the hybrid only,
 and reaching the test with them needs the hybrid as a method of the protocol, or RSGM's SDS tuned for per-joint noise.
+(Checked in section 25: the cause was the settings; tuned, own SDS is the hybrid, and on the test it stays 6.9 mm
+behind DPoser's front.)
 
 **The control with l = 1** (2026-11-23, commit 6392672). The pairs changed three things at once: the relations of the
 joints, the higher harmonics and the size of the input (1577 to 4067). `inputs="local+pairs"`
@@ -1365,7 +1374,8 @@ it counts. A part of the gap may be the change of subjects between the splits; t
 3. *The denoising loss does not choose a model.* `mace_g_x` has the best validation loss in every band and loses 13 mm
    in completion (section 19). It stays a loose gate, as for a broken run.
 4. *The diagnostics do not predict the protocol.* The pairs take 0.24 deg of the first phase on `wide_RAD_x` (section
-   18) and do not show on `fact_RDW`; the per-axis noise helps the hybrid and is worse in RSGM's own SDS (section 18).
+   18) and do not show on `fact_RDW`; the per-axis noise helps the hybrid and is worse in RSGM's own SDS at DPoser's settings (section 18;
+   tuned, it is better there, section 25).
    A gain in the phase or in the hybrid is a reason to run the protocol, not a result.
 5. *Compare means at equal APD.* At beta 3.3 the pairs looked 0.4-0.5 mm worse in SDS and D-Flow; with the shift of the
    APD taken out nothing was left (section 20).
@@ -1592,6 +1602,132 @@ The option stays in the code (default "first", old checkpoints unchanged). Numbe
 `~/data/experiments/factorial/responses_xin.jsonl`, the run `rsgm_posedflow_fact_RDW_xin_s10` (workstation1, its
 `history.json` on the Mac) and `~/data/experiments/denoising/cache_factorial/RSGM_fact_d2_RDW_xin`.
 
+## 25. 2026-11-29: RSGM's own SDS with the per-axis noise, tuned (validation and test)
+
+**Question.** Sections 18-21 found the per-axis noise of `fact_NA_x` helpful in the hybrid (DPoser's optimization in
+its z-scored axis-angle variable, RSGM as the denoiser) and worse than the isotropic noise in RSGM's own SDS on SO(3)
+(`hp.models.score_completion.rsgm_complete`) with DPoser's default settings (104.2 against 102.3 mm, quick protocol).
+The cause proposed in section 18, not checked then: those settings are DPoser's, while the noise scale of
+`fact_NA_x` is not. Is it the settings, and if so, does the per-axis noise carry RSGM's own SDS to DPoser's front?
+
+### 25.1 Gate: own SDS with the hybrid's settings (validation, 500 poses)
+
+One setting per model, no search: start from noise, the step scaled by the joint's std (`scale="std"`), lr 0.1,
+2 x 100 steps, data / prior weights 100 / 0.1, and the t window that the hybrid maps DPoser's t 0.15 and 0.05 to on
+each model (`fact_NA_x` and `fact_NA` 0.0068 to 0.0007, isotropic `fact_RDW` 0.0292 to 0.0035). 500 validation poses,
+K = 10, the four occlusions, seed 10 of each network; Mac (MPS), about 30 s per model.
+
+| model (seed 10) | own SDS: mean / APD / best of 10 | hybrid, same poses |
+|---|---|---|
+| `fact_NA_x` (per-axis) | **80.3** / 3.98 / 54.2 | 81.1 / 4.36 / 53.1 |
+| `fact_NA` (per-joint) | 85.2 / 4.47 / 55.7 | 86.2 / 4.74 / 55.1 |
+| `fact_RDW` (isotropic) | 91.9 / 5.28 / 58.3 | 92.9 / 5.66 / – |
+
+(MPVPE in mm, APD in cm, means over the four occlusions.) With the hybrid's settings RSGM's own SDS reproduces the
+hybrid on all three models: 0.8-1.0 mm lower in the mean at 0.27-0.38 cm lower APD. The chart (SO(3) against the
+z-scored axis-angle) and the weights barely matter; the 102-107 mm of the quick protocol were its settings, as
+section 18 supposed. By the rule written before the run (`fact_NA_x` mean ≤ 83 mm at APD ≥ 4.2 cm) the gate is
+open: the mean passes, the APD (3.98) does not. So a front was needed, not a second gate.
+
+### 25.2 Optuna front (validation, 1000 poses)
+
+Study `rsgm_sds_mean_apd_na_x` (`config/completion_tuning/rsgm_sds_mean_apd_na_x.yaml`): `fact_NA_x` s10, own SDS,
+two objectives (mean MPVPE, APD), the 1000 validation poses, seeds and batch of `dposer_c10_method_mean_apd` and
+`rsgm_sds_mean_apd_rdw_b0`. Space: t_max 0.001-0.03 (log), t_min as a fraction 0.05-0.9 of it, lr 0.02-0.5 (log),
+prior weight 0.005-1 (log), 100 or 200 steps per iteration; start from noise and `scale="std"` fixed; the gate's
+setting and four neighbours first. 120 trials, 2.1 GPU hours on workstation1.
+
+Rule, fixed in the study's file before it ran: against DPoser c10 with its own method (`dposer_c10_method_mean_apd`),
+better if the band mean (115 mm - hypervolume / 4.5 cm over APD 4.0-8.5) is lower by at least 1 mm and the
+hypervolume of best of 10 not lower; worse if higher by at least 1 mm; otherwise on par. Better or on par sends its
+points to the test.
+
+| front (whole study, validation) | band mean (mm) | HV best of 10 |
+|---|---|---|
+| DPoser c10, own optimization (`dposer_c10_method_mean_apd`) | **90.72** | **63.06** |
+| `fact_NA_x`, own SDS (`rsgm_sds_mean_apd_na_x`) | 90.93 | 58.24 |
+| `fact_RDW` b0, own SDS (`rsgm_sds_mean_apd_rdw_b0`) | 94.95 | 49.89 |
+
+| lowest mean (mm) at APD ≥ a (cm), validation | 4.0 | 4.5 | 5.0 | 5.5 | 6.0 | 6.5 | 7.0 | 7.5 | 8.0 | 8.5 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| DPoser c10, own optimization | **80.6** | 86.1 | **86.1** | **86.2** | **86.2** | **91.5** | **91.5** | **94.9** | 99.1 | **99.1** |
+| `fact_NA_x`, own SDS | 81.5 | **83.7** | 87.4 | 87.4 | 89.8 | 92.5 | 93.0 | 95.6 | **98.0** | 101.0 |
+| `fact_RDW` b0, own SDS | 89.2 | 90.7 | 90.7 | 91.7 | 92.8 | 94.9 | 96.8 | 98.8 | 101.2 | 103.9 |
+
+On validation the per-axis SDS is on par with DPoser c10 by the rule (+0.21 mm), with a lower best of 10
+hypervolume (58.24 against 63.06). The per-axis noise takes 4.0 mm of the band mean of own SDS against the isotropic
+`fact_RDW` (reported, not a decision). The "gain" of section 15 (hybrid 81.7 mm at APD 4.37 against DPoser's 84.2 at
+5.26) was a difference of diversity: at APD ≥ 4.0 DPoser c10 has 80.6 mm.
+
+### 25.3 Test of its points (5000 poses)
+
+The 9 points of the rule of section 15 of the completion report (`scripts/select_test_points.py`; there the front "NA_x dposer", the family `NA_x`
+added on 2026-11-29 before any point ran, means `fact_NA_x` with RSGM's own SDS), each run once on the 5000 test poses, K = 10 (workstation1, about 50
+minutes, `--together`):
+
+| trial | test mean | best of 10 | APD | validation mean / best of 10 / APD |
+|---|---|---|---|---|
+| t0 | 85.67 | 57.39 | 4.17 | 81.50 / 55.39 / 4.00 |
+| t10 | 87.95 | 55.41 | 5.01 | 83.73 / 53.66 / 4.81 |
+| t3 | 90.45 | 52.89 | 6.06 | 87.44 / 52.03 / 5.86 |
+| t14 | 93.11 | 53.14 | 6.58 | 89.75 / 51.91 / 6.38 |
+| t26 | 95.48 | 52.68 | 7.21 | 92.49 / 52.03 / 6.98 |
+| t49 | 96.04 | 52.89 | 7.27 | 93.02 / 52.13 / 7.01 |
+| t27 | 98.62 | 53.12 | 7.78 | 95.59 / 52.69 / 7.53 |
+| t81 | 101.43 | 54.06 | 8.19 | 97.99 / 52.62 / 8.01 |
+| t118 | 103.42 | 53.81 | 8.79 | 101.01 / 53.20 / 8.57 |
+
+Test fronts, by the measure of section 15 of the completion report (points of the rule, test values):
+
+| front (test) | band mean (mm) | HV best of 10 | same points on validation | per point test - validation |
+|---|---|---|---|---|
+| DPoser, own optimization (c10 and full networks) | **86.85** | 82.04 | 89.24 | -2.14 mm |
+| RSGM RDW b3p3, D-Flow | 87.76 | 81.42 | 90.91 | -5.30 mm |
+| RSGM RDW b3p3, inpainting | 89.16 | **83.25** | 91.00 | -0.97 mm |
+| RSGM RDW b0 (`fact_RDW`), inpainting | 90.05 | 76.43 | 91.39 | -0.45 mm |
+| **`fact_NA_x`, own SDS** | **93.71** | **54.39** | 91.29 | **+3.29 mm** |
+| RSGM RDW b3p3, own SDS | 96.10 | 53.75 | 93.33 | +4.60 mm |
+| RSGM RDW b0 (`fact_RDW`), own SDS | 96.67 | 49.30 | 95.48 | +2.90 mm |
+| RSGM family, own SDS | 96.69 | 50.14 | 97.84 | +0.94 mm |
+
+| lowest mean (mm) at APD ≥ a (cm), test | 4.0 | 4.5 | 5.0 | 5.5 | 6.0 | 6.5 | 7.0 | 7.5 | 8.0 | 8.5 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| DPoser, own optimization | **79.6** | **79.6** | **79.6** | **79.6** | 88.0 | 88.0 | 88.0 | **90.7** | **94.7** | – |
+| `fact_NA_x`, own SDS | 85.7 | 87.9 | 87.9 | 90.5 | 90.5 | 93.1 | 95.5 | 98.6 | 101.4 | **103.4** |
+| RSGM RDW b0, own SDS | 92.0 | 92.0 | 93.0 | 93.0 | 94.3 | 97.5 | 97.5 | 99.5 | 101.9 | 104.9 |
+| RSGM RDW b3p3, D-Flow | 80.2 | 80.2 | 82.5 | 82.5 | **83.1** | 89.1 | 89.1 | 92.2 | 96.6 | – |
+
+**Reading.**
+
+1. **By the section-15 comparison on the test, the per-axis SDS is worse than DPoser's own optimization**: band mean
+   +6.9 mm (93.71 against 86.85), best of 10 hypervolume 54.39 against 82.04. On par on validation became clearly
+   worse on the test.
+2. **The test front of DPoser is not DPoser c10.** Its best points are from the network trained on the full data (4 of
+   7 points: band mean 87.00 / 82.04 by themselves); the 3 c10 points give 93.05 / 63.59, a sparse staircase (no
+   point between APD 5.8 and 8.3 cm), so a lower bound of a c10 front, not a front. The rule of the study compared with
+   c10 on validation; a c10-only front on the test does not exist, so the comparison at equal data cannot be read here.
+3. **Own SDS of RSGM moves the other way from validation to test.** Every own-SDS front of RSGM is worse on the test
+   than on validation (+0.9 to +4.6 mm per point, APD +0.2 to +0.6 cm), while DPoser's optimization, D-Flow and
+   inpainting are better or level (-5.3 to +2.3 mm; the validation poses are harder, section 14 of the completion
+   report). Why is not known. Two candidates, neither checked: selection of the best of 120 trials on a noisy
+   objective hits own SDS harder (its fronts are steeper); or own SDS started from noise is sensitive to the test poses
+   in a way DPoser's optimization is not.
+4. **The per-axis noise helps within own SDS on the test as well**: 93.71 against 96.67 mm (`fact_RDW` b0) and 96.10
+   (`fact_RDW` b3p3), -2.4 to -3.0 mm (validation: -4.0). One seed per network.
+5. **It adds little to the RSGM fronts that lead.** United with RDW b3p3 inpainting the band mean goes from 89.16 to
+   89.15 mm, with RDW b3p3 D-Flow from 87.76 to 87.37 (best of 10 hypervolume 81.42 to 83.15), with both 86.71 / 85.08,
+   the same as the two without it. Unions are a reading, not a front of the rule.
+
+**Decision.** The per-axis noise of `fact_NA_x` in RSGM's own SDS is not a path to DPoser's front: on par on
+validation, 6.9 mm behind on the test. Own SDS stays the weakest procedure for RSGM. The settings, not the chart,
+were the problem of the quick protocol; the per-axis noise is a real but small gain within own SDS (about 3 mm on
+the test) that adds at most 0.4 mm to the fronts that lead. The hybrid as a method of the protocol (growth point 4.4 of
+`docs/rsgm_state_and_growth.md`) is not needed separately: own SDS with the hybrid's settings is the hybrid.
+
+Numbers from `explore/evaluation/completion_diagnostics/own_sds_na_x_fronts.py` (Optuna databases and the completion
+cache) and `own_sds_gate.py` (its output `~/data/experiments/factorial/own_sds_gate_s10.txt`); the test log
+`~/data/experiments/completion/test_na_x.log` on workstation1.
+
 ## Conclusions
 
 1. Residual connections or LayerNorm are what a score network on SO(3) needs for score distillation at small noise:
@@ -1617,7 +1753,7 @@ The option stays in the code (default "first", old checkpoints unchanged). Numbe
    right and of siblings, not the chains to the root. A graph network over the same relations (section 19) does not
    do it: worse in completion and generation, although it has the best denoising loss. All of it is in the hybrid;
    in RSGM's own SDS with DPoser's settings the per-joint and per-axis noise are worse than the isotropic noise
-   (section 18).
+   (section 18; tuned, the per-axis noise is better there, and still 6.9 mm behind DPoser on the test, section 25).
 3. In D-Flow the network does not matter either (512x4 MLP = dposer_like).
 4. Next: completion with the whole reverse process of RSGM (inpainting on SO(3)), where the hidden joints are pulled
    at large noise, which training covers, instead of extrapolating the score at small noise. Per-joint noise was
@@ -1640,8 +1776,17 @@ The option stays in the code (default "first", old checkpoints unchanged). Numbe
    width in the inpainting mean disappears, and no cell beats `fact_RDW` at 2 blocks. Without residual the deeper
    network does not train in 30k steps. In motion denoising at 40 mm all isotropic networks are within 0.2 mm.
    `fact_RDW` (2 blocks, width 1024, 4.4M) stays the network.
+9. RSGM's own SDS on SO(3) is the hybrid once its settings follow the noise scale of the model (section 25): the
+   chart and the weights are not the problem. With the per-axis noise it is on par with DPoser c10 on validation and
+   6.9 mm behind DPoser's front on the test; the per-axis noise gains about 3 mm within own SDS (test) and at most
+   0.4 mm in a union with the RSGM fronts that lead (inpainting, D-Flow). Own SDS stays the weakest procedure for RSGM.
 
 ## What it does not show
+
+- Own SDS with the per-axis noise (section 25): one training seed of `fact_NA_x`; the test front of DPoser pools the
+  c10 and full networks, and only 3 of its points are c10, so RSGM c10 against DPoser c10 on the test is not read;
+  the shift of own SDS from validation to test is not explained (selection on a noisy objective or the start from
+  noise, neither checked).
 
 - The depth check (section 23): one seed per cell, so effects below about 1 mm in the inpainting mean are not
   resolved; inpainting at the one fixed point of section 13, so cells of different spread are compared at different
@@ -1716,6 +1861,14 @@ The option stays in the code (default "first", old checkpoints unchanged). Numbe
   model's, so the hybrid of an aniso model also uses DPoser-like noise per joint.
 
 ## Where things are
+
+- Own SDS with the per-axis noise (section 25): the gate by
+  `explore/evaluation/completion_diagnostics/own_sds_gate.py` (output `~/data/experiments/factorial/own_sds_gate_s10.txt`);
+  the study `~/data/experiments/completion/optuna/rsgm_sds_mean_apd_na_x.db`
+  (`config/completion_tuning/rsgm_sds_mean_apd_na_x.yaml`); its test points in `config/completion_test_points.yaml`
+  (front "NA_x dposer"), test rows `NA_x factorial/rsgm_posedflow_fact_NA_x_s10, rsgm_sds_mean_apd_na_x t<trial>` in
+  `~/data/experiments/completion/cache/` (log `test_na_x.log` on workstation1); all tables by
+  `explore/evaluation/completion_diagnostics/own_sds_na_x_fronts.py`.
 
 - The depth check (section 23): branch `experimental/factorial-depth`; configs `fact_d5_<cell>` and `fact_d5_DW_lr0001`
   in `scripts/train_rsgm_posedflow.py`; runs `~/data/experiments/factorial_depth/rsgm_posedflow_fact_d5_*_s10` (the
