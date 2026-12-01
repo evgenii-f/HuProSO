@@ -1,5 +1,5 @@
 """Fronts of RSGM's own SDS with the per-axis noise (study rsgm_sds_mean_apd_na_x on fact_NA_x) against the other
-completion fronts, on validation and on the test (2026-11-29; section 25 of
+completion fronts, on validation and on the test (2026-11-29; section 26 of
 docs/experiments/2026-11-14_score_network_architectures.md).
 
 Validation: the candidates of scripts/select_test_points.py (1000 validation poses, K = 10), per family x method

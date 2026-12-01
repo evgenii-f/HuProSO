@@ -6,7 +6,7 @@ and of the joint search of the RSGM training
 (`docs/experiments/2026-11-27_rsgm_joint_training_search.md`). No new run was
 made for it; the one new number is the decomposition of section 3, computed from test points already run. Every
 number says whether it is validation or test. The growth points of section 4 are proposals to be discussed, not plans.
-Updated the same day with the result of growth point 4.4 (section 25 of the score network report).
+Updated the same day with the result of growth point 4.4 (section 26 of the score network report).
 
 ## 1. Where RSGM stands
 
@@ -139,7 +139,7 @@ section 15.
   optimization in its z-scored axis-angle variable, RSGM as the one-step denoiser): `fact_NA_x` 81.7 mm at APD 4.37 cm
   against DPoser's own 84.2 at 5.26 (500 validation poses; section 15 of the score network report). At equal APD
   (≥ 4.0 cm) DPoser c10 has 80.6 mm: the difference was diversity.
-- Result (section 25 of the score network report): RSGM's own SDS on SO(3) with the hybrid's settings is the hybrid
+- Result (section 26 of the score network report): RSGM's own SDS on SO(3) with the hybrid's settings is the hybrid
   (80.3 mm at APD 3.98 cm, 500 validation poses), so the hybrid is not needed as a separate method. Its front of 120
   trials on `fact_NA_x` is on par with DPoser c10 on validation (band mean 90.93 against 90.72 mm) and 93.71 mm on the
   test against 86.85 for DPoser's front (best of 10 hypervolume 54.39 against 82.04); within own SDS the per-axis noise

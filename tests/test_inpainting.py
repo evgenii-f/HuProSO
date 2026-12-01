@@ -6,7 +6,7 @@ import torch
 from hp.evaluation.completion import OCCLUSIONS, run
 from hp.models.dposer import DPoser
 from hp.models.inpainting import (_dposer_guidance, _dposer_renoise, _guidance, dposer_inpaint, dposer_times,
-                                  rsgm_inpaint)
+                                  resample_calls, rsgm_inpaint)
 from hp.models.rsgm import RSGM, exp_frame
 
 
@@ -56,6 +56,89 @@ def test_the_network_is_called_steps_times_resample(monkeypatch):
     visible = torch.arange(19) < 5
     rsgm_inpaint(model, observed, visible, steps=4, resample=3)
     assert len(calls) == 12
+
+
+def test_resample_above_repeats_only_the_steps_above_it(monkeypatch):
+    model = small_rsgm()
+    calls = []
+    real = model.score
+    monkeypatch.setattr(model, "score", lambda x, t: calls.append(float(t[0])) or real(x, t))
+    observed = roma.random_rotmat(2 * 19).view(2, 19, 3, 3)
+    visible = torch.arange(19) < 5
+    times = model.sample_times(4, "uniform")  # 1, 0.75, 0.5, 0.25 (to eps): two steps above 0.6
+    rsgm_inpaint(model, observed, visible, steps=4, resample=3, resample_above=0.6)
+    assert len(calls) == 3 + 3 + 1 + 1 == resample_calls(model, 4, "uniform", 3, 0.6)
+    assert calls[-2:] == pytest.approx([float(times[2]), float(times[3])], abs=1e-6)
+    assert resample_calls(model, 4, "uniform", 3) == 12
+
+
+def test_resample_above_zero_is_the_default():
+    model = small_rsgm()
+    observed = roma.random_rotmat(2 * 19).view(2, 19, 3, 3)
+    visible = torch.arange(19) < 5
+    torch.manual_seed(0)
+    a = rsgm_inpaint(model, observed, visible, steps=4, resample=3)
+    torch.manual_seed(0)
+    b = rsgm_inpaint(model, observed, visible, steps=4, resample=3, resample_above=0.0)
+    assert torch.equal(a, b)
+
+
+def test_resample_below_repeats_only_the_steps_in_the_window(monkeypatch):
+    model = small_rsgm()
+    calls = []
+    real = model.score
+    monkeypatch.setattr(model, "score", lambda x, t: calls.append(float(t[0])) or real(x, t))
+    observed = roma.random_rotmat(2 * 19).view(2, 19, 3, 3)
+    visible = torch.arange(19) < 5
+    times = model.sample_times(4, "uniform")  # 1, 0.75, 0.5, 0.25: only 0.5 and 0.25 at or below 0.6
+    rsgm_inpaint(model, observed, visible, steps=4, resample=3, resample_below=0.6)
+    assert len(calls) == 1 + 1 + 3 + 3 == resample_calls(model, 4, "uniform", 3, resample_below=0.6)
+    assert calls[:2] == pytest.approx([float(times[0]), float(times[1])], abs=1e-6)
+    calls.clear()
+    rsgm_inpaint(model, observed, visible, steps=4, resample=3, resample_above=0.3, resample_below=0.6)
+    assert len(calls) == 1 + 1 + 3 + 1 == resample_calls(model, 4, "uniform", 3, 0.3, 0.6)
+
+
+@pytest.mark.parametrize("guidance, replace", [(0.1, False), (0.0, True)])
+def test_a_pass_stopped_and_resumed_is_the_whole_pass(guidance, replace):
+    model = small_rsgm()
+    observed = roma.random_rotmat(2 * 19).view(2, 19, 3, 3)
+    visible = torch.arange(19) < 5
+    options = dict(steps=6, schedule="edm", resample=2, guidance=guidance, replace=replace, resample_above=0.01)
+    torch.manual_seed(3)
+    whole = rsgm_inpaint(model, observed, visible, **options)
+    torch.manual_seed(3)
+    t = float(model.sample_times(6, "edm")[3])
+    middle = rsgm_inpaint(model, observed, visible, stop=t, **options)
+    assert not torch.allclose(middle[:, visible], observed[:, visible])  # the noisy state, not replaced
+    rest = rsgm_inpaint(model, observed, visible, resume=t, init=middle, **options)
+    assert torch.allclose(rest, whole, atol=1e-6)
+    with pytest.raises(ValueError):
+        rsgm_inpaint(model, observed, visible, resume=t, **options)
+
+
+def test_guidance_low_changes_only_the_steps_below_its_time(monkeypatch):
+    model = small_rsgm()
+    observed = roma.random_rotmat(2 * 19).view(2, 19, 3, 3)
+    visible = torch.arange(19) < 5
+    options = dict(steps=6, schedule="edm", resample=2, guidance=0.1, replace=False)
+    t = float(model.sample_times(6, "edm")[3])
+    runs = []
+    for extra in ({}, dict(guidance_low=0.1, guidance_below=t), dict(guidance_low=0.5, guidance_below=t)):
+        torch.manual_seed(4)
+        runs.append(rsgm_inpaint(model, observed, visible, **options, **extra))
+    assert torch.equal(runs[0], runs[1])  # the same value below: the same pass
+    torch.manual_seed(4)
+    upper = rsgm_inpaint(model, observed, visible, stop=t, **options)
+    torch.manual_seed(4)
+    upper_low = rsgm_inpaint(model, observed, visible, stop=t, guidance_low=0.5, guidance_below=t, **options)
+    assert torch.equal(upper, upper_low)  # above its time the schedule is the plain guidance
+    assert not torch.allclose(runs[0], runs[2])
+    calls = []
+    real = model.score
+    monkeypatch.setattr(model, "score", lambda x, t: calls.append(1) or real(x, t))
+    rsgm_inpaint(model, observed, visible, guidance_low=0.0, guidance_below=t, **options)
+    assert len(calls) == resample_calls(model, 6, "edm", 2)  # zero guidance below: plain score calls
 
 
 def test_the_guidance_step_lowers_the_error_of_the_visible_joints(monkeypatch):

@@ -83,6 +83,10 @@ inputs = "local+pairs" is its control with l = 1 only (D^1 is the rotation matri
 G_i^T G_k of the same joints and pairs, (19 + 11) x 9 numbers more, the relations of the joints without the higher
 harmonics.
 A function of x only, like "local+global".
+inputs = "local+ace" gives it, next to the matrices, the ACE descriptors of the pose (hp.models.ace_features): the
+distances and angles between the joint positions in Chebyshev and Legendre polynomials and the twist of the bones,
+z-scored by their mean and std on the training poses (ace_statistics; the arguments ace_mean and ace_std, kept as
+buffers). Also a function of x only.
 """
 import math
 from typing import Optional, Sequence
@@ -94,6 +98,7 @@ from torch.func import jacfwd, vmap
 
 from hp.data.amass_cfg import AmassJoints4Learning
 from hp.models import conditioning, igso3
+from hp.models.ace_features import AceFeatures
 from hp.models.graph_nets import GraphScoreNet
 from hp.models.score_nets import TimeResNet
 from hp.models.so3_harmonics import PAIR_INDEX, WIGNER_PAIRS, pair_wigner_features, wigner_features
@@ -283,6 +288,13 @@ class RSGM(PoseModel):
         inputs: str = "local",  # of the score network: "local" (the rotations), "local+global" or "local+z" (module doc)
         z_mean: Optional[Sequence[float]] = None,  # of inputs="local+z": the rotation vectors of the means M_j [3J],
         z_std: Optional[Sequence[float]] = None,  # and the std of log(M_j^T x_j) [3J] (z_statistics)
+        ace_mean: Optional[Sequence[float]] = None,  # of inputs="local+ace": the mean and std of the descriptors on
+        ace_std: Optional[Sequence[float]] = None,  # the training poses (ace_features.ace_statistics)
+        ace_radial: int = 4,  # the descriptors (ace_features.AceFeatures): Chebyshev polynomials of the distances,
+        ace_angular: int = 2,  # Legendre polynomials of the angles of the triples,
+        ace_triple_radial: int = 2,  # Chebyshev polynomials of their distances,
+        ace_twist: int = 1,  # harmonics of the twist,
+        ace_hops: int = 2,  # and the bones from the centre of a triple to its ends
         time_features: int = 0,  # sin and cos of t at this many frequencies, next to t itself; 0: t alone
         net: str = "mlp",  # "mlp": Linear-activation layers of `hidden`, t at the input; "timeres": score_nets.TimeResNet;
         # "mace": graph_nets.GraphScoreNet on the joints and graph_edges() (its channels net_width, layers net_blocks)
@@ -292,7 +304,7 @@ class RSGM(PoseModel):
         dropout: float = 0.0,  # and its dropout;
         net_level: str = "log_s",  # its noise level: "log_s" (log of the Brownian time, / 4) or "t"
         net_time_in: str = "layers",  # the ablation switches of score_nets.TimeResNet: time_in,
-        net_time_embed: str = "sinusoidal",  # time_embed,
+        net_time_embed: str = "sinusoidal",  # time_embed ("sinusoidal" of 1000 level as DPoser's, "fitted", "scalar"),
         net_residual: bool = True,  # residual,
         net_norm: bool = True,  # norm,
         net_zero_init: bool = True,  # zero_init
@@ -311,14 +323,21 @@ class RSGM(PoseModel):
                              "the relations itself) and no condition.")
         if net_level not in ("log_s", "t"):
             raise ValueError(f"Unknown net_level '{net_level}'. Use 'log_s' or 't'.")
+        if net_time_embed == "fitted" and (net != "timeres" or net_level != "log_s"):
+            raise ValueError("net_time_embed='fitted' is made for net='timeres' with net_level='log_s' (its frequencies "
+                             "are fitted to the range of log(s) / 4).")
         if net == "timeres" and time_features:
             raise ValueError("net='timeres' embeds the noise level itself; use time_features=0.")
-        if inputs not in ("local", "local+global", "local+z", "local+wigner", "local+wigner+pairs", "local+pairs"):
+        if inputs not in ("local", "local+global", "local+z", "local+wigner", "local+wigner+pairs", "local+pairs",
+                          "local+ace"):
             raise ValueError(f"Unknown inputs '{inputs}'. Use 'local', 'local+global', 'local+z', 'local+wigner', "
-                             f"'local+wigner+pairs' or 'local+pairs'.")
+                             f"'local+wigner+pairs', 'local+pairs' or 'local+ace'.")
         if (inputs == "local+z") != (z_mean is not None and z_std is not None):
             raise ValueError("inputs='local+z' needs z_mean and z_std (z_statistics of the training poses), and only it.")
-        if inputs in ("local+global", "local+wigner+pairs", "local+pairs") and num_joints != len(PARENTS19):
+        if (inputs == "local+ace") != (ace_mean is not None and ace_std is not None):
+            raise ValueError("inputs='local+ace' needs ace_mean and ace_std (ace_statistics of the training poses), and "
+                             "only it.")
+        if inputs in ("local+global", "local+wigner+pairs", "local+pairs", "local+ace") and num_joints != len(PARENTS19):
             raise ValueError(f"inputs='{inputs}' needs the {len(PARENTS19)} joints of AmassJoints4Learning, got {num_joints}.")
         cond_dim = conditioning.resolve(condition, cond_dim, cond_mask)
         super().__init__(num_joints, "matrix", cond_dim)
@@ -351,7 +370,21 @@ class RSGM(PoseModel):
             rotations += (num_joints + len(WIGNER_PAIRS)) * sum((2 * l + 1) ** 2 for l in PAIR_DEGREES)
         if inputs == "local+pairs":
             rotations += (num_joints + len(WIGNER_PAIRS)) * 9
+        if inputs == "local+ace":
+            self.ace = AceFeatures(ace_radial, ace_angular, ace_triple_radial, ace_twist, ace_hops)
+            ace_mean = torch.as_tensor(ace_mean, dtype=torch.float32).reshape(-1)
+            ace_std = torch.as_tensor(ace_std, dtype=torch.float32).reshape(-1)
+            if ace_mean.shape != (self.ace.dim,) or ace_std.shape != (self.ace.dim,):
+                raise ValueError(f"ace_mean and ace_std must have {self.ace.dim} entries (the descriptors).")
+            if not (ace_std > 0).all():
+                raise ValueError("ace_std must be positive.")
+            self.register_buffer("ace_mean", ace_mean)
+            self.register_buffer("ace_std", ace_std)
+            rotations += self.ace.dim
         self.net_kind, self.net_level = net, net_level
+        # the fitted embedding knows only the levels of training: below loss_t_min (the samplers go down to eps) the network
+        # gets the level of loss_t_min, while the scale of the score keeps the true t (section 25.1 of the score report)
+        self.level_t_min = loss_t_min if net_time_embed == "fitted" else 0.0
         if net == "mace":
             self.net = GraphScoreNet(num_joints, graph_edges(), net_width, net_blocks, dropout, global_node=net_global)
         elif net == "timeres":
@@ -522,9 +555,11 @@ class RSGM(PoseModel):
                 inputs.append(pair_wigner_features(global_rotations(x), PAIR_DEGREES))
         elif self.inputs == "local+pairs":
             inputs.append(pair_wigner_features(global_rotations(x), (1,)))
+        elif self.inputs == "local+ace":
+            inputs.append((self.ace(x) - self.ace_mean.to(x.dtype)) / self.ace_std.to(x.dtype))
         if self.net_kind in ("timeres", "mace"):  # the time goes to every layer, as the noise level log(s) / 4
-            if self.net_level == "log_s":
-                level = torch.log(self.s(t.to(x.dtype))) / 4  # s(t) >= beta_0 eps ~ 2e-7: fine in float32
+            if self.net_level == "log_s":  # s(t) >= beta_0 eps ~ 2e-7: fine in float32
+                level = torch.log(self.s(t.to(x.dtype).clamp_min(self.level_t_min))) / 4
             else:
                 level = t.to(x.dtype)
             if self.net_kind == "mace":

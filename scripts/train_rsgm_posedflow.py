@@ -35,6 +35,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from hp.evaluation.data import load_reference  # noqa: E402
 from hp.models.io import load_model  # noqa: E402
+from hp.models.ace_features import AceFeatures, ace_statistics  # noqa: E402
 from hp.models.rsgm import fit_joint_scale, joint_cov_power, joint_covariance, z_statistics  # noqa: E402
 from hp.training import cli  # noqa: E402
 from hp.training.config import load_config  # noqa: E402
@@ -176,6 +177,12 @@ CONFIGS["fact_d5_DW_lr0001"] = CONFIGS["fact_d5_DW"] + ["train.lr=1e-3"]
 # The input in every layer (section 24 of the report): fact_RDW with a shared embedding of the rotations (128) added to
 # every layer through its own projection, as the time with time_in="layers". A quick probe, one seed.
 CONFIGS["fact_RDW_xin"] = CONFIGS["fact_RDW"] + ["model.args.net_input_in=layers"]
+# The time of the full TimeResNet in fact_RDW (section 25 of the report): log(s) / 4, its sinusoidal embedding (DPoser's,
+# of 1000 c) and a projection of it in every layer, instead of t as one number at the input. _fit: the same with the
+# frequencies fitted to the range of c (score_nets.FITTED_PERIODS). Quick probes, one seed.
+TIME_FULL = ["model.args.net_level=log_s", "model.args.net_time_in=layers"]
+CONFIGS["fact_RDW_time"] = CONFIGS["fact_RDW"] + TIME_FULL + ["model.args.net_time_embed=sinusoidal"]
+CONFIGS["fact_RDW_time_fit"] = CONFIGS["fact_RDW"] + TIME_FULL + ["model.args.net_time_embed=fitted"]
 # Outside the design: fact_NA with the small noise of the wide joints trained (section 13). With joint_scale the
 # smallest training noise of joint j is c_j s(loss_t_min), sqrt(c_j) times wider in angle than without it (1.4 deg for
 # the knees). tmin: loss_t_min = 2.2e-4, where max_j c_j s(t) equals s(0.002) of the isotropic networks; lik: the
@@ -254,6 +261,22 @@ CONFIGS["rdw_strong"] = RDW + ["train.sample_weights=~/data/experiments/data_wei
 # the beta grid (rarity.py BETAS; soft and strong are beta 1.16 and 2.52)
 for _beta in (0.6, 1.8, 3.3, 4.2):
     CONFIGS[f"rdw_b{_beta}"] = RDW + [f"train.sample_weights=~/data/experiments/data_weighting/weights_b{_beta}.pt"]
+# ACE descriptors next to the matrices at the input (inputs="local+ace", hp.models.ace_features): the distances and
+# angles between the joint positions and the twist of the bones. ace_RDW is the factorial cell fact_RDW (residual,
+# dropout 0.1, width 1024) with them, so the pair differs by the input only; ace_N likewise fact_N (= abl_norm). The
+# statistics of the descriptors are fitted once (fitted_ace_statistics) and given as model.args.ace_mean / ace_std.
+# Rule, fixed before any evaluation (validation only; ace_RDW seed 10 against the mean of fact_RDW seeds 10 and 11, all
+# evaluated on one machine with the same commands): ace_RDW is better if at least one of
+#   1. inpainting mean lower by >= 1 mm at an APD >= 6.3 cm (scripts/evaluate.py completion --split valid --together
+#      --like "RSGM abl residual: their c10, inpaint t81": 1000 poses, K = 10, the tuned point of abl_residual),
+#   2. hybrid mean of the four occlusions lower by >= 5 mm (eval_runs.sh of completion_diagnostics, 500 poses),
+#   3. harness (scripts/evaluate_model.py split=valid, the model's own sampler): Wasserstein lower by >= 0.5 deg,
+# and nothing worse beyond the noise: Wasserstein, recall and precision by <= 0.2 deg, inpainting mean by <= 1 mm. The
+# log-likelihood is reported only. A gain near a threshold gets a second seed before a decision.
+ACE_INPUT = ["model.args.inputs=local+ace"]
+CONFIGS["ace_RDW"] = CONFIGS["fact_RDW"] + ACE_INPUT
+CONFIGS["ace_N"] = CONFIGS["fact_N"] + ACE_INPUT
+STD_FLOOR = 0.1  # the smallest std of a descriptor (ace_statistics): |z| <= 20 at any noise
 # ----------------------------------------------------------------------------------------
 
 
@@ -295,6 +318,27 @@ def fitted_z_statistics(rotations: str, split: str, run_root: str, frames: int) 
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(stats, indent=1))
         print(f"z statistics fitted on {len(train):,} training poses, written to {path}", flush=True)
+    return stats
+
+
+def fitted_ace_statistics(rotations: str, split: str, run_root: str, frames: int, poses: int = 500_000) -> dict:
+    """ace_mean and ace_std of inputs="local+ace" (the default descriptors) on `poses` random training poses, from
+    <run root>/rsgm_ace_statistics.json or fitted now (and written there) when the file is missing or of other data or
+    other descriptors."""
+    path = Path(run_root).expanduser() / "rsgm_ace_statistics.json"
+    ace = AceFeatures()
+    stats = json.loads(path.read_text()) if path.is_file() else None
+    key = (rotations, split, frames, ace.dim, STD_FLOOR)
+    if stats is None or (stats["rotations"], stats["split"], stats["frames"], len(stats["ace_mean"]),
+                         stats.get("std_floor")) != key:
+        train = load_reference("train", rotations, split)
+        pick = torch.randperm(len(train), generator=torch.Generator().manual_seed(0))[:poses]
+        mean, std = ace_statistics(ace, train[pick], chunk=20_000, std_floor=STD_FLOOR)
+        stats = {"rotations": rotations, "split": split, "frames": len(train), "poses": len(pick),
+                 "std_floor": STD_FLOOR, "ace_mean": mean, "ace_std": std}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(stats))
+        print(f"ACE statistics fitted on {len(pick):,} training poses, written to {path}", flush=True)
     return stats
 
 
@@ -363,6 +407,10 @@ def main() -> int:
         if "model.args.inputs=local+z" in argv:
             stats = fitted_z_statistics(rotations, split, args.run_root, frames)
             argv += [f"model.args.z_mean={json.dumps(stats['z_mean'])}", f"model.args.z_std={json.dumps(stats['z_std'])}"]
+        if "model.args.inputs=local+ace" in argv:
+            stats = fitted_ace_statistics(rotations, split, args.run_root, frames)
+            argv += [f"model.args.ace_mean={json.dumps(stats['ace_mean'])}",
+                     f"model.args.ace_std={json.dumps(stats['ace_std'])}"]
         if config in ANISO:
             stats = fitted_z_statistics(rotations, split, args.run_root, frames)
             alpha = ALPHA.get(config, 1.0)
@@ -393,7 +441,8 @@ def main() -> int:
             plan = f"resuming {stopped[-1]}; " + plan
         if args.dry_run:
             shown = [a.split("=")[0] + "=[...]" if a.startswith(("model.args.z_mean=", "model.args.z_std=",
-                                                                  "model.args.joint_scale=", "model.args.joint_cov="))
+                                                                  "model.args.joint_scale=", "model.args.joint_cov=",
+                                                                  "model.args.ace_mean=", "model.args.ace_std="))
                      else a for a in argv]
             print(f"{head}: {plan}\n  would run scripts/train_model.py {' '.join(shown)}", flush=True)
             continue
