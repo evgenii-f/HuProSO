@@ -27,7 +27,9 @@ are then those of each joint; the isotropic model is unchanged.
 A late start (`start` = t_s with `init`): the loop begins at the first grid time t_0 <= t_s from the given poses
 noised by IGSO(3) of s(t_0) on every joint (as the forward process would, SDEdit, Meng et al. 2022), instead of
 uniform rotations at t = 1; the hidden joints of init (e.g. draws of another model of the conditional) choose the mode,
-the steps below t_0 refine it.
+the steps below t_0 refine it. With `renoise` False, init is taken as the state x_{t_0} itself (no fresh noise),
+and `stop` = t_e ends the loop at the first grid time <= t_e and returns that state as it is (no observation pasted
+in): the two together cut one trajectory into pieces, e.g. to branch several continuations from one state x_t.
 
 At the end the visible joints are replaced by the observation. Replacement and guidance can be used alone or
 together; with neither, the result is an unconditional sample of the prior with the observed joints pasted in.
@@ -92,13 +94,15 @@ def _guidance(model: RSGM, x: torch.Tensor, t: torch.Tensor, y: torch.Tensor, vi
 def rsgm_inpaint(model: RSGM, observed: torch.Tensor, visible: torch.Tensor, steps: int = 200,
                  schedule: str = "uniform", resample: int = 1, guidance: float = 0.0, replace: bool = True,
                  init: Optional[torch.Tensor] = None, resample_above: float = 0.0,
-                 start: Optional[float] = None) -> torch.Tensor:
+                 start: Optional[float] = None, renoise: bool = True,
+                 stop: Optional[float] = None) -> torch.Tensor:
     """Poses [B, J, 3, 3] that keep the visible joints (bool [J]) of `observed` [B, J, 3, 3] and fill the others by
     the reverse process of RSGM (see the module doc). steps: reverse steps from t = 1 to eps, on the grid `schedule`
     ("uniform" or "edm", RSGM.sample_times); resample: r of RePaint; guidance: the step size of the DPS term (0: none);
     replace: the replacement of the visible joints; init: the start at t = 1 (default: uniform rotations);
     resample_above: resample only at the steps with t > resample_above (default 0: at every step); start: begin at the
-    first grid time t_0 <= start from init noised to s(t_0) (init then holds clean poses, and is required).
+    first grid time t_0 <= start from init noised to s(t_0) (init then holds clean poses, and is required);
+    renoise=False: init is the state at t_0 itself; stop: return the state at the first grid time <= stop.
     Network calls: resample per step with t > resample_above, one per other step (with a backward pass each when
     guidance > 0), over the steps from t_0; steps * resample by default (resample_calls)."""
     if resample < 1 or steps < 1:
@@ -121,11 +125,14 @@ def rsgm_inpaint(model: RSGM, observed: torch.Tensor, visible: torch.Tensor, ste
     times = model.sample_times(steps, schedule)
     n_vis = int(vis.sum())
     first = _first_step(times, start)
-    if first:
+    last = steps if stop is None else _first_step(times, stop)
+    if last < first:
+        raise ValueError(f"stop {stop} lies before start {start}.")
+    if first and renoise:
         t0 = times[first]
         s0 = model.s(t0) if model.joint_scale is None else model.joint_s(t0.reshape(1))[0]
         x = exp_frame(x, _noise(model, s0, torch.ones(joints, dtype=torch.bool), n))
-    for i in range(first, steps):
+    for i in range(first, last):
         t64, t_next64 = times[i], times[i + 1]
         t = t64.to(device, dtype).expand(n)
         dt = (t64 - t_next64).to(device, dtype)
@@ -149,6 +156,8 @@ def rsgm_inpaint(model: RSGM, observed: torch.Tensor, visible: torch.Tensor, ste
             x = exp_frame(x, step)
             if r < repeats - 1:  # back from t_next to t by the forward Brownian motion
                 x = exp_frame(x, _noise(model, s_t - s_next, everyone, n))
+    if stop is not None:
+        return x
     return torch.where(seen, y, x)
 
 

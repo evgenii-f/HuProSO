@@ -103,6 +103,24 @@ def test_a_late_start_from_the_point_mass_stays_at_it(monkeypatch):
     assert angle(out[:, ~visible], target[:, ~visible].expand(3, -1, -1, -1)).max() < 0.01
 
 
+def test_a_trajectory_cut_at_stop_and_continued_without_renoise_is_the_same_trajectory():
+    """Pieces [1, stop) and [stop, eps] with renoise=False draw the same random numbers in the same order as one run,
+    so they give the same poses; the state at stop is returned as it is."""
+    model = small_rsgm()
+    observed = roma.random_rotmat(2 * 19).view(2, 19, 3, 3)
+    visible = torch.arange(19) < 5
+    kwargs = dict(steps=6, resample=2, resample_above=0.4, guidance=0.1, replace=False)
+    torch.manual_seed(3)
+    whole = rsgm_inpaint(model, observed, visible, **kwargs)
+    torch.manual_seed(3)
+    state = rsgm_inpaint(model, observed, visible, stop=0.5, **kwargs)
+    assert not torch.allclose(state[:, visible], observed[:, visible], atol=1e-3)  # nothing pasted in
+    pieces = rsgm_inpaint(model, observed, visible, init=state, start=0.5, renoise=False, **kwargs)
+    assert torch.allclose(whole, pieces, atol=1e-6)
+    with pytest.raises(ValueError):
+        rsgm_inpaint(model, observed, visible, init=state, start=0.3, stop=0.6, **kwargs)
+
+
 def test_resample_above_zero_is_the_default():
     model = small_rsgm()
     observed = roma.random_rotmat(2 * 19).view(2, 19, 3, 3)
