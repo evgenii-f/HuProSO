@@ -1,6 +1,7 @@
-# Self-attention over the joints as the score network of RSGM (plan, not implemented)
+# Self-attention over the joints as the score network of RSGM (plan)
 
-Status: plan for discussion, 2026-12-01. Branch `experimental/attention-score`. Nothing is trained yet.
+Status: carried out to stage 1 and stopped there by the rule (negative), 2026-12-02. Branch
+`experimental/attention-score`. Results: [the report](experiments/2026-12-01_attention_score_network.md).
 
 ## Why
 
