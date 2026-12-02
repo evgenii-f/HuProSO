@@ -47,6 +47,14 @@ hypervolume over APD 4.0-8.5 cm (band mean in mm, lower is better):
   SDS on `fact_NA_x` (per-axis noise), tuned like the others and tested by the rule of section 15: on par with DPoser
   c10 on validation (band mean 90.93 against 90.72 mm), 93.71 mm on the test against 86.85 for DPoser's own
   optimization and 96.67 for `fact_RDW` with own SDS. The order of section 15 stands.
+- **Resampling only above t_c (2026-11-30, section 21).** RePaint repeats only while t > t_c, a single pass below.
+  - Test band mean 88.90 → 88.40 mm; two of three new points beat the replaced ones pose by pose (−2.86 and
+    −0.82 mm at higher APD).
+  - The gain is below the 1 mm difference of the rule. t_c moves points right and up along the front (more APD,
+    more error), as a stronger guidance below t_c does; it is a knob of diversity, not a free gain.
+  - Diagnostics: the coarse pose is fixed between t = 0.02 and 0.1 (Fisher start); the low-noise repeats help
+    accuracy by mixing and cost diversity; a stronger guidance does not replace them; r saturates at 15-20.
+  - The sampler is exhausted: the gap to DPoser's optimization (86.85) lies in the model.
 
 The dated bullets below are the history that led there.
 
@@ -1215,6 +1223,188 @@ refinement of inpainted hypotheses with a short SDS (a new method) is not tried.
 modification times: the cache checks them); the validation fronts by
 `explore/evaluation/rsgm_joint/plot_inpaint_wide_fronts.py`, all fronts on both splits in
 `explore/evaluation/completion_fronts.ipynb` (family "RDW β 0, r ≤ 15").
+
+## 21. 2026-11-30: Resampling only above a time t_c (validation, test, diagnostics)
+
+**Question.** RePaint repeats every reverse step r times. Does repeating only at high noise, while t > t_c, with
+a single pass below, move the inpainting front of `fact_RDW` β 0? If so, why, and does it close the gap to DPoser's
+optimization?
+
+**Method.** `rsgm_inpaint(..., resample_above=t_c)` (`src/hp/models/inpainting.py`, dev 8a605aa). It is the
+inpainting of section 20 (steps 400, EDM schedule, DPS guidance, no replacement), with the r repeats only at the
+steps with t > t_c. t_c = 0 is the old method. Network calls per hypothesis (`resample_calls`), all with a backward
+pass:
+
+| r | t_c = 0 | 0.005 | 0.02 | 0.05 | 0.1 | 0.2 |
+|---|---|---|---|---|---|---|
+| 10 | 4000 | 3181 | 2650 | 2236 | 1876 | 1480 |
+| 15 | 6000 | 4726 | 3900 | 3256 | 2696 | 2080 |
+| 20 | 8000 | 6271 | 5150 | 4276 | 3516 | 2680 |
+| 30 | 12000 | 9361 | 7650 | 6316 | 5156 | 3880 |
+
+**Probe** (1000 validation poses, K = 10, guidance 0.0599 of t99; `~/data/experiments/rsgm_tcprobe/probe.log`). Four
+settings: r 20 / t_c 0.05 89.58 / 48.81 / 6.87; r 30 / 0.1 92.94 / 49.63 / 7.35; r 40 / 0.2 96.49 / 50.10 / 7.78;
+r 30 / 0.2 97.30 / 50.54 / 7.84 (mean / best of 10 mm / APD cm). All four lay 1.3-2.0 mm below the front of
+section 20 at equal APD.
+
+**Study** `rsgm_inpaint_mean_apd_rdw_b0_tc` (`config/completion_tuning/rsgm_inpaint_mean_apd_rdw_b0_tc.yaml`; the rule
+of the test is written in its header before the study).
+- Search space: r {10, 15, 20, 30, 40}, t_c {0, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2}, guidance 0.02-0.2 (log), steps
+  400 fixed.
+- Trials: 6 trials of the wide study imported (t_c 0); the probe's 4 settings run first; 46 trials in all.
+- Run: workstation1, one GPU, 2026-11-30 07:41-11:18, 2.9-16.5 minutes per trial.
+- Coverage: TPE did not sample t_c 0.01, nor t_c 0 with r ≥ 20.
+
+The trials join the family "RDW b0" of `scripts/select_test_points.py`. Three thresholds changed their point:
+
+| threshold (cm) | new point (r, t_c, guidance; calls) | replaced point (r, steps; calls) | validation new | test new | test replaced |
+|---|---|---|---|---|---|
+| 6.0 | tc t34 (10, 0.005, 0.054; 3181) | b0 t99 (5, 400; 2000) | 84.22 / 47.15 / 6.02 | 82.48 / 45.84 / 6.07 | 84.61 / 46.31 / 6.36 |
+| 6.5 | tc t33 (10, 0.02, 0.026; 2650) | b0 t40 (5, 100; 500) | 89.22 / 48.48 / 6.70 | 87.27 / 46.44 / 6.75 | 90.14 / 49.01 / 6.66 |
+| 8.0 | tc t10 (15, 0.2, 0.121; 2080) | b0 t65 (1, 400; 400) | 99.86 / 52.97 / 8.05 | 98.39 / 50.89 / 8.32 | 99.21 / 50.89 / 8.24 |
+
+Each new point ran once on the 5000 test poses (`~/data/experiments/rsgm_tc_study/test.log`).
+
+**Fronts** (band mean / band best of 10 in mm, `explore/evaluation/completion_diagnostics/tc_test_report.py`):
+
+| front | validation, all trials | validation, points of the rule | test, points of the rule |
+|---|---|---|---|
+| RDW b0 inpaint, before t_c (section 20) | 89.49 / 49.01 | 90.05 / 49.13 | 88.90 / 48.02 |
+| RDW b0 inpaint, with t_c | **88.80 / 48.52** | 89.92 / 49.05 | 88.40 / 47.64 |
+| DPoser, own optimization | 89.13 / 49.08 | 89.24 / 49.12 | **86.85 / 46.77** |
+| PoseD-Flow, D-Flow | 94.70 / 53.38 | 95.82 / 53.93 | 93.28 / 51.87 |
+
+The test front by thresholds ("≥ a": the lowest test mean among the points with APD ≥ a cm):
+
+| front | ≥ 4.0-5.5 | ≥ 6.0 | ≥ 6.5 | ≥ 7.0 | ≥ 7.5 | ≥ 8.0 | ≥ 8.5 |
+|---|---|---|---|---|---|---|---|
+| before t_c | 81.7 | 84.6 | 90.1 | 91.1 | 99.2 | 99.2 | 104.8 |
+| with t_c | 81.7 | **82.5** | **87.3** | 91.1 | **98.4** | **98.4** | 104.8 |
+| DPoser, own optimization | 79.6 | 88.0 | 88.0 | 88.0 | 90.7 | 94.7 | – |
+
+**Each new point against the one it replaced**, pose by pose on the test (95% bootstrap interval over the 5000
+poses; new minus old):
+
+| new | replaced | mean (mm) | best of 10 (mm) | APD (cm) |
+|---|---|---|---|---|
+| t34 | t99 | −2.13 [−2.37, −1.89] | −0.47 [−0.70, −0.23] | −0.29 [−0.31, −0.26] |
+| t33 | t40 | −2.86 [−3.14, −2.57] | −2.57 [−2.85, −2.28] | +0.09 [+0.06, +0.12] |
+| t10 | t65 | −0.82 [−1.25, −0.41] | +0.00 [−0.36, +0.38] | +0.09 [+0.05, +0.13] |
+
+t33 and t10 dominate the points they replaced: a lower mean at a higher APD. t34 trades 0.29 cm of APD for
+2.13 mm, about the slope of the front (6-7 mm per cm), so it is not better at equal APD.
+
+**r and t_c along the front** (validation, the best setting per (r, t_c), `figures/2026-11-30_r_tc.png` by
+`explore/evaluation/completion_diagnostics/plot_r_tc.py`). Without APD, the front of mean against best of 10 gains one
+point: t34, the lowest best of 10 of the model (47.15 against 47.55 mm for r 10 / t_c 0), at +0.8 mm mean. Along the
+mean-APD front t_c grows with APD (0 up to 5.7 cm, 0.005 at 6.0, 0.02 at 6.25-6.7, 0.05 at 6.9-7.0, 0.1 at 7.3-7.5,
+0.2 at 7.8-8.05), and r grows with it (10 to 30-40). The old way to the right, a smaller r at t_c 0 (r 5, 2, 1),
+survives only at APD 6.25, 7.19, 7.53 and from 8.2 cm.
+
+**More r at t_c 0** (probe, 1000 validation poses, `~/data/experiments/rsgm_tcprobe/probe_r_tc0.log`): r 20
+81.74 / 49.42 / 5.16 (8000 calls), r 30 82.04 / 50.16 / 4.92 (12000 calls), against r 15 82.41 / 48.33 / 5.37. The
+mean saturates at r 15-20. best of 10 rises and APD falls with r beyond that.
+
+![Fronts after the t_c study](figures/2026-11-30_tc_fronts.png)
+
+`explore/evaluation/completion_diagnostics/plot_tc_fronts.py`: validation (all trials) and test (the points of the
+rule), fronts as lines through their points, stars for the authors' settings (filled: run by us; hollow: as
+published in PoseD-Flow's Tab. 2).
+
+### 21.1 Diagnostics: where the pose is fixed, and what the low-noise repeats do
+
+All on validation, at the settings of t34 unless stated.
+
+**Fisher start** (session ace, `docs/experiments/ace/2026-12-01_fisher_start.md` on `experimental/fisher-residual`,
+ee6e912; 200 poses). The hidden joints start from the exact Gibbs conditional of the Fisher energy (112.87 mm on its
+own), noised to t_start, instead of from noise (baseline 83.11 / 46.23 / 6.00):
+
+| t_start | network calls | mean | Δ mean against baseline (95% CI) | APD |
+|---|---|---|---|---|
+| 0.02 | 681 | 89.49 | +6.39 [+4.66, +8.11] | 6.64 |
+| 0.1 | 1541 | 83.93 | +0.82 [−0.26, +1.89] | 6.11 |
+| 0.4 | 2461 | 83.67 | +0.57 [−0.42, +1.56] | 6.02 |
+
+A single pass repairs a poor start from t = 0.1 but not from 0.02. On the arms the gap at 0.02 is +16.3 mm. The
+coarse pose is fixed between t = 0.02 and 0.1.
+
+**Repeats below t_c on clones** (`explore/evaluation/completion_diagnostics/late_repeats_control.py`, 200 poses,
+`~/data/experiments/rsgm_late_repeats/control.json`). One pass per pose down to t_c (r 10 above) is copied 10 times.
+Each copy finishes with r_low = 1 (the method) or r_low = 10 (repeats below t_c too). Mean of the four occlusions:
+
+| t_c | mean, r_low 1 → 10 | best of 10, 1 → 10 | APD of the copies, 1 → 10 | APD of unconditional copies, 1 → 10 |
+|---|---|---|---|---|
+| 0.02 | 86.68 → 83.22 | 71.60 → 56.13 | 2.19 → 4.19 | 2.30 → 4.20 |
+| 0.1 | 93.96 → 82.42 | 62.26 → 47.15 | 5.09 → 5.52 | 6.21 → 10.03 |
+
+The paired differences of the mean per occlusion are −3.0 to −4.3 mm at t_c 0.02 and −4.9 to −17.0 mm at 0.1, every
+interval below 0. The design does not measure contraction, as first intended. A repeat is a step of MCMC that keeps
+the marginal at its noise level, not the law given the shared state, so the copies drift apart even with an exact
+score (the note in the script). What the control does show: below t_c the repeats still move the pose a long way
+towards the visible joints. Across independent hypotheses (the fronts) this lowers both the error and the APD.
+
+**A stronger guidance below t_c instead of repeats**
+(`explore/evaluation/completion_diagnostics/guidance_schedule_probe.py`, `rsgm_inpaint(guidance_low,
+guidance_below)`, 200 poses, `~/data/experiments/rsgm_guidance_schedule/probe.json`). Rule written before the run: a
+factor k > 1 counts if it lowers the mean against its base and lies below the line between t13 and the base.
+
+| setting | mean | best of 10 | APD | calls |
+|---|---|---|---|---|
+| t13 (r 10, t_c 0) | 82.11 | 46.16 | 5.63 | 4000 |
+| t34 × 1 / × 2 / × 4 / × 8 | 83.11 / 83.19 / 83.56 / 85.52 | 46.23 / 46.29 / 46.48 / 47.51 | 6.00 / 6.01 / 6.04 / 6.30 | 3181 |
+| t33 × 1 / × 2 / × 4 / × 8 | 88.50 / 88.45 / 89.36 / 94.36 | 48.28 / 48.34 / 48.90 / 51.82 | 6.63 / 6.62 / 6.73 / 7.15 | 2650 |
+
+None passes. ×2 changes nothing, and ×4-8 raise the mean and the APD. The gain of the low-noise repeats is their
+mixing, which a larger guidance step does not replace. Replacement of the visible joints is no substitute either: in
+every RSGM inpainting study it was searched and lost (RDW b0: best 90.2 / 57.1 / 5.15 with replacement, 86.2 / 47.6
+/ 6.25 without).
+
+**Literature** (`docs/research/reports/Resampling restricted to high noise.md`, notes beside it). The knob exists
+but no measurement of it does:
+- CoPaint's code has an unused high-noise filter (`time_travel_filter_type firstp-X`) with no reported result.
+- RePaint's `start_resampling` restricts resampling to *low* noise.
+- FreeDoM uses a middle window.
+
+No paper found reports an error-against-diversity front as a function of where resampling acts. Estimated about 70%
+that the finding is unpublished.
+
+### 21.2 Conclusions of this phase
+
+1. **Small but real at equal APD.** On the test two of three new points beat the points they replaced pose by pose
+   (−2.86 and −0.82 mm at higher APD). The band mean drops 0.50 mm on the test and 0.69 mm on the whole validation
+   front, but only 0.13 mm on the validation points of the rule. That is below the 1 mm the rule of the
+   data-weighting fronts calls a difference.
+2. **t_c moves a point along the front, not the front.** At a given r, dropping the low-noise repeats moves a point
+   right and up: more diverse, less accurate (r 10, validation: t_c 0 → 0.005 → 0.02 gives 82.11 → 83.11 → 88.50 mm,
+   APD 5.63 → 6.00 → 6.63 cm). A stronger guidance below t_c moves it the same way (×8: +2.4 and +5.9 mm, +0.3 and
+   +0.5 cm), so it does not replace the repeats. The repeats at low noise help accuracy, by mixing, and cost
+   diversity. The t_c points win only on the right of the front, where RePaint had cheap points (few steps or r 1).
+   Without APD the method adds one point, the lowest best of 10 of the model.
+3. **Cost.** At the same r it saves 20-65% of the calls. But its front points cost +59% to 5× more than the RePaint
+   points they replace (t34 3181 against 2000, t33 2650 against 500, t10 2080 against 400), so the comparison is not
+   at equal compute. RePaint does not turn extra compute into accuracy there: r 5 with steps 800 (4000 calls) gave
+   87.00 / 48.64 mm, APD 6.34 cm, against 86.17 / 48.04 / 6.21 at steps 400, while t36 (r 10, t_c 0.02, 2650 calls)
+   gave 86.42 / 47.42 / 6.42 (validation, one run each; `~/data/experiments/rsgm_rprobe/probe.log`).
+4. **The coarse pose is fixed between t = 0.02 and 0.1** (Fisher start). This is consistent with the best t_c of
+   0.005-0.02 and gives the method its explanation.
+5. **The sampler is exhausted.** r saturates at 15-20, and neither a guidance schedule nor replacement helps. The
+   gap to DPoser's optimization on the test (band 88.40 against 86.85; 79.6 against 81.7 mm left of 5.6 cm) lies in
+   the model, not in the sampling.
+
+**Not shown.** One training seed, one test run per point. The diagnostics use 200 poses and one seed at the settings
+of t34. Contraction by the low-noise repeats against a true spread is not measured; that needs a model with a known
+posterior. The cloning control mixes it with MCMC drift. At equal network calls there is one pair on validation (point 3), not a sweep over the right of
+the front. The per-occlusion t_c
+and the reverse placement (repeats only below t_c) as methods are not tried.
+
+**Where.**
+- Study `~/data/experiments/completion/optuna/rsgm_inpaint_mean_apd_rdw_b0_tc.db`, logs in
+  `~/data/experiments/rsgm_tc_study/` (study, test) and `~/data/experiments/rsgm_tcprobe/` (probes).
+- Test rows `RDW b0 factorial/rsgm_posedflow_fact_RDW_s10, rsgm_inpaint_mean_apd_rdw_b0_tc t{10,33,34}` in
+  `config/completion_test_points.yaml`, caches in `~/data/experiments/completion/cache/`.
+- Diagnostics in `~/data/experiments/rsgm_late_repeats/` and `~/data/experiments/rsgm_guidance_schedule/`.
+- Scripts in `explore/evaluation/completion_diagnostics/`: `tc_test_report.py`, `plot_tc_fronts.py`,
+  `plot_r_tc.py`, `late_repeats_control.py`, `guidance_schedule_probe.py`.
 
 ## What it does not show
 
