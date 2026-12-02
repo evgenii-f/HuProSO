@@ -1,0 +1,32 @@
+# Inpainting of RSGM 1536x6 c10 (the large network of the PoseD-Flow data, rsgm_posedflow_s10), only the low end of the
+# front (APD about 5-6.5 cm), where MPVPE mean matters more than APD. The model had no tuned inpainting: its test rows
+# were D-Flow with PoseD-Flow's protocol and SDS of an old trial (2026-11-13 report, section 3). The space is the
+# region of the low end of RSGM fact_RDW (studies rsgm_inpaint_mean_apd_rdw_b0_wide and _tc, validation): t14 r 15,
+# t13 r 10 and t99 r 5 at t_c 0 (guidance 0.0599), t34 r 10 at t_c 0.005 (guidance 0.0544), t33 r 10 at t_c 0.02
+# (guidance 0.0264), all at 400 steps, EDM, no replacement. Those five settings are run first, as trials of this study;
+# about 20 more by TPE. D-Flow and SDS are not searched for this model.
+# Choice for the test, written before the study: the front of mean MPVPE and APD of this study's trials; thresholds of
+# APD 4.0 / 4.5 / 5.0 / 5.5 / 6.0 / 6.5 cm, at each the lowest mean among the points with APD at or above the threshold;
+# one test per chosen point (5000 test poses, K = 10), reported with its network calls per hypothesis
+# (hp.models.inpainting.resample_calls).
+model: ~/data/experiments/rsgm_posedflow_s10/run_0001
+method: inpaint
+objective: mean_apd
+poses: 1000
+n_trials: 25  # 5 first + 20
+batch: 500
+startup: 8
+params:
+  resample: [5, 10, 15]
+  resample_above: [0.0, 0.005, 0.02]
+  guidance: {low: 0.02, high: 0.2, log: true}
+fixed:
+  steps: 400
+  schedule: edm
+  replace: false
+first:  # the low-end settings of RSGM fact_RDW
+  - {resample: 15, resample_above: 0.0, guidance: 0.059887721615271915}    # t14 (wide)
+  - {resample: 10, resample_above: 0.0, guidance: 0.059887721615271915}    # t13 (wide)
+  - {resample: 10, resample_above: 0.005, guidance: 0.05439383116478818}   # t34 (tc)
+  - {resample: 10, resample_above: 0.02, guidance: 0.026359504778072862}   # t33 (tc)
+  - {resample: 5, resample_above: 0.0, guidance: 0.059887721615271915}     # t99

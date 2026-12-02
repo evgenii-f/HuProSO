@@ -1830,6 +1830,45 @@ Numbers from `explore/evaluation/completion_diagnostics/own_sds_na_x_fronts.py` 
 cache) and `own_sds_gate.py` (its output `~/data/experiments/factorial/own_sds_gate_s10.txt`); the test log
 `~/data/experiments/completion/test_na_x.log` on workstation1.
 
+## 27. 2026-12-02: Wide networks at the depth of the 1536 x 6 MLP (plan, written before any run)
+
+Question: the plain 1536 x 6 MLP (`rsgm_posedflow_s10`, 12.2M parameters, no residual, dropout or LayerNorm) with
+the inpainting setting t34 of fact_RDW (RePaint r 10 above t_c = 0.005, DPS guidance 0.0544, EDM 400 steps) is the
+best RSGM on the test (study `rsgm_inpaint_mean_apd_1536_c10_low` t2: 80.86 / 44.41 mm, APD 6.30 cm, 5000 poses,
+K = 10), better than fact_RDW at the same setting (t34: 82.48 / 45.84 / 6.07), although on validation it was worse
+(88.24 / 50.24 / 6.24 against 84.22 at APD 6.02). Do residual, dropout and LayerNorm help a network of that size?
+
+Design: five cells at 3 blocks (6 layers in blocks), width 1536 or, with W, 2048 (instead of 1024 in the factorial);
+everything else as the cell of the factorial (`fact_b3_<letters>` in `scripts/train_rsgm_posedflow.py`, lr 2e-3,
+seed 10, c10, 30k x 4096, data on the device), under `~/data/experiments/factorial_wide`:
+
+| cell | width x blocks | parameters |
+|---|---|---|
+| RD | 1536 x 3 | 14.5M |
+| RW | 2048 x 3 | 25.7M |
+| RDW | 2048 x 3 | 25.7M |
+| RNW | 2048 x 3 | 25.7M |
+| RNDW | 2048 x 3 | 25.7M |
+
+Pairs: width 1536 to 2048 (RD to RDW); LayerNorm (RW to RNW, RDW to RNDW); dropout (RW to RDW, RNW to RNDW); their
+interaction from the 2^2 of N and D at 2048; depth at width 2048 (RDW at 3 blocks against `fact_RDW_w2048` at 2).
+References screened by the same protocol: fact_RDW, `fact_RDW_w2048`, and the plain 1536 x 6 MLP, which was never
+screened (its row is added by `scripts/evaluate_factorial.py --run`).
+
+Stage 1, screening (validation only): all parts of `scripts/evaluate_factorial.py` as sections 13 and 23 (generation
+with both samplers, inpainting at the fixed point INPAINT, the hybrid and the trajectory). One seed per cell, so an
+effect is a difference of two runs (SE about 1 mm in the inpainting mean, 0.15 mm in best of 10, 0.002 in FID_val
+with Heun). Rule, fixed now: a pair differs if the inpainting mean differs by more than 2 mm or best of 10 by more than
+0.5 mm; else it is not resolved. The APD is reported next to every pair (the fixed point compares networks of
+different spread at different APD). The winner of the screening is the cell with the lowest inpainting mean among those
+with APD >= 6.0 cm and FID_val with Heun <= 0.038. A cell whose training diverges at lr 2e-3 (loss NaN, or validation
+loss above that of fact_RDW at 30k) is rerun at 1e-3 and marked.
+
+Stage 2, test of the winner only: the setting t34 above, fixed now, run once on the 1000 validation poses and once on
+the 5000 test poses, K = 10 (no Optuna study). Against the 1536 x 6 MLP at t2 on the test (80.86 / 44.41 / 6.30): the
+winner is better if its mean is lower by at least 1 mm and its best of 10 not higher, worse if its mean is higher by
+at least 1 mm, otherwise on par.
+
 ## Conclusions
 
 1. Residual connections or LayerNorm are what a score network on SO(3) needs for score distillation at small noise:

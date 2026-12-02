@@ -1,0 +1,23 @@
+# Points of the study rsgm_inpaint_mean_apd_1536_c10_low for the test, chosen by the rule written in its file before
+# the study (thresholds of APD 4.0-6.5 cm, at each the lowest mean among the trials with APD at or above it); run by
+# scripts/evaluate_completion.py --points. Validation numbers: mean and best of 10 MPVPE (mm), APD (cm), 1000 poses,
+# K = 10. Kept apart from config/completion_test_points.yaml: this study is not a candidate of the RSGM inpaint front.
+RSGM 1536 c10 inpaint:
+- label: RSGM rsgm_posedflow_s10, rsgm_inpaint_mean_apd_1536_c10_low t2
+  study: rsgm_inpaint_mean_apd_1536_c10_low
+  trial: 2
+  thresholds: [4.0, 4.5, 5.0, 5.5, 6.0]
+  validation: {mean: 88.241, best_of_k: 50.243, apd: 6.242}
+  spec:
+    run: ~/data/experiments/rsgm_posedflow_s10/run_0001
+    method: inpaint
+    prior: {steps: 400, schedule: edm, replace: false, resample: 10, resample_above: 0.005, guidance: 0.05439383116478818}
+- label: RSGM rsgm_posedflow_s10, rsgm_inpaint_mean_apd_1536_c10_low t3
+  study: rsgm_inpaint_mean_apd_1536_c10_low
+  trial: 3
+  thresholds: [6.5]
+  validation: {mean: 90.42, best_of_k: 49.746, apd: 6.641}
+  spec:
+    run: ~/data/experiments/rsgm_posedflow_s10/run_0001
+    method: inpaint
+    prior: {steps: 400, schedule: edm, replace: false, resample: 10, resample_above: 0.02, guidance: 0.026359504778072862}

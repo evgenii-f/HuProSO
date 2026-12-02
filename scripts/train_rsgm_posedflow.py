@@ -174,6 +174,13 @@ for cell in DEPTH5:
         ANISO.add(f"fact_d5_{cell}")
 # The control without residual at lr 1e-3: did DW fail at depth 5 by its learning rate or by its structure?
 CONFIGS["fact_d5_DW_lr0001"] = CONFIGS["fact_d5_DW"] + ["train.lr=1e-3"]
+# Wide networks at the depth of the 1536 x 6 MLP (section 27 of the report): 3 blocks (6 layers in blocks), width 1536,
+# and W = 2048 instead of 1024; everything else as the cell of the factorial (lr 2e-3, seed 10, c10, 30k x 4096). RD at
+# 1536 and the 2^2 of N and D at 2048 with residual on. Run under their own root (~/data/experiments/factorial_wide).
+WIDE3 = ["RD", "RW", "RDW", "RNW", "RNDW"]
+for cell in WIDE3:
+    CONFIGS[f"fact_b3_{cell}"] = CONFIGS[f"fact_{cell}"] + ["model.args.net_blocks=3",
+                                                           f"model.args.net_width={2048 if 'W' in cell else 1536}"]
 # The input in every layer (section 24 of the report): fact_RDW with a shared embedding of the rotations (128) added to
 # every layer through its own projection, as the time with time_in="layers". A quick probe, one seed.
 CONFIGS["fact_RDW_xin"] = CONFIGS["fact_RDW"] + ["model.args.net_input_in=layers"]
