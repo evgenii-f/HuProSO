@@ -1,0 +1,171 @@
+# A second network for small noise (an expert below t_s) (plan)
+
+Status: implemented and tested, 2026-12-02; nothing trained yet. Branch `experimental/noise-expert`.
+
+This reopens one item of the deferral of 2026-11-27 ([rsgm_state_and_growth.md](rsgm_state_and_growth.md),
+section 5: experts per band of noise), on the user's decision of 2026-12-02. Post-hoc mixtures and products of
+separately trained models stay deferred. Here the two networks never mix: each time t has exactly one network.
+
+## Why
+
+**Completion is decided at small noise.** The coarse pose is fixed for t between 0.02 and 0.1; below, the sampler
+only refines it, and the precision there depends on the score. The energy-head line measured this directly
+([2026-11-28_energy_head.md](experiments/ace/2026-11-28_energy_head.md)). In inpainting t81 (200 poses, paired), a
+different network R used:
+
+| R used | inpainting mean |
+|---|---|
+| only at s < 0.04 | +4.15 mm |
+| only at s ≥ 0.04 | −0.13 mm |
+
+Here s is the Brownian time, $s(t) = \beta_0 t + \tfrac12(\beta_f - \beta_0)t^2$. At $\beta_f = 7.5$:
+
+| t | 0.02 | 0.05 | 0.1 |
+|---|---|---|---|
+| s | 0.0015 | 0.009 | 0.038 |
+
+So s = 0.04 is t ≈ 0.1.
+
+**A weighting of the loss gives one network no more resources; a second network does.** Under the std weighting
+only about 10% of the training draws fall at t < 0.1, and the network shares its 4.4M parameters with all t. An
+expert trained only there gets every draw and every parameter for the band.
+
+**Why "the same loss with more capacity" may not be enough.** The record says the loss in this band does not predict
+completion:
+
+- R matched or beat the network's loss in every band, −0.54 at s < 0.001, and lost 4 mm.
+- `attn` ended at the same validation loss as `fact_RDW` (5.847) and lost 7 mm
+  ([2026-12-01_attention_score_network.md](experiments/2026-12-01_attention_score_network.md)).
+- What fails is the score away from $p_t$, where DPS and resampling take the sampler.
+- At s < 0.004 the network already fits the training poses more closely than the validation poses. A network with
+  more capacity there may memorize more (`attn` overfits).
+
+So the plan also tries an expert trained for queries off $p_t$, not only one with more room. The expert is the
+natural place for it: the large-t network stays as it is.
+
+## Model
+
+**Composite** (`hp.models.band.BandRSGM`, a subclass of `RSGM`):
+
+- The base is `fact_RDW` (all t). A second `RSGM`, the expert, is a submodule.
+- The score is the expert's for t < t_s and the base's otherwise. A switch by `torch.where` keeps `torch.func`
+  working, so the exact divergence of `log_prob` still works. A step that crosses t_s uses each network on its side.
+- Both must have the same noise: beta_0, beta_f, eps, isotropic. The constructor checks it.
+- It saves and loads as one model: `build_args` hold the expert's arguments and t_s, the state dict both networks.
+- Every protocol then runs unchanged: `evaluate.py`, inpainting, D-Flow, SDS, generation and likelihood. A call
+  costs as much as for `fact_RDW`. t_s is a build argument: `scripts/make_band_model.py` writes one composite
+  folder per t_s from the two runs in seconds, so choosing it needs no training.
+
+**Training the expert.** A new argument of RSGM, `loss_t_max` (default 1): t uniform on [loss_t_min, loss_t_max]
+under the std weighting. The expert trains on t ∈ [0.002, 0.15], above every t_s tried, with the settings of
+`fact_RDW`: TimeResNet 1024×2, dropout 0.1, AdamW lr 2e-3, wd 1e-5, the step schedule, EMA 0.999, 30k × 4096, c10,
+seed 10.
+
+**Three variants:**
+
+- **(a) Scratch.** The expert as above, from random weights. It tests capacity alone.
+- **(b) Input perturbation** (DDPM-IP, Ning et al. 2023), as (a) otherwise:
+  - The network sees $x_t \exp(\gamma\, \mathrm{std}(t)\, \xi)$, with $\xi$ standard normal in each joint's tangent
+    space. The target is the conditional score of the unperturbed $x_t$.
+  - The transport of the target to the perturbed frame is ignored: its error is $O(\gamma\,\mathrm{std})$.
+  - $\gamma = 0.1$, DDPM-IP's default. It is not tuned.
+  - New argument: `loss_input_noise` (default 0).
+- **(c) Fine-tuned.** The expert starts from the weights of `fact_RDW` s10 and is trained on t ∈ [0.002, 0.15] for
+  10k steps at lr 5e-4. It is the cheapest way to more steps in the band.
+
+## Tests (before any training)
+
+- **`loss_t_max`:** the loss draws t only in [loss_t_min, loss_t_max].
+- **`loss_input_noise`:** 0 gives the old loss, bit for bit; > 0 changes the inputs and not the targets.
+- **`BandRSGM`:**
+  - it equals the base for t ≥ t_s and the expert for t < t_s;
+  - the exact divergence matches finite differences on both sides;
+  - save and load work;
+  - different noise processes are refused.
+- **Through the protocol.** Base and expert both `fact_RDW` s10: the composite gives the same inpainting as
+  `fact_RDW` (a regression check of the wrapper on 20 poses).
+
+## Steps and cost (workstation2, one GPU)
+
+0. **Calibration, no training** (about 10 minutes). The composite with `fact_RDW` s10 above and s11 below
+   (t_s = 0.1), inpainting t91, the first 500 validation poses, paired against s10. A different network of equal
+   quality below t_s should move the mean by no more than the seed spread (about 0.7 mm). This is the scale for
+   step 2.
+1. **Training** (a grid of 3 trainings, announced before it starts). Variants (a), (b), (c), seed 10. Each takes a
+   few minutes; `fact_RDW` trains in 3.4 minutes on workstation2. Also reported, not used for any choice: the paired
+   validation loss of expert and base by band of s below 0.04.
+2. **Selection** (validation, announced before it starts; 9 settings).
+   - Each variant × t_s ∈ {0.03, 0.05, 0.1}, inpainting at t91, the first 500 validation poses, paired against
+     `fact_RDW` s10. One run takes about 5 minutes.
+   - Choice: the lowest mean whose APD is at least 5.0 cm.
+   - **Stop:** the line ends here unless the chosen setting beats s10 by more than $\max(1\ \text{mm},
+     2|\Delta_0|)$, where $\Delta_0$ is the shift of step 0.
+3. **Stage 1** (validation, one seed, 1000 poses).
+   - The gate: inpainting at t91 and at the low-APD point t14 (resampling 15), paired against `fact_RDW` s10.
+   - For information only: `scripts/evaluate.py all` for the chosen setting, about 15 minutes.
+4. **Stage 2.** Experts on `fact_RDW` s11 and s12 (`rdw_s12`) with the same setting (2 trainings), then the rule on
+   the means of 3 seeds.
+5. **Test.** Only if the rule passes, once.
+
+At most 7 trainings, all short. The longest item is `evaluate.py all`.
+
+## Rule (to be fixed before the first training)
+
+**Scope.** The composite is a model for completion. Generation and denoising keep `fact_RDW`, which is unchanged
+above t_s, so the gate is completion alone.
+
+**Metrics.** Validation only, MPVPE in mm, all with a band of 1.0 mm (the band of the attention plan):
+
+| metric | role |
+|---|---|
+| inpainting mean at t91 | the gain, counted only at an APD of at least 5.0 cm |
+| inpainting best of 10 at t91 | must not be worse |
+| inpainting mean at t14 | must not be worse |
+
+The gain is counted at t91 alone, the point where step 2 chose. t14 checks that it holds at low APD, and it gives no
+second chance to pass.
+
+**Stage 1** (against `fact_RDW` s10, which shares the network above t_s). Stage 2 is trained if:
+
+- the mean at t91 is better by more than 1 mm;
+- neither of the other two is worse by more than 1.5 mm.
+
+**Stage 2** (the means over three seeds of the composite against the three seeds of `fact_RDW`). The composite
+passes if:
+
+- the mean at t91 is better by more than 1 mm;
+- neither of the other two is worse by more than 1 mm.
+
+**Reported, not part of the rule:**
+
+- the paired 95% interval of each difference;
+- APD;
+- generation, denoising at 40 and 100 mm, and the likelihood of the composite.
+
+SDS works at t ≤ 0.06, so for t_s ≥ 0.06 denoising is the expert's alone. Its numbers show whether the expert is
+worth trying there, which would need its own rule.
+
+## What it cannot show
+
+- **Tuned for fact_RDW.** The settings of the samplers are tuned for `fact_RDW`. The expert changes only the end
+  of the path, so they should hold, but they are not re-tuned.
+- **Selection bias.** The 9 settings of step 2 are chosen on the 500 poses that are also in stage 1. With a band of
+  1 mm this bias is small but not zero; stage 2 (new seeds) does not share it.
+- **Completion only.** The rule judges the composite as a model for completion. A gain or a loss in generation or
+  denoising is reported but decides nothing.
+- **One γ, one size.** One γ for the input perturbation, and one size of expert (as `fact_RDW`). A larger expert is
+  a new plan if (a) shows capacity helps.
+- **Diagnosis if negative.** A negative result says that a separate score for t < t_s, trained by DSM with or
+  without input perturbation, does not move completion. It does not say why.
+
+## Code (on this branch)
+
+- `src/hp/models/rsgm.py`: `loss_t_max` and `loss_input_noise`.
+- `src/hp/models/band.py`: `BandRSGM`, registered as `rsgm_band`; `hp.evaluation.references` takes it as an RSGM
+  of its base's architecture.
+- `src/hp/training/trainer.py`: `init_weights` (fine-tuning, variant (c)); also in `config/train.yaml`.
+- `scripts/train_rsgm_posedflow.py`: the configs `expert`, `expert_ip` and `expert_ft`.
+- `scripts/make_band_model.py`: a composite folder from a base run, an expert run and t_s.
+- `tests/test_noise_expert.py`, and `rsgm_band` in `tests/test_model_contract.py`.
+- Checked on the Mac: the composite of `fact_RDW` s10 with itself gives the same scores, samples and inpainting
+  (10 poses through `evaluate.py completion`) as s10.

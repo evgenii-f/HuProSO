@@ -283,6 +283,16 @@ for _beta in (0.6, 1.8, 3.3, 4.2):
 ACE_INPUT = ["model.args.inputs=local+ace"]
 CONFIGS["ace_RDW"] = CONFIGS["fact_RDW"] + ACE_INPUT
 CONFIGS["ace_N"] = CONFIGS["fact_N"] + ACE_INPUT
+# An expert of small noise (docs/noise_expert_plan.md, hp.models.band): the network and training of fact_RDW with the
+# times of the loss on [0.002, 0.15] only, (a) from scratch, (b) with the input perturbation of DDPM-IP (gamma 0.1),
+# (c) fine-tuned from fact_RDW s10 for 10k steps at lr 5e-4. scripts/make_band_model.py joins one with its base.
+# --run-root ~/data/experiments/noise_expert
+EXPERT = ["model.args.loss_t_max=0.15"]
+CONFIGS["expert"] = CONFIGS["fact_RDW"] + EXPERT
+CONFIGS["expert_ip"] = CONFIGS["fact_RDW"] + EXPERT + ["model.args.loss_input_noise=0.1"]
+CONFIGS["expert_ft"] = CONFIGS["fact_RDW"] + EXPERT + [
+    "train.init_weights=~/data/experiments/factorial/rsgm_posedflow_fact_RDW_s10/run_0001",
+    "train.max_iterations=10000", "train.lr=5e-4"]
 STD_FLOOR = 0.1  # the smallest std of a descriptor (ace_statistics): |z| <= 20 at any noise
 # ----------------------------------------------------------------------------------------
 

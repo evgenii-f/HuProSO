@@ -33,4 +33,5 @@ train:                           # the fields of hp.training.TrainConfig
   data_on_device: false          # the poses on the device, batches sliced there instead of a DataLoader (hp.training.trainer)
   tf32: false                    # TF32 matrix products on cuda
   sample_weights: null           # with data_on_device: a file of weights [N] of the training poses (docs/data_weighting.md)
+  init_weights: null             # a model folder whose (EMA) weights start the model, to fine-tune it
   progress: true

@@ -313,9 +313,17 @@ class RSGM(PoseModel):
         net_input_embed: int = 128,  # (score_nets.TimeResNet input_in, input_embed)
         joint_scale: Optional[Sequence[float]] = None,  # c [J]: the Brownian time c_j s(t) per joint (module doc)
         joint_cov: Optional[Sequence[float]] = None,  # [J * 9]: the noise of each joint shaped by it (aniso_x, module doc)
+        loss_t_max: float = 1.0,  # the largest time of the training loss (< 1: an expert for small noise, BandRSGM)
+        loss_input_noise: float = 0.0,  # gamma of the input perturbation in training (DDPM-IP; loss() doc)
     ):
         if representation != "matrix":
             raise ValueError("RSGM works on rotation matrices directly; use representation='matrix'.")
+        if not 0 <= loss_t_min < loss_t_max <= 1:
+            raise ValueError(f"Need 0 <= loss_t_min < loss_t_max <= 1, got {loss_t_min} and {loss_t_max}.")
+        if loss_t_max < 1 and weighting != "std":
+            raise ValueError("loss_t_max < 1 is made for weighting='std' (t uniform on [loss_t_min, loss_t_max]).")
+        if loss_input_noise < 0 or (loss_input_noise and joint_cov is not None):
+            raise ValueError("loss_input_noise must be >= 0, and is not made for joint_cov.")
         if net not in ("mlp", "timeres", "mace"):
             raise ValueError(f"Unknown net '{net}'. Use 'mlp', 'timeres' or 'mace'.")
         if net == "mace" and (num_joints != len(PARENTS19) or inputs != "local" or cond_dim or condition):
@@ -349,6 +357,7 @@ class RSGM(PoseModel):
         if loss_log_s_std <= 0:
             raise ValueError(f"loss_log_s_std must be > 0, got {loss_log_s_std}.")
         self.weighting = weighting
+        self.loss_t_max, self.loss_input_noise = float(loss_t_max), float(loss_input_noise)
         self.loss_log_s_mean, self.loss_log_s_std = float(loss_log_s_mean), float(loss_log_s_std)
         self.sampler, self.schedule, self.schedule_rho = sampler, schedule, schedule_rho
         self.check_sampler()
@@ -511,7 +520,7 @@ class RSGM(PoseModel):
     def loss_times(self, u: torch.Tensor) -> torch.Tensor:
         """Times of the training loss from uniform numbers u in [0, 1] (float64).
 
-        "std": t uniform on [loss_t_min, 1]. "likelihood": the loss weighted by beta(t) instead of std(t)^2, which
+        "std": t uniform on [loss_t_min, loss_t_max] (loss_t_max is 1 but for an expert of small noise). "likelihood": the loss weighted by beta(t) instead of std(t)^2, which
         makes it a bound on the negative log-likelihood (Song et al. 2021, "Maximum likelihood training of score-based
         diffusion models"). It is done by importance sampling: t is drawn with the density q(t) proportional to
         beta(t) / std(t)^2, so the loss itself stays the same (up to a constant factor, to which Adam is blind).
@@ -520,7 +529,7 @@ class RSGM(PoseModel):
         CDF (EDM's log-normal noise levels, Karras et al. 2022); the loss keeps the std(t)^2 weighting, so only where
         it is evaluated changes. The default N(-3, 2^2) puts 21% at s < 0.01 and 7% at s > 1 (std: 6% and 42%)."""
         if self.weighting == "std":
-            return self.loss_t_min + (1 - self.loss_t_min) * u
+            return self.loss_t_min + (self.loss_t_max - self.loss_t_min) * u
         t_lo = torch.tensor(self.loss_t_min, dtype=torch.float64)
         if self.weighting == "lognormal":
             m, sd = self.loss_log_s_mean, self.loss_log_s_std
@@ -588,7 +597,12 @@ class RSGM(PoseModel):
 
         In eval mode the times and the noise are drawn from a fixed seed, so that a validation loss is the same
         number every time (and two copies of a model give the same loss). A conditional model computes the keypoints
-        of the poses if `cond` is None, and hides joints of it if cond_mask is "random"."""
+        of the poses if `cond` is None, and hides joints of it if cond_mask is "random".
+
+        loss_input_noise = gamma > 0 (training only): the network sees x_t exp(gamma sqrt(s_j) xi), xi standard normal
+        in each joint's tangent space, with the target of the unperturbed x_t (input perturbation, Ning et al. 2023,
+        "Input perturbation reduces exposure bias in diffusion models"). The target is not transported to the frame
+        of the perturbed point: an error of order gamma sqrt(s). The validation loss is the plain one."""
         generator = None if self.training else torch.Generator().manual_seed(0)
         batch, joints = pose.shape[0], self.num_joints
         cond = conditioning.of_poses(pose, cond, self.condition)
@@ -608,6 +622,9 @@ class RSGM(PoseModel):
             axis = igso3.random_axes((batch, joints), generator, device=work)
             xt = exp_frame(x0, omega[..., None] * axis)
             target = std[..., None] * igso3.d_log_density(omega, s)[..., None] * axis
+            if self.loss_input_noise and self.training:
+                xi = torch.randn(batch, joints, 3, generator=generator, device=work, dtype=torch.float64)
+                xt = exp_frame(xt, self.loss_input_noise * s.sqrt()[..., None] * xi)
         else:  # whitened: std K^(1/2) (score - target), the weighting of the covariance (module doc)
             eps = self.tangent_noise(s, generator)
             xt = exp_frame(x0, eps)
