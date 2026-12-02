@@ -22,6 +22,12 @@ Part of the ACE line ([overview](README.md)). Branch `experimental/fisher-residu
   t = 1 down to tau = 0.1 (APD ratio 0.99). The diversity falls only below: 0.92 at tau = 0.05, 0.76 at 0.02 (arms
   0.57, trunk 0.96). With t34 the mode of the hidden joints is chosen at t < 0.05, under the resampling, not at high
   noise. A start distribution above t = 0.1, multimodal or not, retrained or not, cannot steer this sampler.
+- **Does the loss at small noise predict inpainting?** (2026-12-02,
+  [section below](#2026-12-02-does-the-loss-at-small-noise-predict-inpainting)). Over 9 older RSGM models at one
+  inpainting point with resampling, the validation loss in the bands t < 0.1 ranks the inpainting mean (Spearman
+  0.63–0.75, n = 9). The bands above 0.1 do not (−0.35 to −0.12), and the total loss does so weakly (+0.30). Training
+  with more weight at small noise (section 14 of the architectures report) does not lower that loss: the std
+  weighting has the lowest loss in every band. The band loss is a diagnostic, not a lever.
 
 ## Setup
 
@@ -152,6 +158,78 @@ a per-pose mean with a 95% bootstrap interval.
 - **Diversity is not identity.** APD measures spread, not whether the branches reach the same modes as the baseline.
 - **No split of the error.** The error is not split per pose into "wrong mode" and "poor refinement".
 
+## 2026-12-02: does the loss at small noise predict inpainting?
+
+**Question.** The branching test puts the choice of the mode at t < 0.05, inside the resampling. If the score there
+is what matters, the models with the lowest validation loss at small noise should inpaint best. The loss averaged
+over all noise, which section 19 of the [architectures report](../2026-11-14_score_network_architectures.md) found a
+poor predictor, would hide it.
+
+**Setup.**
+- **Models.** The 9 isotropic RSGM runs evaluated at the same inpainting points on the same 100 validation poses,
+  K = 10 (`~/data/experiments/completion/inpaint_valid_mac.jsonl`). They are older networks (small, abl_residual,
+  abl_norm, res_norm, deep, search, small_lik, dposer_like full; small with two seeds).
+- **Points.** `replace-dps0.2-edm200-r5`: replacement, DPS 0.2, resampling r 5 at every step, 200 EDM steps. Two
+  points without resampling: `dps0.1-edm200` and `dps0.2-edm200`.
+- **Loss.** The error of `RSGM.loss`, std(s)^2 |score − target|^2, in 8 bands of the Brownian time s, with s
+  log-uniform inside a band.
+  - Bands are set in s, not t, because the runs may differ in schedule. The edges are s(t) of `fact_RDW` at
+    t = 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.
+  - The same 8192 validation poses and noise draws for every model.
+- **Prediction, written before the run.**
+  - With resampling, the inpainting mean correlates with the loss at t < 0.05 more than with the loss at larger t.
+  - Without resampling, the larger bands matter more.
+- **Script.** `explore/evaluation/loss_band_vs_completion.py`, Mac, minutes.
+
+**Results.** Spearman rho between the loss in a band and the inpainting mean or best of 10, n = 9 models:
+
+| band | with resampling r 5: mean | best of 10 | no resampling, DPS 0.1: mean | best of 10 | no resampling, DPS 0.2: mean | best of 10 |
+|---|---|---|---|---|---|---|
+| t 0.002–0.005 | +0.70 (p 0.04) | +0.75 | −0.30 | −0.28 | +0.05 | +0.67 |
+| t 0.005–0.01 | +0.75 (p 0.02) | +0.68 | +0.07 | −0.08 | +0.32 | +0.87 |
+| t 0.01–0.02 | +0.67 (p 0.05) | +0.63 | +0.05 | +0.07 | +0.37 | +0.87 |
+| t 0.02–0.05 | +0.63 (p 0.07) | +0.72 | −0.18 | +0.12 | +0.27 | +0.68 |
+| t 0.05–0.1 | +0.67 (p 0.05) | +0.77 | −0.38 | −0.13 | +0.03 | +0.57 |
+| t 0.1–0.2 | −0.12 | −0.08 | +0.00 | +0.05 | +0.02 | +0.15 |
+| t 0.2–0.5 | −0.20 | −0.15 | −0.17 | −0.08 | −0.17 | −0.10 |
+| t 0.5–1 | −0.35 | −0.35 | +0.00 | −0.15 | −0.12 | −0.05 |
+| all bands, std weighting | +0.30 | +0.37 | +0.12 | +0.30 | +0.42 | +0.58 |
+
+- **With resampling** the first half of the prediction holds. The bands t < 0.1 rank the mean; the larger bands and
+  the total do not. Leaving out any one model keeps rho at +0.48 or above in the small bands.
+- **APD.** The mean of this point is not driven by APD: rho of mean against APD is +0.28 (APD 4.70–5.32 cm).
+- **Without resampling** the second half fails. No band predicts the mean. At DPS 0.2, best of 10 follows the small
+  bands too.
+- **Dependence.** The five small bands rank the models almost alike. They are one finding, not five.
+
+**Training toward small noise.** The 4 weighting variants of `abl_residual` (section 14 of the architectures report:
+std, likelihood, log-normal N(−3, 2²) and N(−4, 2²), seed 10), with the same bands and poses. The inpainting columns
+are copied from section 14 (point `residual-t81`, 1000 validation poses).
+
+| run | t 0.005–0.01 | t 0.02–0.05 | t 0.5–1 | inpainting mean (mm) / APD (cm) |
+|---|---|---|---|---|
+| abl_residual (std) | **54.63** | **37.08** | **0.86** | 88.56 / 6.45 |
+| abl_residual_lik | 56.53 | 37.24 | 1.10 | 91.99 / 6.71 |
+| abl_residual_ln_m3 | 58.75 | 38.08 | 1.23 | 87.90 / 5.97 |
+| abl_residual_ln_m4 | 58.24 | 38.64 | 2.07 | 89.43 / 6.09 |
+
+The variants that put more of the training at small noise have a *higher* loss there. The std weighting is lowest in
+every band (all 8 bands in `weighting.log`). A guess, not checked: the target grows as 1/s at small s, so the
+gradient there is noisy.
+
+**Conclusions.**
+- **As a diagnostic,** the loss at t < 0.1 ranks the models for inpainting with resampling far better than the total
+  loss. It is worth reporting next to the rule, for instance for `attn` against `fact_RDW`, but not as part of it.
+  Section 19 is a counterexample across families: `mace_g_x` had the lowest loss in every band and inpainted 13 mm
+  worse.
+- **Reweighting the loss toward small noise is not a lever.** It does not lower the loss there, and it did not improve
+  inpainting in section 14. A better score at small noise has to come from the network or the budget.
+
+**What it does not show.**
+- **Scope.** 9 models and 100 poses at one point. These are older networks of one family; the current `fact_RDW` and
+  its seeds are not among them.
+- **Correlation, not cause.** The models differ in many things at once.
+
 ## What it does not show
 
 - **Scope.** One seed, 200 poses and one setting of the sampler (t34). The sampler's other settings were not re-tuned
@@ -167,7 +245,10 @@ a per-pose mean with a 95% bootstrap interval.
   - Per-pose metrics: `~/data/experiments/ace/fisher_start/results.pt` and `results_mean.pt`.
   - Branching: `~/data/experiments/completion/branching/run.log` and `results.pt` (per-pose metrics of the baseline,
     of the children at every tau and of the parents).
+  - Band losses: `~/data/experiments/completion/loss_bands/run.log`, `loss_bands.json` (the 9 models with their
+    inpainting numbers) and `weighting.log` (the 4 weighting variants).
 - **Code.**
-  - Scripts: `explore/ace_energy/fisher_start.py` and `explore/evaluation/completion_branching.py`.
+  - Scripts: `explore/ace_energy/fisher_start.py`, `explore/evaluation/completion_branching.py` and
+    `explore/evaluation/loss_band_vs_completion.py`.
   - Sampler options: `rsgm_inpaint(start=..., renoise=..., stop=...)`, `resample_calls(start=...)`.
   - Tests: `tests/test_inpainting.py`.
