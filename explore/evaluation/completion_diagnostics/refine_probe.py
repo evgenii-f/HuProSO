@@ -1,0 +1,136 @@
+"""Inpainting, then a short optimization of each hypothesis: does a refinement by the score at small noise, started
+from the K hypotheses of RSGM's inpainting (where the sampler has chosen the mode), lower the error of completion, and
+at what cost in APD?
+
+Starts (validation poses, K = 10, as tune_completion: together=True, mean of the four occlusions): the inpainting of
+RSGM fact_RDW beta 0 at the t_c points t34 (r 10, t_c 0.005) and t33 (r 10, t_c 0.02) of
+rsgm_inpaint_mean_apd_rdw_b0_tc. Each start is computed once and refined by every setting (paired, the same start):
+
+    none          the inpainting itself
+    sds_gate      RSGM's own SDS (hp.models.score_completion.rsgm_complete) with the setting of the gate of section
+                  26.1 of the score network report for fact_RDW: t 0.0292 -> 0.0035, 2 x 100 steps, lr 0.1, weights
+                  100 / 0.1, scale "std"; only the start differs (the inpainted hypotheses instead of noise)
+    sds_short     one iteration of 100 steps from t 0.01 and lr 0.01: a refinement that should not move the mode (Adam
+                  moves each coordinate by about lr per step, so lr 0.1 over 100-200 steps travels several radians
+                  scaled by the joint's std, far enough to forget the start)
+    dposer        DPoser c10's own optimization (dposer_complete) with its defaults (t 0.15 -> 0.05, 2 x 100), the
+                  hidden entries starting at the inpainted hypotheses in DPoser's normalized axis-angle
+    dposer_short  one iteration of 100 steps from t 0.08 and lr 0.01 (the same reason)
+
+Two fixed settings per refinement, no search. sds against dposer separates the procedure from the denoiser: if only
+dposer gains, the gap is RSGM's score at small noise. Writes the means (json) and the per-pose metrics (.pt, for paired
+bootstraps). Run from the root:
+
+    PYTHONPATH=src python explore/evaluation/completion_diagnostics/refine_probe.py --device cuda:0 \\
+        --out ~/data/experiments/rsgm_refine_probe/probe.json
+"""
+import argparse
+import json
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from hp.evaluation.completion import (KEEP, OCCLUSIONS, TOES, Body, at_rest, build, metrics, pose_statistics, run,
+                                      valid_poses)
+from hp.models.score_completion import dposer_complete, rsgm_complete
+
+RSGM_RUN = "~/data/experiments/factorial/rsgm_posedflow_fact_RDW_s10/run_0001"
+DPOSER_RUN = "~/data/experiments/dposer_posedflow_rsgm_budget_s10/run_0001"
+FIXED = dict(steps=400, schedule="edm", replace=False)
+STARTS = {"t34": dict(resample=10, resample_above=0.005, guidance=0.05439383116478818),
+          "t33": dict(resample=10, resample_above=0.02, guidance=0.026359504778072862)}
+SDS = dict(lr=0.1, data_weight=100.0, prior_weight=0.1)
+REFINE = {"sds_gate": ("sds", dict(SDS, t_max=0.0292, t_min=0.0035, iterations=2, steps_per_iter=100)),
+          "sds_short": ("sds", dict(SDS, lr=0.01, t_max=0.01, t_min=0.0035, iterations=1, steps_per_iter=100)),
+          "dposer": ("dposer", dict(t_max=0.15, t_min=0.05, iterations=2, steps_per_iter=100)),
+          "dposer_short": ("dposer", dict(lr=0.01, t_max=0.08, t_min=0.05, iterations=1, steps_per_iter=100))}
+
+
+def refine(kind, model, gt, hyp, visible, options, chunk, seed):
+    """hyp [N, K, 21, 3, 3] refined hypothesis by hypothesis; the visible joints stay observed."""
+    n, k = hyp.shape[:2]
+    joints = list(range(21)) if model.num_joints == 21 else KEEP
+    obs = gt[:, None].expand(n, k, 21, 3, 3).reshape(n * k, 21, 3, 3)[:, joints]
+    start = hyp.reshape(n * k, 21, 3, 3)[:, joints]
+    vis, out = visible[joints], []
+    for i in range(0, n * k, chunk):
+        torch.manual_seed(seed + i)
+        o, s = obs[i:i + chunk], start[i:i + chunk]
+        if kind == "sds":
+            filled = rsgm_complete(model, o, vis, s, **options)
+        else:
+            filled = dposer_complete(model, o, vis, model.normalize(s.to(model.device, model.dtype)), **options)
+        out.append(filled.float().cpu())
+    full = hyp.clone()
+    full[:, :, joints] = torch.cat(out).view(n, k, len(joints), 3, 3)
+    if len(joints) != 21:
+        hidden_toes = [t for t in TOES if not visible[t]]
+        full = at_rest(full, hidden_toes) if hidden_toes else full
+    return full
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--rsgm", default=RSGM_RUN)
+    parser.add_argument("--dposer", default=DPOSER_RUN)
+    parser.add_argument("--poses", type=int, default=1000)
+    parser.add_argument("--k", type=int, default=10)
+    parser.add_argument("--starts", nargs="+", default=list(STARTS))
+    parser.add_argument("--refine", nargs="+", default=list(REFINE))
+    parser.add_argument("--batch", type=int, default=200, help="poses per inpainting batch")
+    parser.add_argument("--chunk", type=int, default=4000, help="hypotheses per refinement batch")
+    parser.add_argument("--device", default="mps" if torch.backends.mps.is_available() else "cpu")
+    parser.add_argument("--out", required=True)
+    args = parser.parse_args()
+    rsgm, dposer = build({"run": args.rsgm}, args.device), build({"run": args.dposer}, args.device)
+    _, std = pose_statistics()
+    models = {"sds": rsgm, "dposer": dposer}
+    gt, body = valid_poses(n=args.poses), Body()
+    out = Path(args.out).expanduser()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    rows, per_pose = [], {}
+    for start_name in args.starts:
+        prior = dict(FIXED, **STARTS[start_name])
+        per = {name: {} for name in ["none"] + args.refine}
+        minutes = {name: 0.0 for name in per}
+        for occ in OCCLUSIONS:
+            visible = torch.ones(21, dtype=torch.bool)
+            visible[list(OCCLUSIONS[occ])] = False
+            t0 = time.time()
+            torch.manual_seed(0)
+            hyp = run(rsgm, gt, occ, args.k, batch=args.batch, together=True, progress=False, method="inpaint",
+                      prior=prior)
+            minutes["none"] += (time.time() - t0) / 60
+            for name in per:
+                t0 = time.time()
+                if name == "none":
+                    pred = hyp
+                else:
+                    kind, options = REFINE[name]
+                    options = dict(options, scale=std) if kind == "sds" else options
+                    pred = refine(kind, models[kind], gt, hyp, visible, options, args.chunk, seed=1)
+                    minutes[name] += (time.time() - t0) / 60
+                m = metrics(pred, gt, occ, body)
+                per[name][occ] = dict(mean=m["mpvpe"].mean(1), best_of_k=m["mpvpe"].min(1), apd=m["apd"])
+            print(f"{start_name} {occ}: " + " | ".join(
+                f"{name} {per[name][occ]['mean'].mean():.2f}/{per[name][occ]['apd'].mean():.2f}" for name in per),
+                flush=True)
+        for name in per:
+            avg = {key: np.mean([per[name][o][key] for o in OCCLUSIONS], 0) for key in ("mean", "best_of_k", "apd")}
+            per_pose[f"{start_name} {name}"] = {key: torch.as_tensor(v) for key, v in avg.items()}
+            row = dict(start=start_name, refine=name, minutes=minutes[name],
+                       **{key: float(v.mean()) for key, v in avg.items()},
+                       occlusions={o: {key: float(per[name][o][key].mean()) for key in avg} for o in OCCLUSIONS})
+            rows.append(row)
+            print(f"{start_name} {name:13s} mean {row['mean']:.2f} best {row['best_of_k']:.2f} APD {row['apd']:.2f} "
+                  f"({row['minutes']:.1f} min)", flush=True)
+        out.write_text(json.dumps(dict(args=vars(args), starts=STARTS, refine=REFINE, rows=rows), indent=1))
+        torch.save(per_pose, out.with_suffix(".pt"))
+    print("written", out, out.with_suffix(".pt"))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
