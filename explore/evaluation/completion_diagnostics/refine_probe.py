@@ -18,10 +18,14 @@ rsgm_inpaint_mean_apd_rdw_b0_tc. Each start is computed once and refined by ever
     dposer_short  one iteration of 100 steps from t 0.08 and lr 0.01 (the same reason)
 
 Two fixed settings per refinement, no search. --grid instead: RSGM's own SDS only, one iteration, t_min 0.0035,
-lr x steps x t_max over GRID (12 settings, named sds_lr<lr>_n<steps>_t<t_max>), to trace the front of the refinement
-on validation. --split test: the test poses (test_poses, 5000), run once. The rule, written before the test
-(2026-12-03): the settings of the grid from t34 that lie on the front (mean against APD) of the validation trials of
-RSGM fact_RDW b0 inpainting together with the grid, that is TEST_REFINE; the test reports them and t34 itself.
+lr x steps x t_max over GRIDS["mild"] (12 settings, named sds_lr<lr>_n<steps>_t<t_max>), to trace the front of the
+refinement on validation; --grid strong (12 more: lr 0.03, 0.1 x 100, 200 steps x t_max up to 0.02) looks for its
+left branch, where the error rises again (the minimum of the front), --grid all runs both. --rsgm picks the model,
+e.g. the 1536 x 6 MLP (~/data/experiments/rsgm_posedflow_s10/run_0001), whose test point t2 of
+rsgm_inpaint_mean_apd_1536_c10_low has the settings of t34 (two settings of lr 0.03 x 100 steps are in both grids).
+--split test: the test poses (test_poses, 5000), run once. The rule, written before the test (2026-12-03): the
+settings of the grid from t34 that lie on the front (mean against APD) of the validation trials of RSGM fact_RDW b0
+inpainting together with the grid, that is TEST_REFINE; the test reports them and t34 itself.
 sds against dposer separates the procedure from the denoiser: if only dposer gains, the gap is RSGM's score at
 small noise. Writes the means (json) and the per-pose metrics (.pt, for paired bootstraps). Run from the root:
 
@@ -29,6 +33,11 @@ small noise. Writes the means (json) and the per-pose metrics (.pt, for paired b
         --out ~/data/experiments/rsgm_refine_probe/probe.json
     PYTHONPATH=src python explore/evaluation/completion_diagnostics/refine_probe.py --device cuda:0 --grid \\
         --out ~/data/experiments/rsgm_refine_probe/grid.json
+    PYTHONPATH=src python explore/evaluation/completion_diagnostics/refine_probe.py --device cuda:0 --grid strong \\
+        --starts t34 --out ~/data/experiments/rsgm_refine_probe/grid_strong.json
+    PYTHONPATH=src python explore/evaluation/completion_diagnostics/refine_probe.py --device cuda:0 --grid all \\
+        --starts t34 --rsgm ~/data/experiments/rsgm_posedflow_s10/run_0001 \\
+        --out ~/data/experiments/rsgm_refine_probe/grid_1536.json
     PYTHONPATH=src python explore/evaluation/completion_diagnostics/refine_probe.py --device cuda:0 --split test \\
         --out ~/data/experiments/rsgm_refine_probe/test.json
 """
@@ -58,13 +67,18 @@ REFINE = {"sds_gate": ("sds", dict(SDS, t_max=0.0292, t_min=0.0035, iterations=2
 TEST_REFINE = ["sds_lr0.01_n100_t0.01", "sds_lr0.01_n100_t0.005", "sds_lr0.03_n30_t0.01", "sds_lr0.003_n100_t0.01",
                "sds_lr0.01_n30_t0.01", "sds_lr0.003_n100_t0.005", "sds_lr0.01_n30_t0.005", "sds_lr0.003_n30_t0.01",
                "sds_lr0.003_n30_t0.005"]
-GRID = dict(lr=(0.003, 0.01, 0.03), steps=(30, 100), t_max=(0.005, 0.01))
+GRIDS = {"mild": dict(lr=(0.003, 0.01, 0.03), steps=(30, 100), t_max=(0.005, 0.01)),
+         "strong": dict(lr=(0.03, 0.1), steps=(100, 200), t_max=(0.005, 0.01, 0.02))}
 
 
-def grid() -> dict:
-    return {f"sds_lr{lr:g}_n{n}_t{t:g}": ("sds", dict(SDS, lr=lr, t_max=t, t_min=0.0035, iterations=1,
-                                                       steps_per_iter=n))
-            for lr in GRID["lr"] for n in GRID["steps"] for t in GRID["t_max"]}
+def grid(which: str = "mild") -> dict:
+    out = {}
+    for name in (("mild", "strong") if which == "all" else (which,)):
+        g = GRIDS[name]
+        out.update({f"sds_lr{lr:g}_n{n}_t{t:g}": ("sds", dict(SDS, lr=lr, t_max=t, t_min=0.0035, iterations=1,
+                                                               steps_per_iter=n))
+                    for lr in g["lr"] for n in g["steps"] for t in g["t_max"]})
+    return out
 
 
 def refine(kind, model, gt, hyp, visible, options, chunk, seed):
@@ -98,7 +112,8 @@ def main() -> int:
     parser.add_argument("--k", type=int, default=10)
     parser.add_argument("--starts", nargs="+", default=list(STARTS))
     parser.add_argument("--refine", nargs="+", default=None, help="names of REFINE (default: all)")
-    parser.add_argument("--grid", action="store_true", help="the SDS grid instead of REFINE")
+    parser.add_argument("--grid", nargs="?", const="mild", choices=("mild", "strong", "all"), default=None,
+                        help="an SDS grid of GRIDS instead of REFINE (no value: mild; all: mild and strong)")
     parser.add_argument("--split", choices=("valid", "test"), default="valid",
                         help="test: the test poses, with the grid and the starts and settings of the rule")
     parser.add_argument("--batch", type=int, default=200, help="poses per inpainting batch")
@@ -107,8 +122,8 @@ def main() -> int:
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
     if args.split == "test":  # the rule written before the test
-        args.grid, args.starts, args.refine = True, ["t34"], list(TEST_REFINE)
-    table = grid() if args.grid else REFINE
+        args.grid, args.starts, args.refine = "mild", ["t34"], list(TEST_REFINE)
+    table = grid(args.grid) if args.grid else REFINE
     args.refine = list(table) if args.refine is None else args.refine
     rsgm, dposer = build({"run": args.rsgm}, args.device), build({"run": args.dposer}, args.device)
     _, std = pose_statistics()
