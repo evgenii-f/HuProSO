@@ -17,12 +17,16 @@ rsgm_inpaint_mean_apd_rdw_b0_tc. Each start is computed once and refined by ever
                   hidden entries starting at the inpainted hypotheses in DPoser's normalized axis-angle
     dposer_short  one iteration of 100 steps from t 0.08 and lr 0.01 (the same reason)
 
-Two fixed settings per refinement, no search. sds against dposer separates the procedure from the denoiser: if only
-dposer gains, the gap is RSGM's score at small noise. Writes the means (json) and the per-pose metrics (.pt, for paired
-bootstraps). Run from the root:
+Two fixed settings per refinement, no search. --grid instead: RSGM's own SDS only, one iteration, t_min 0.0035,
+lr x steps x t_max over GRID (12 settings, named sds_lr<lr>_n<steps>_t<t_max>), to trace the front of the refinement
+on validation; its points are chosen by the band rule and only those go to the test. sds against dposer separates
+the procedure from the denoiser: if only dposer gains, the gap is RSGM's score at small noise. Writes the means
+(json) and the per-pose metrics (.pt, for paired bootstraps). Run from the root:
 
     PYTHONPATH=src python explore/evaluation/completion_diagnostics/refine_probe.py --device cuda:0 \\
         --out ~/data/experiments/rsgm_refine_probe/probe.json
+    PYTHONPATH=src python explore/evaluation/completion_diagnostics/refine_probe.py --device cuda:0 --grid \\
+        --out ~/data/experiments/rsgm_refine_probe/grid.json
 """
 import argparse
 import json
@@ -46,6 +50,14 @@ REFINE = {"sds_gate": ("sds", dict(SDS, t_max=0.0292, t_min=0.0035, iterations=2
           "sds_short": ("sds", dict(SDS, lr=0.01, t_max=0.01, t_min=0.0035, iterations=1, steps_per_iter=100)),
           "dposer": ("dposer", dict(t_max=0.15, t_min=0.05, iterations=2, steps_per_iter=100)),
           "dposer_short": ("dposer", dict(lr=0.01, t_max=0.08, t_min=0.05, iterations=1, steps_per_iter=100))}
+
+GRID = dict(lr=(0.003, 0.01, 0.03), steps=(30, 100), t_max=(0.005, 0.01))
+
+
+def grid() -> dict:
+    return {f"sds_lr{lr:g}_n{n}_t{t:g}": ("sds", dict(SDS, lr=lr, t_max=t, t_min=0.0035, iterations=1,
+                                                       steps_per_iter=n))
+            for lr in GRID["lr"] for n in GRID["steps"] for t in GRID["t_max"]}
 
 
 def refine(kind, model, gt, hyp, visible, options, chunk, seed):
@@ -78,12 +90,15 @@ def main() -> int:
     parser.add_argument("--poses", type=int, default=1000)
     parser.add_argument("--k", type=int, default=10)
     parser.add_argument("--starts", nargs="+", default=list(STARTS))
-    parser.add_argument("--refine", nargs="+", default=list(REFINE))
+    parser.add_argument("--refine", nargs="+", default=None, help="names of REFINE (default: all)")
+    parser.add_argument("--grid", action="store_true", help="the SDS grid instead of REFINE")
     parser.add_argument("--batch", type=int, default=200, help="poses per inpainting batch")
     parser.add_argument("--chunk", type=int, default=4000, help="hypotheses per refinement batch")
     parser.add_argument("--device", default="mps" if torch.backends.mps.is_available() else "cpu")
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
+    table = grid() if args.grid else REFINE
+    args.refine = list(table) if args.refine is None else args.refine
     rsgm, dposer = build({"run": args.rsgm}, args.device), build({"run": args.dposer}, args.device)
     _, std = pose_statistics()
     models = {"sds": rsgm, "dposer": dposer}
@@ -108,7 +123,7 @@ def main() -> int:
                 if name == "none":
                     pred = hyp
                 else:
-                    kind, options = REFINE[name]
+                    kind, options = table[name]
                     options = dict(options, scale=std) if kind == "sds" else options
                     pred = refine(kind, models[kind], gt, hyp, visible, options, args.chunk, seed=1)
                     minutes[name] += (time.time() - t0) / 60
@@ -126,7 +141,7 @@ def main() -> int:
             rows.append(row)
             print(f"{start_name} {name:13s} mean {row['mean']:.2f} best {row['best_of_k']:.2f} APD {row['apd']:.2f} "
                   f"({row['minutes']:.1f} min)", flush=True)
-        out.write_text(json.dumps(dict(args=vars(args), starts=STARTS, refine=REFINE, rows=rows), indent=1))
+        out.write_text(json.dumps(dict(args=vars(args), starts=STARTS, refine=table, rows=rows), indent=1))
         torch.save(per_pose, out.with_suffix(".pt"))
     print("written", out, out.with_suffix(".pt"))
     return 0
