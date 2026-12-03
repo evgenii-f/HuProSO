@@ -1,0 +1,31 @@
+# AN EXPERIMENT ON THE TEST POSES, not a choice for the test (2026-12-03): how low the mean MPVPE of the inpainting of
+# RSGM fact_RDW at beta 0 gets when its settings are fitted on the test itself, as DPoser and PoseD-Flow seem to have
+# chosen theirs (their completion code runs on the test split only, their ablations repeat their test numbers). Aim:
+# the lowest mean with APD at most 6.3 cm (the bottom of the front, not its band). The space is that of the tested
+# points of rsgm_inpaint_mean_apd_rdw_b0_wide / _tc with APD up to 6.3 (test, 5000 poses, mean / best of 10 / APD):
+# t14 r 15, t_c 0, g 0.060: 81.65 / 47.91 / 5.52; t13 r 10, t_c 0, g 0.060: 82.13 / 46.75 / 5.79; t34 r 10, t_c 0.005,
+# g 0.054: 82.48 / 45.84 / 6.07. 2000 random test poses (a fixed draw of the 5000); the best point, and the points of
+# the front up to 6.3 cm, are then run once on all 5000 test poses (scripts/evaluate_completion.py) to compare with the
+# numbers above. Never a candidate of select_test_points.py.
+model: ~/data/experiments/factorial/rsgm_posedflow_fact_RDW_s10/run_0001
+method: inpaint
+objective: mean
+split: test
+apd_max: 6.3
+poses: 2000
+n_trials: 12
+batch: 500
+startup: 3
+params:
+  resample: [10, 15, 20]
+  resample_above: [0.0, 0.005, 0.01]
+  guidance: {low: 0.03, high: 0.12, log: true}
+fixed:
+  steps: 400
+  schedule: edm
+  replace: false
+first:  # the tested points, and r 20 at t_c 0.005
+  - {resample: 15, resample_above: 0.0, guidance: 0.059887721615271915}
+  - {resample: 10, resample_above: 0.0, guidance: 0.059887721615271915}
+  - {resample: 10, resample_above: 0.005, guidance: 0.05439383116478818}
+  - {resample: 20, resample_above: 0.005, guidance: 0.05439383116478818}

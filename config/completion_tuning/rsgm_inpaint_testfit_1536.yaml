@@ -1,0 +1,29 @@
+# AN EXPERIMENT ON THE TEST POSES, not a choice for the test (2026-12-03): as rsgm_inpaint_testfit_rdw_b0, for the
+# inpainting of the 1536x6 MLP (rsgm_posedflow_s10). Aim: the lowest mean MPVPE with APD at most 6.3 cm. Its tested
+# point t2 of rsgm_inpaint_mean_apd_1536_c10_low (r 10, t_c 0.005, g 0.054) is 80.86 / 44.41 / 6.30 on the test (5000
+# poses, mean / best of 10 / APD), 88.24 / 50.24 / 6.24 on validation; t3 (r 10, t_c 0.02) has APD 6.82 on the test.
+# The space is that of the validation study with APD up to about 6.3 (r 5 lies above it). 2000 random test poses (a
+# fixed draw of the 5000); the best point, and the points of the front up to 6.3 cm, are then run once on all 5000
+# test poses. Never a candidate of select_test_points.py.
+model: ~/data/experiments/rsgm_posedflow_s10/run_0001
+method: inpaint
+objective: mean
+split: test
+apd_max: 6.3
+poses: 2000
+n_trials: 10
+batch: 500
+startup: 3
+params:
+  resample: [10, 15]
+  resample_above: [0.0, 0.005, 0.02]
+  guidance: {low: 0.025, high: 0.1, log: true}
+fixed:
+  steps: 400
+  schedule: edm
+  replace: false
+first:  # t2, t1, t0 and t22 of rsgm_inpaint_mean_apd_1536_c10_low
+  - {resample: 10, resample_above: 0.005, guidance: 0.05439383116478818}
+  - {resample: 10, resample_above: 0.0, guidance: 0.059887721615271915}
+  - {resample: 15, resample_above: 0.0, guidance: 0.059887721615271915}
+  - {resample: 15, resample_above: 0.02, guidance: 0.04030886731784738}

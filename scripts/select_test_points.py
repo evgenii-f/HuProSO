@@ -103,7 +103,8 @@ def candidates(study_dir: Path) -> dict:
         for summary in optuna.get_all_study_summaries(f"sqlite:///{path}"):
             study = optuna.load_study(study_name=summary.study_name, storage=f"sqlite:///{path}")
             config = study.user_attrs.get("config")
-            if not config or config.get("poses") != 1000 or config.get("k", 10) != 10:
+            if not config or config.get("poses") != 1000 or config.get("k", 10) != 10 \
+                    or config.get("split", "valid") != "valid":  # split test: an experiment, never a candidate
                 continue
             for t in study.trials:
                 if t.state != optuna.trial.TrialState.COMPLETE or "imported_from" in t.user_attrs:

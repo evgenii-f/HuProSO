@@ -1,4 +1,5 @@
-"""Choose the settings of a pose completion method with Optuna, on their VALIDATION poses (never the test poses).
+"""Choose the settings of a pose completion method with Optuna, on their VALIDATION poses (never the test poses, but
+for the experiments of `split: test` below).
 
     python scripts/tune_completion.py config/completion_tuning/rsgm_sds_pareto.yaml --device cuda:0
     python scripts/tune_completion.py config/completion_tuning/rsgm_sds_pareto.yaml --summary
@@ -31,6 +32,11 @@ A study is described by a YAML file in config/completion_tuning, and its name is
                             # fit.py or embedding.py) in place of the score of the run of `model`, whose noising and
                             # sampler it uses (complete.py energy_model); inpaint and dposer only
     startup: 15             # optional: random trials before the TPE sampler (default 15)
+    apd_max: 6.3            # optional: a constraint, APD (cm, mean over the occlusions) at most this; a trial above it
+                            # still runs and is kept, but the sampler and the best trial count it as infeasible
+    split: test             # optional, an EXPERIMENT only: tune on `poses` random TEST poses (a fixed draw of
+                            # test_poses) to see what fitting on the test gains, as the published methods did; such a
+                            # study is never a candidate for the test (scripts/select_test_points.py skips it)
 
 The values of a trial (fixed and searched) are options of run(): for dposer all of them go to the optimization
 (dposer_complete or rsgm_complete, and start / scale / stats of run's RSGM starts); for inpaint, to rsgm_inpaint
@@ -65,7 +71,7 @@ import optuna
 import torch
 from omegaconf import OmegaConf
 
-from hp.evaluation.completion import OCCLUSIONS, Body, build, metrics, run, summary, valid_poses
+from hp.evaluation.completion import OCCLUSIONS, Body, build, metrics, run, summary, test_poses, valid_poses
 from hp.evaluation.protocol_cli import SoftStop, git_commit
 
 STUDY_DIR = "~/data/experiments/completion/optuna"
@@ -82,7 +88,7 @@ OBJECTIVES = {  # name: (the values of a trial, their directions)
 FINISHED = (optuna.trial.TrialState.COMPLETE, optuna.trial.TrialState.PRUNED, optuna.trial.TrialState.FAIL)
 RUN_KEYS = ("lr", "running_weight", "steps", "ode_steps")  # dflow: arguments of run(), the others go to the prior
 KEYS = ("model", "method", "objective", "poses", "n_trials", "params", "fixed", "first", "batch", "import", "energy",
-        "startup")
+        "startup", "apd_max", "split")
 STARTUP = 15  # random trials before TPE
 
 
@@ -96,12 +102,34 @@ def load_config(path: Path) -> dict:
         raise ValueError(f"{path}: unknown keys {sorted(unknown)}.")
     if config["method"] not in METHODS or config["objective"] not in OBJECTIVES:
         raise ValueError(f"{path}: method must be one of {METHODS} and objective one of {list(OBJECTIVES)}.")
+    if config.get("split", "valid") not in ("valid", "test"):
+        raise ValueError(f"{path}: split must be valid or test, got {config['split']}.")
     config.setdefault("fixed", {})
     config.setdefault("first", [])
     for name, spec in config["params"].items():
         if not (isinstance(spec, list) or (isinstance(spec, dict) and {"low", "high"} <= set(spec))):
             raise ValueError(f"{path}: param '{name}' must be [choices] or {{low, high[, log][, int]}}, got {spec}.")
     return config
+
+
+def poses_of(config: dict) -> torch.Tensor:
+    """The poses a study tunes on: config["poses"] random validation poses, or with split test (an experiment only)
+    as many random test poses, a fixed draw (seed 0) of the test poses of evaluate_completion."""
+    if config.get("split", "valid") == "valid":
+        return valid_poses(ROTATIONS, config["poses"])
+    test = test_poses(ROTATIONS)
+    pick = torch.randperm(len(test), generator=torch.Generator().manual_seed(0))[:config["poses"]]
+    return test[pick.sort().values]
+
+
+def constraints(trial) -> list:
+    """Optuna's constraints of a trial (feasible when <= 0): its APD over apd_max, set by the objective."""
+    return trial.user_attrs.get("constraint", [0.0])
+
+
+def feasible(study, trials: list) -> list:
+    apd_max = (study.user_attrs.get("config") or {}).get("apd_max")
+    return trials if apd_max is None else [t for t in trials if averages(t)["apd"] <= apd_max]
 
 
 def suggest(trial, name: str, spec):
@@ -203,6 +231,8 @@ def objective_of(config: dict, model, gt, body, commit: str, device: str, tf32: 
             if not pareto:  # intermediate values: single-objective studies only
                 trial.report(float(np.mean(values_of_occlusions["mean"])), len(values_of_occlusions["mean"]) - 1)
         trial.set_user_attr("minutes", (time.perf_counter() - start) / 60)
+        if config.get("apd_max") is not None:
+            trial.set_user_attr("constraint", [float(np.mean(values_of_occlusions["apd"])) - config["apd_max"]])
         result = tuple(float(np.mean(values_of_occlusions[name])) for name in names)
         return result if pareto else result[0]
     return objective
@@ -260,7 +290,7 @@ def report(study, study_dir: Path) -> None:
            "git": study.user_attrs.get("git")}
     if pareto:
         names = OBJECTIVES[(study.user_attrs.get("config") or {}).get("objective", "pareto")][0]
-        front = sorted(study.best_trials, key=lambda t: t.values[0])
+        front = sorted(feasible(study, study.best_trials), key=lambda t: t.values[0])
         out["front"] = [{"number": t.number, **dict(zip(names, t.values)), **averages(t), "params": t.params,
                          "attrs": t.user_attrs} for t in front]
         print(f"\nPareto front ({', '.join(names)}); all: mean / best of K (mm) / APD (cm):")
@@ -268,9 +298,10 @@ def report(study, study_dir: Path) -> None:
             a = averages(t)
             print(f"  trial {t.number}: {a['mean']:.2f} / {a['best_of_k']:.2f} / {a['apd']:.2f}, {t.params}")
     else:
-        best = study.best_trial
+        best = min(feasible(study, done) or done, key=lambda t: t.value)
         out.update(value=best.value, params=best.params, attrs=best.user_attrs)
-        print(f"\nbest: trial {best.number}, {best.value:.2f} mm, {best.params}")
+        note = "" if feasible(study, done) else " (no trial within apd_max)"
+        print(f"\nbest: trial {best.number}, {best.value:.2f} mm, {best.params}{note}")
     (study_dir / f"{study.study_name}.json").write_text(json.dumps(out, indent=1))
 
 
@@ -331,11 +362,13 @@ def tune(path: Path, study_dir: Path, args) -> tuple:
         study.enqueue_trial(json.loads(params), skip_if_exists=True)
     # seeded by the trials so far: a restarted study does not draw the random trials of its first start again
     study.sampler = optuna.samplers.TPESampler(seed=SEED + len(study.trials), multivariate=True,
-                                               n_startup_trials=config.get("startup", STARTUP))
+                                               n_startup_trials=config.get("startup", STARTUP),
+                                               constraints_func=constraints if config.get("apd_max") is not None
+                                               else None)
     finished, soft = sum(t.state.is_finished() for t in study.trials), SoftStop("trial")
     if finished < config["n_trials"]:
         torch.manual_seed(SEED)
-        gt, body = valid_poses(ROTATIONS, config["poses"]), Body()
+        gt, body = poses_of(config), Body()
         if config.get("energy"):  # the run's noising and sampler with the score of an ACE energy
             sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "explore" / "ace_energy"))
             from complete import energy_model
@@ -343,8 +376,8 @@ def tune(path: Path, study_dir: Path, args) -> tuple:
             print(f"prior: {info}", flush=True)
         else:
             model = build(model_spec(config["model"]), args.device)
-        print(f"study {name} ({commit}): {finished} of {config['n_trials']} trials done, {len(gt)} validation poses",
-              flush=True)
+        print(f"study {name} ({commit}): {finished} of {config['n_trials']} trials done, {len(gt)} "
+              f"{config.get('split', 'valid')} poses", flush=True)
         # several processes may work on one study (e.g. one per GPU): every one stops when the study has n_trials
         # finished trials in all; start them a little apart, as the sampler is seeded by the trials so far
         stop = optuna.study.MaxTrialsCallback(config["n_trials"], states=FINISHED)
