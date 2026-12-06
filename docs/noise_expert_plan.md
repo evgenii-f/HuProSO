@@ -44,6 +44,53 @@ step 0 answers two questions. Its rules are written before any of its runs.
   validation of the next plan is a new decision. It was found by looking at ft's gain, so it cannot judge ft itself.
   Script: `explore/noise_expert/gain_vs_distance.py`.
 
+**The loss on a log grid of t (2026-12-06; validation and training poses, no test;
+`explore/noise_expert/loss_by_log_t.py`).**
+
+- **Where the gap peaks.** The gap of s10 between validation and training poses peaks at t ≈ 0.016-0.04 (+11.9). It
+  falls on both sides, about symmetrically in log t: +3.2 at t 0.002, +2.5 at t 0.15. The structure spans about one
+  decade, [0.005, 0.05].
+- **ft fits more, not less.** It fits the training poses much better than s10 (down to −2.75 at t ≈ 0.013) and the
+  validation poses a little worse at every t below 0.1 (+0.3 to +0.8). So ft memorizes more, and completion still
+  gains; with dNN this goes against the idea that the gain is regularization.
+- **ft's draws are spent mostly elsewhere.** It drew t uniform on [0.002, 0.15]: two thirds of the draws above 0.05,
+  3% below 0.006.
+
+## k experts on log-spaced bands (plan, 2026-12-06, agreed with the user; written before any of its runs)
+
+**Experts.** Fine-tuned as ft: from s10, 10k steps, lr 5e-4, seed 10, about 1 minute each. Half-decade bands with
+an overlap of ×1.5 on each side:
+
+| expert | trained on t | used on t (hard switch) |
+|---|---|---|
+| E1 | [0.002, 0.009] | below 0.006 |
+| E2 | [0.004, 0.03] | [0.006, 0.02) |
+| E3 | [0.013, 0.09] | [0.02, 0.06) |
+| E4 | [0.04, 0.3] | [0.06, 0.2) |
+| P | [0.002, 0.15], dropout 0.3 | below 0.03 (the user's t-dependent dropout; the loss grid predicts no gain) |
+
+**Composites** (s10 above the last expert):
+
+1. E1, E2, up to 0.02.
+2. E1, E2, E3, up to 0.06.
+3. As 2, blended: across each edge e the weight moves linearly in log t over [e/1.5, e·1.5].
+4. E1 to E4, up to 0.2.
+5. P, up to 0.03.
+
+The blend $w(t)\,s_i + (1-w(t))\,s_j$ is an estimate of the same score at t, so the sampler, the likelihood and the
+divergence stay valid.
+
+**Selection** (a grid of 5 settings, announced): inpainting t91r5 on the 1000 validation poses, `--together --batch
+250`, against ft t0.03 (in the cache).
+
+- Metric: the mean on the far quarter of the validation (by the distance of the hidden part, per occlusion; as in
+  0a). The quarter was found by looking at ft's gain. So it compares new composites with ft, and it does not judge ft
+  against s10.
+- A composite beats ft t0.03 if its far-quarter mean is better by more than 1 mm, its APD is at least 5.0 cm, and its
+  mean on all 1000 poses is not worse by more than 1 mm. The best such composite is chosen.
+- Check: the chosen one at t14 (it gives no second chance). Then the test, once: t91r5 and t14.
+- If none beats ft, the k experts are closed as negative.
+
 This reopens one item of the deferral of 2026-11-27 ([rsgm_state_and_growth.md](rsgm_state_and_growth.md),
 section 5: experts per band of noise), on the user's decision of 2026-12-02. Post-hoc mixtures and products of
 separately trained models stay deferred. Here the two networks never mix: each time t has exactly one network.

@@ -296,6 +296,12 @@ CONFIGS["expert_ft"] = CONFIGS["fact_RDW"] + EXPERT + FINE_TUNE
 # The control of (c): the same fine-tuning on all t, so a gain of expert_ft that ft_full repeats comes from more
 # steps, not from the band.
 CONFIGS["ft_full"] = CONFIGS["fact_RDW"] + FINE_TUNE
+# k experts on log-spaced bands, fine-tuned as expert_ft: half decades with an overlap of x1.5 on each side (used on
+# [0, 0.006), [0.006, 0.02), [0.02, 0.06), [0.06, 0.2)), and kx_p, expert_ft with dropout 0.3 (a t-dependent dropout).
+for _name, (_lo, _hi) in {"kx_e1": (0.002, 0.009), "kx_e2": (0.004, 0.03), "kx_e3": (0.013, 0.09),
+                          "kx_e4": (0.04, 0.3)}.items():
+    CONFIGS[_name] = CONFIGS["fact_RDW"] + [f"model.args.loss_t_min={_lo}", f"model.args.loss_t_max={_hi}"] + FINE_TUNE
+CONFIGS["kx_p"] = CONFIGS["expert_ft"] + ["model.args.dropout=0.3"]
 STD_FLOOR = 0.1  # the smallest std of a descriptor (ace_statistics): |z| <= 20 at any noise
 # ----------------------------------------------------------------------------------------
 

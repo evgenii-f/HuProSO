@@ -150,3 +150,109 @@ def test_init_weights_start_the_model_and_its_ema(tmp_path):
                                                                init_weights=str(tmp_path / "src"), progress=False))
     for model in (trainer.model, trainer.ema.model):
         assert all(torch.equal(a, b) for a, b in zip(model.state_dict().values(), source.state_dict().values()))
+
+
+def multiband(edges=(0.05, 0.2), blend=1.0, seed=0):
+    """A base and len(edges) experts, expert i trained on a range around its band."""
+    base = rsgm(seed)
+    ranges = [(0.002, 0.3), (0.01, 0.5)][: len(edges)]
+    experts = [rsgm(seed + 1 + i, loss_t_min=lo, loss_t_max=hi) for i, (lo, hi) in enumerate(ranges)]
+    args = {k: v for k, v in base.build_args.items() if k not in ("name", "num_joints")}
+    model = build_model("rsgm_multiband", J, experts=[e.build_args for e in experts], edges=list(edges), blend=blend,
+                        **args).double()
+    state = base.state_dict()
+    for i, e in enumerate(experts):
+        state |= {f"experts.{i}.{k}": v for k, v in e.state_dict().items()}
+    model.load_state_dict(state)
+    return model.eval(), base.eval(), [e.eval() for e in experts]
+
+
+def test_the_multiband_hard_switch_takes_one_member_per_band():
+    model, base, (e0, e1) = multiband(blend=1.0)
+    x = poses(6, seed=4)
+    t = torch.tensor([0.01, 0.0499, 0.05, 0.19, 0.2, 0.9], dtype=torch.float64)
+    with torch.no_grad():
+        out = model.score(x, t)
+        for member, rows in ((e0, [0, 1]), (e1, [2, 3]), (base, [4, 5])):
+            assert torch.allclose(out[rows], member.score(x[rows], t[rows]), atol=1e-12)
+        assert torch.equal(model.score(x[:2], t[:2]), e0.score(x[:2], t[:2]))  # one member: no mixing at all
+
+
+def test_one_expert_without_blend_is_the_band_model():
+    model, base, (e0,) = multiband(edges=(0.1,), blend=1.0)
+    band_model = build_model("rsgm_band", J, expert=e0.build_args, t_s=0.1,
+                             **{k: v for k, v in base.build_args.items() if k not in ("name", "num_joints")}).double()
+    band_model.load_state_dict(base.state_dict() | {f"expert.{k}": v for k, v in e0.state_dict().items()})
+    x, t = poses(4, seed=5), torch.tensor([0.02, 0.09, 0.1, 0.6], dtype=torch.float64)
+    with torch.no_grad():
+        assert torch.allclose(model.score(x, t), band_model.eval().score(x, t), atol=1e-12)
+
+
+def test_the_blend_is_log_linear_and_continuous():
+    model, base, (e0, e1) = multiband(blend=1.5)
+    w = model.weights(torch.tensor([0.01, 0.05 / 1.5, 0.05, 0.05 * 1.5, 0.1, 0.2, 0.5], dtype=torch.float64))
+    assert torch.allclose(w.sum(1), torch.ones(7, dtype=torch.float64))
+    assert torch.allclose(w[:, 0], torch.tensor([1, 1, 0.5, 0, 0, 0, 0], dtype=torch.float64))
+    assert torch.allclose(w[5], torch.tensor([0, 0.5, 0.5], dtype=torch.float64))
+    x = poses(1, seed=6).expand(3, J, 3, 3)
+    t = torch.tensor([0.05, 0.05 * (1 - 1e-7), 0.05 * (1 + 1e-7)], dtype=torch.float64)
+    with torch.no_grad():
+        out = model.score(x, t)
+        mix = 0.5 * e0.score(x[:1], t[:1]) + 0.5 * e1.score(x[:1], t[:1])
+        assert torch.allclose(out[:1], mix, atol=1e-12)
+        assert torch.allclose(out[1], out[2], atol=1e-5)  # no step at the edge
+
+
+def test_the_multiband_divergence_and_gradients():
+    model, _, _ = multiband(blend=1.5)
+    x = poses(5, seed=7)
+    t = torch.tensor([0.01, 0.04, 0.06, 0.25, 0.8], dtype=torch.float64)  # pure, blended, blended, blended, base
+    with torch.no_grad():
+        v, div = model.velocity_and_divergence(x, t)
+        assert torch.allclose(v, model.velocity(x, t), atol=1e-12)
+        numeric = torch.zeros(5, dtype=torch.float64)
+        for joint in range(J):
+            for i in range(3):
+                d = torch.zeros(5, J, 3, dtype=torch.float64)
+                d[:, joint, i] = 1e-5
+                numeric += (model.velocity(exp_frame(x, d), t) - model.velocity(exp_frame(x, -d), t))[:, joint, i] / 2e-5
+        assert torch.allclose(div, numeric, atol=1e-6)
+        assert torch.isfinite(model.log_prob(x)).all()
+    xg = x.clone().requires_grad_(True)
+    model.score(xg, t).square().sum().backward()
+    assert torch.isfinite(xg.grad).all() and (xg.grad.abs().sum(dim=(1, 2, 3)) > 0).all()
+
+
+def test_the_multiband_saves_and_checks(tmp_path):
+    model, base, experts = multiband(blend=1.5)
+    save_model(model, tmp_path / "m")
+    loaded = load_model(tmp_path / "m").double()
+    x, t = poses(3), torch.tensor([0.01, 0.06, 0.4], dtype=torch.float64)
+    with torch.no_grad():
+        assert torch.allclose(loaded.score(x, t), model.score(x, t))
+    assert loaded.edges == [0.05, 0.2] and loaded.blend == 1.5
+    args = {k: v for k, v in base.build_args.items() if k not in ("name", "num_joints")}
+    eb = [e.build_args for e in experts]
+    with pytest.raises(ValueError, match="overlap"):
+        build_model("rsgm_multiband", J, experts=eb, edges=[0.05, 0.08], blend=1.5, **args)
+    with pytest.raises(ValueError, match="training range"):
+        build_model("rsgm_multiband", J, experts=eb, edges=[0.05, 0.4], blend=1.5, **args)
+    with pytest.raises(ValueError, match="one edge per expert"):
+        build_model("rsgm_multiband", J, experts=eb, edges=[0.05], **args)
+
+
+def test_make_band_model_joins_several_runs(tmp_path):
+    base = rsgm(0).float().eval()
+    experts = [rsgm(1, loss_t_max=0.3).float().eval(), rsgm(2, loss_t_min=0.01, loss_t_max=0.5).float().eval()]
+    for folder, m in [("base", base)] + [(f"e{i}", e) for i, e in enumerate(experts)]:
+        save_model(m, tmp_path / folder)
+        save_model(m, tmp_path / folder, weights="weights_ema")
+    spec = importlib.util.spec_from_file_location("make_band_model", ROOT / "scripts/make_band_model.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    model = module.make_multi(tmp_path / "base", [tmp_path / "e0", tmp_path / "e1"], [0.05, 0.2])
+    x, t = poses(3).float(), torch.tensor([0.02, 0.1, 0.5])
+    with torch.no_grad():
+        out = model.score(x, t)
+        for member, row in ((experts[0], 0), (experts[1], 1), (base, 2)):
+            assert torch.allclose(out[row:row + 1], member.score(x[row:row + 1], t[row:row + 1]), atol=1e-6)

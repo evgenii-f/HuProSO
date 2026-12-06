@@ -74,7 +74,7 @@ def resolve_or_none(path: str) -> Optional[str]:
 
 def architecture(build_args: dict) -> str:
     """The layers and width of an RSGM: "timeres 512x2" or "MLP 512x4"."""
-    if build_args.get("name") not in ("rsgm", "rsgm_band"):  # rsgm_band: the base above t_s gives the architecture
+    if build_args.get("name") not in ("rsgm", "rsgm_band", "rsgm_multiband"):  # composites: the base's architecture
         raise ValueError(f"the references are those of RSGM, not of {build_args.get('name')!r}")
     if build_args.get("net", "mlp") == "timeres":
         return f"timeres {build_args['net_width']}x{build_args['net_blocks']}"

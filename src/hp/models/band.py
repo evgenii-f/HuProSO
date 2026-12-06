@@ -12,6 +12,7 @@ own network only.
 Built as `rsgm_band` from the build_args of the base, plus `expert` (the build_args of the expert) and t_s; its state
 dict holds both networks (the expert's under "expert."). scripts/make_band_model.py writes one from two runs.
 """
+import math
 from contextlib import contextmanager
 from typing import Callable, Optional
 
@@ -88,3 +89,115 @@ class BandRSGM(RSGM):
                 return super(BandRSGM, self).velocity_and_divergence(x, t)
 
         return self._split(t, self.expert.velocity_and_divergence, high, x, t)
+
+
+def _ramp(t: torch.Tensor, edge: float, blend: float) -> torch.Tensor:
+    """The weight of the member above an edge: 0 below edge/blend, 1 above edge*blend, linear in log t between (a
+    step at the edge when blend is 1)."""
+    if blend == 1.0:
+        return (t >= edge).to(t.dtype)
+    return ((torch.log(t) - math.log(edge / blend)) / (2 * math.log(blend))).clamp(0.0, 1.0)
+
+
+@register_model("rsgm_multiband")
+class MultiBandRSGM(RSGM):
+    """k experts on consecutive bands of t, the base above the last (docs/noise_expert_plan.md, k experts):
+
+        score(x, t) = sum_j w_j(t) score_j(x, t),   sum_j w_j(t) = 1
+
+    Expert i (the lowest first) has the band [edges[i-1], edges[i]) (from 0 for the first), the base the times from
+    edges[-1]. With blend 1 each t has one member (a hard switch). With blend b > 1 the weight crosses each edge e
+    linearly in log t over [e/b, e*b], so two members share those times. A blend of two scores at the same t is an
+    estimate of the same score, so the samplers, the likelihood and the exact divergence (linear in the score) stay
+    valid. Each member sees only the rows where its weight is not zero.
+
+    Built as `rsgm_multiband` from the build_args of the base, plus `experts` (their build_args), `edges` and `blend`.
+    The state dict holds all networks (the experts' under "experts.<i>."); scripts/make_band_model.py writes one.
+    """
+    supports_cond = False
+
+    def __init__(self, num_joints: int, experts: list, edges: list, blend: float = 1.0, **kwargs):
+        super().__init__(num_joints=num_joints, **kwargs)
+        edges = [float(e) for e in edges]
+        if not experts or len(experts) != len(edges):
+            raise ValueError(f"one edge per expert: {len(experts)} experts, {len(edges)} edges.")
+        if any(not 0 < e < 1 for e in edges) or any(a >= b for a, b in zip(edges[:-1], edges[1:])):
+            raise ValueError(f"edges must increase within (0, 1), got {edges}.")
+        if blend < 1:
+            raise ValueError(f"blend must be at least 1, got {blend}.")
+        if any(a * blend > b / blend * (1 + 1e-9) for a, b in zip(edges[:-1], edges[1:])):
+            raise ValueError(f"the blends of neighbouring edges overlap: edges {edges}, blend {blend}.")
+        self.experts = torch.nn.ModuleList(
+            build_model("rsgm", num_joints, **{k: v for k, v in e.items() if k not in ("name", "num_joints")})
+            for e in experts)
+        for i, expert in enumerate(self.experts):
+            for name in ("beta_0", "beta_f", "eps"):
+                if getattr(self, name) != getattr(expert, name):
+                    raise ValueError(f"expert {i}: its {name} {getattr(expert, name)} is not the base's "
+                                     f"{getattr(self, name)}.")
+            if expert.joint_scale is not None or expert.condition is not None or expert.cond_dim:
+                raise ValueError(f"expert {i}: made for isotropic, unconditional experts.")
+            hi = edges[i] * blend
+            lo = edges[i - 1] / blend if i else None
+            if hi > expert.loss_t_max * (1 + 1e-9) or (lo is not None and lo < expert.loss_t_min * (1 - 1e-9)):
+                raise ValueError(f"expert {i} is used on [{lo or 0}, {hi}], beyond its training range "
+                                 f"[{expert.loss_t_min}, {expert.loss_t_max}].")
+        if self.joint_scale is not None or self.condition is not None or self.cond_dim:
+            raise ValueError("MultiBandRSGM is made for an isotropic, unconditional base.")
+        self.edges, self.blend = edges, float(blend)
+        self._base_only = False
+
+    @contextmanager
+    def _base(self):
+        """Inside: score() is the base's alone (no branch on t, for torch.func)."""
+        self._base_only = True
+        try:
+            yield
+        finally:
+            self._base_only = False
+
+    def weights(self, t: torch.Tensor) -> torch.Tensor:
+        """[B, k + 1]: the weight of each expert (lowest first), then of the base."""
+        up = [_ramp(t, e, self.blend) for e in self.edges]  # the weight above each edge
+        ones = torch.ones_like(t)
+        return torch.stack([(up[j - 1] if j else ones) * (1 - up[j] if j < len(up) else ones)
+                            for j in range(len(up) + 1)], dim=1)
+
+    def _members(self):
+        def base_vd(x, t):
+            with self._base():
+                return RSGM.velocity_and_divergence(self, x, t)
+
+        return [(e.score, e.velocity_and_divergence) for e in self.experts] + \
+               [(lambda x, t: RSGM.score(self, x, t), base_vd)]
+
+    def _mix(self, t: torch.Tensor, which: int, *tensors: torch.Tensor):
+        """sum_j w_j(t) member_j(rows with w_j > 0); one member alone where it has all the weight."""
+        w = self.weights(t)
+        members = self._members()
+        full = (w == 1).all(dim=0)
+        if bool(full.any()):
+            return members[int(full.nonzero()[0])][which](*tensors)
+        out = None
+        for j, member in enumerate(members):
+            rows = (w[:, j] > 0).nonzero().squeeze(1)
+            if not len(rows):
+                continue
+            res = member[which](*(v[rows] for v in tensors))
+            res = res if isinstance(res, tuple) else (res,)
+            if out is None:
+                out = [r.new_zeros((len(t),) + r.shape[1:]) for r in res]
+            wj = w[rows, j]
+            out = [o.index_add(0, rows, r * wj.reshape((-1,) + (1,) * (r.dim() - 1)).to(r.dtype))
+                   for o, r in zip(out, res)]
+        return out[0] if which == 0 else tuple(out)
+
+    def score(self, x: torch.Tensor, t: torch.Tensor, f: Optional[torch.Tensor] = None) -> torch.Tensor:
+        if self._base_only:
+            return super().score(x, t, f)
+        if f is not None and f.shape[-1]:
+            raise ValueError("MultiBandRSGM is unconditional.")
+        return self._mix(t, 0, x, t)
+
+    def velocity_and_divergence(self, x: torch.Tensor, t: torch.Tensor, f: Optional[torch.Tensor] = None):
+        return self._mix(t, 1, x, t)
