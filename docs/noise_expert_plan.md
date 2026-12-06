@@ -2,6 +2,34 @@
 
 Status: implemented and tested, 2026-12-02; nothing trained yet. Branch `experimental/noise-expert`.
 
+**Decision on validation (2026-12-03, written before any test run).**
+
+- **Stage 1 passed the rule.** At t91: mean −1.51 mm, best of 10 −0.74 mm. At t14: mean −0.63 mm.
+- **The gain is a shift along the front.** The composite lowers the APD at t91 from 6.43 to 6.26 cm. s10 itself,
+  at the same APD with stronger guidance (trial 9: g 0.0599, r 5), reaches 86.16 / 47.64 / 6.25. The composite
+  reaches 86.82 / 47.83 / 6.26, which is 0.66 mm worse.
+- **The line stops at stage 1;** stage 2 is not run.
+- **The test is for the report only.** It runs once: the composite at t91r5 and t14, and s10 at t91r5. Whatever it
+  shows, it does not reopen the line.
+
+**Reopened on the user's decision (2026-12-06), after the test** (t14: −4.69 mm mean, −2.85 mm best of 10). Next
+idea: k experts on overlapping bands of noise, blended. Denoising (40 mm, test: equal) and generation (valid: equal)
+showed nothing, and the selection put the gain at t < 0.03, so more experts would split the low band. Before that,
+step 0 answers two questions. Its rules are written before any of its runs.
+
+- **0a. Can a part of the validation see the test gain?** Validation and test are equally far from the c10 training
+  poses (median RMS angle of the whole pose: 10.6° and 9.8°; coverage.log), so "test is out of domain" is not a
+  distance to the training set at the level of the pose. On the cached rows (stage 1 on valid, 1000 poses; the T rows
+  on test, 5000), the paired gain per pose (ft − s10, the mean over 10 hypotheses, t14 and t91r5) is set against the
+  distance of the hidden part to its nearest c10 training pose. If on the test the gain in the farthest quarter is at
+  least twice the overall gain, the farthest quarter of the valid poses (per occlusion) becomes the out-of-domain
+  validation of the next plan. Otherwise distance is dropped as the proxy, and the next plan needs another one.
+- **0b. Is it the band or just more steps?** Control `ft_full`: the fine-tuning of (c) on all t (the same 10k steps,
+  lr 5e-4, start from s10; only `loss_t_max` differs). It enters the composite as the expert at t_s = 0.03, so it
+  differs from ft t0.03 only in the training range of the network below 0.03. Valid, 1000 poses, t91r5 and t14,
+  `--together`. The control repeats the gain if its mean at t91r5 beats s10 by at least half of what ft t0.03 gains
+  (−1.51 mm). Then the band is not the cause, and k experts are not pursued.
+
 This reopens one item of the deferral of 2026-11-27 ([rsgm_state_and_growth.md](rsgm_state_and_growth.md),
 section 5: experts per band of noise), on the user's decision of 2026-12-02. Post-hoc mixtures and products of
 separately trained models stay deferred. Here the two networks never mix: each time t has exactly one network.

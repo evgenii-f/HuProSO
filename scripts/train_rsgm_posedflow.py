@@ -290,9 +290,12 @@ CONFIGS["ace_N"] = CONFIGS["fact_N"] + ACE_INPUT
 EXPERT = ["model.args.loss_t_max=0.15"]
 CONFIGS["expert"] = CONFIGS["fact_RDW"] + EXPERT
 CONFIGS["expert_ip"] = CONFIGS["fact_RDW"] + EXPERT + ["model.args.loss_input_noise=0.1"]
-CONFIGS["expert_ft"] = CONFIGS["fact_RDW"] + EXPERT + [
-    "train.init_weights=~/data/experiments/factorial/rsgm_posedflow_fact_RDW_s10/run_0001",
-    "train.max_iterations=10000", "train.lr=5e-4"]
+FINE_TUNE = ["train.init_weights=~/data/experiments/factorial/rsgm_posedflow_fact_RDW_s10/run_0001",
+             "train.max_iterations=10000", "train.lr=5e-4"]
+CONFIGS["expert_ft"] = CONFIGS["fact_RDW"] + EXPERT + FINE_TUNE
+# The control of (c): the same fine-tuning on all t, so a gain of expert_ft that ft_full repeats comes from more
+# steps, not from the band.
+CONFIGS["ft_full"] = CONFIGS["fact_RDW"] + FINE_TUNE
 STD_FLOOR = 0.1  # the smallest std of a descriptor (ace_statistics): |z| <= 20 at any noise
 # ----------------------------------------------------------------------------------------
 
