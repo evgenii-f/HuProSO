@@ -30,6 +30,20 @@ step 0 answers two questions. Its rules are written before any of its runs.
   `--together`. The control repeats the gain if its mean at t91r5 beats s10 by at least half of what ft t0.03 gains
   (−1.51 mm). Then the band is not the cause, and k experts are not pursued.
 
+**Step 0 results (2026-12-06).**
+
+- **0b passes: the band, not the steps.** The control at t91r5: 87.86 / 48.25 / 6.40 against s10 88.33 / 48.57 /
+  6.43 (workstation1; s10 reproduces the workstation2 row exactly), −0.47 mm, below half of ft's −1.51. At t14:
+  82.23 against 82.39, −0.16 (ft −0.63).
+- **0a fails its rule.** On the test the gain grows little with distance: the far quarter gains 1.2 times the
+  average (t91r5 −4.43 against −3.65 mm, t14 −5.60 against −4.68); even the nearest quarter gains −2.7 / −3.1 mm.
+  So by the rule distance is dropped as the proxy.
+- **Seen after the rule, not part of it.** On validation the gain sits in the far quarter: t91r5 −3.52 [−4.11,
+  −2.93] mm, t14 −4.05 [−5.14, −2.96]. The nearest quarter shows none at t91r5 (−0.17) and a loss at t14 (+1.65
+  [+0.88, +2.42]). The far quarter of validation shows a gain of the test's size. Whether to use it as the
+  validation of the next plan is a new decision. It was found by looking at ft's gain, so it cannot judge ft itself.
+  Script: `explore/noise_expert/gain_vs_distance.py`.
+
 This reopens one item of the deferral of 2026-11-27 ([rsgm_state_and_growth.md](rsgm_state_and_growth.md),
 section 5: experts per band of noise), on the user's decision of 2026-12-02. Post-hoc mixtures and products of
 separately trained models stay deferred. Here the two networks never mix: each time t has exactly one network.
