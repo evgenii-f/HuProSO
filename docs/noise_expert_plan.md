@@ -91,6 +91,152 @@ divergence stay valid.
 - Check: the chosen one at t14 (it gives no second chance). Then the test, once: t91r5 and t14.
 - If none beats ft, the k experts are closed as negative.
 
+**Result (2026-12-06; validation, 1000 poses, t91r5, workstation1; far quarter as in 0a).** None passes: the k
+experts are closed as negative.
+
+| composite | mean, all | mean, far quarter | all − ft | far − ft [95%] | APD |
+|---|---|---|---|---|---|
+| s10 | 88.33 | 130.29 | +1.51 | +3.52 [+2.93, +4.11] | 6.43 |
+| ft t0.03 | 86.82 | 126.77 | 0 | 0 | 6.26 |
+| 1. E1, E2 | 87.82 | 128.15 | +1.00 | +1.38 [+0.83, +1.93] | 6.39 |
+| 2. E1, E2, E3 | 87.75 | 126.22 | +0.93 | −0.55 [−1.23, +0.13] | 6.40 |
+| 3. as 2, blended | 87.67 | 126.18 | +0.85 | −0.58 [−1.26, +0.09] | 6.40 |
+| 4. E1 to E4 | 87.94 | 126.40 | +1.12 | −0.37 [−1.11, +0.38] | 6.44 |
+| 5. P (dropout 0.3) | 88.60 | 130.94 | +1.78 | +4.17 [+3.62, +4.73] | 6.47 |
+
+- **Narrow bands lose the gain on all poses.** Every k-expert composite is 0.85-1.12 mm worse than ft on all 1000
+  poses. On the far quarter, E3 (0.02-0.06) brings 1.9 mm (composite 1 against 2). The best composites only match
+  ft there, within the 1 mm band.
+- **The blend changes nothing** (−0.08 mm against the hard switch).
+- **Dropout removes the gain.** P is worse than s10 on all poses (+0.27 mm) and on the far quarter (+0.65 mm). With
+  the loss grid (ft fits the training poses more closely than s10), regularization at small noise is the wrong
+  direction.
+- **Seen after the rule, not part of it.** The k-expert composites keep s10's APD (6.40 against ft's 6.26). On s10's
+  front, 0.14 cm of APD costs about 0.4 mm, so at equal APD composites 2-3 would be about level with ft, not better.
+
+**The composites on the test, outside the rule (the user's decision, 2026-12-06).** Validation and test disagree on
+this line (ft: −1.5 mm on validation, −3.7 to −4.7 on test). The user chose to run the composites on the test as an
+investigation of that disagreement, not as a selection.
+
+- Runs: composites 1-5 and ft_full at t91r5, 5000 test poses, `--together --batch 250`, the same as the s10 and ft
+  T rows.
+- Whatever these rows show, they are test numbers seen after the fact. A composite that looks best on them is not a
+  chosen model. Adopting it needs a validation that agrees with the test.
+
+**Result on the test (2026-12-07; 5000 poses, t91r5, paired, 95% intervals; workstation2):**
+
+| row | mean | best of 10 | APD | mean − s10 | mean − ft | best of 10 − ft |
+|---|---|---|---|---|---|---|
+| s10 | 87.76 | 47.60 | 6.54 | 0 | +3.65 [+3.56, +3.74] | +1.93 [+1.82, +2.04] |
+| ft t0.03 | 84.10 | 45.67 | 6.27 | −3.65 [−3.74, −3.56] | 0 | 0 |
+| ft_full t0.03 | 86.73 | 47.02 | 6.47 | −1.03 [−1.08, −0.97] | +2.63 [+2.55, +2.70] | +1.35 [+1.26, +1.44] |
+| 1. E1, E2 | 83.11 | 44.10 | 6.37 | −4.65 [−4.77, −4.53] | −1.00 [−1.09, −0.90] | −1.57 [−1.68, −1.45] |
+| 2. E1, E2, E3 | 82.06 | 43.63 | 6.33 | −5.69 [−5.85, −5.53] | −2.04 [−2.15, −1.93] | −2.04 [−2.17, −1.91] |
+| 3. as 2, blended | 82.09 | 43.66 | 6.33 | −5.66 [−5.82, −5.50] | −2.01 [−2.12, −1.90] | −2.01 [−2.14, −1.88] |
+| 4. E1 to E4 | 82.15 | 43.59 | 6.38 | −5.61 [−5.77, −5.44] | −1.95 [−2.07, −1.84] | −2.08 [−2.22, −1.94] |
+| 5. P (dropout 0.3) | 87.16 | 47.18 | 6.51 | −0.59 [−0.68, −0.51] | +3.06 [+2.97, +3.15] | +1.51 [+1.41, +1.62] |
+
+- **On the test the cascade beats the single expert.** Composite 2 is 2.0 mm better than ft in mean and in best of
+  10, at a higher APD (6.33 against 6.27 cm), and 5.7 mm better than s10. On validation the order was reversed (+0.93
+  mm against ft on all poses; −0.55 on the far quarter, the right sign).
+- **The pattern holds on the test:**
+  - E3 (0.02-0.06) adds 1.0 mm (1 → 2);
+  - E4 and the blend add nothing;
+  - the control gains a third of ft's gain (−1.0 against −3.65), so the band, not the steps, is confirmed on the test;
+  - dropout removes most of the gain.
+- **Validation ranks this line wrongly** (ft above the cascade). These are test numbers seen after the fact, so
+  composite 2 is not a chosen model. Adopting it needs a validation that agrees with the test.
+
+**Composite 2 at t14 on the test (2026-12-07; 5000 poses, `--together --batch 250`, workstation2; paired over
+poses, 95% intervals; MPVPE in mm, APD in cm):**
+
+| row | left_leg | legs | arms | trunk | mean | best of 10 | APD |
+|---|---|---|---|---|---|---|---|
+| s10 | 80.09 | 100.50 | 103.90 | 42.29 | 81.70 | 47.89 | 5.50 |
+| ft t0.03 | 73.48 | 93.62 | 101.62 | 39.33 | 77.01 | 45.04 | 5.24 |
+| 2. E1, E2, E3 | 68.98 | 89.06 | 101.42 | 38.20 | 74.41 | 41.89 | 5.46 |
+
+- Against ft: mean −2.60 [−2.85, −2.35], best of 10 −3.15 [−3.38, −2.91], at a higher APD (5.46 against 5.24 cm).
+- Against s10: mean −7.28 [−7.60, −6.96], best of 10 −6.00 [−6.29, −5.70], at about the same APD.
+- The gain is larger than at t91r5 (−2.0 against ft) and appears in all four occlusions, least in arms.
+- These are test numbers seen after the fact, as above; the t14 point itself was chosen for s10, not re-tuned.
+
+**Generation (2026-12-07; reported, decides nothing).** Validation: Heun 25 steps, 8601 samples, `--quick`, on the
+Mac (`noise_expert/generation_valid_kx.log`). Test: the protocol of the main table, 54200 samples, own sampler 100
+steps (`--like own`), log-likelihood on 15000 test poses, workstation1 (`noise_expert/generation_test_kx.log`; ft
+t0.03 was not on workstation1 and is missing there). W, recall and precision in deg per joint, APD in cm.
+
+| split | row | FID | FID own | APD | dNN | W | recall | precision | log-lik. |
+|---|---|---|---|---|---|---|---|---|---|
+| valid | s10 | 0.0327 | 0.0097 | 16.04 | 0.0822 | 15.24 | 11.98 | 12.99 | - |
+| valid | ft t0.03 | 0.0326 | 0.0089 | 15.76 | 0.0810 | 15.22 | 11.94 | 12.73 | - |
+| valid | 2. E1, E2, E3 | 0.0326 | 0.0089 | 15.76 | 0.0803 | 15.21 | 11.91 | 12.73 | - |
+| test | s10 | 0.0121 | 0.0086 | 14.92 | 0.0734 | 16.34 | 11.57 | 12.47 | 144.53 |
+| test | 2. E1, E2, E3 | 0.0121 | 0.0087 | 14.94 | 0.0720 | 16.33 | 11.51 | 12.49 | 146.75 |
+
+- **Sampling quality does not change.** The s10 test row reproduces the main table exactly. The cascade differs from
+  it by at most 0.06 deg in W, recall and precision, and not at all in FID.
+- **Likelihood rises.** The test log-likelihood is 2.2 higher with the cascade. The density is shaped at small t,
+  where the experts act. This is one run without an interval.
+
+**Validation metric: the gap to s10's front (written 2026-12-07, before it was computed for any row; agreed with
+the user).** On validation the composites move along s10's own front: one expert gains 1.5 mm in mean by losing
+0.17 cm of APD, about what s10's settings give for that APD. Mean alone rewards such moves. This metric measures
+what a model gains *beyond* moving along the front of the base.
+
+- **Reference fronts.** All trials of the Optuna studies `rsgm_inpaint_mean_apd_rdw_b0` and `..._wide`: s10, the
+  same 1000 validation poses, the same inpainting sampler as the rows. `..._tc` is a different sampler (resampling
+  only above t_c) and is left out. F is the front of (mean ↓, APD ↑) and G the front of (best of 10 ↓, APD ↑). Both
+  are linear in APD between front points and constant below the lowest APD of the front: there s10 has no setting
+  that does better.
+- **Anchor.** a0 is the APD of the s10 trial whose settings the row uses: t91 is trial 91 of the first study
+  (88.47 / 6.442), and t14 is trial 14 of `..._wide` (82.41 / 5.374). Δm, Δb and Δa are the paired differences of
+  the row against the s10 cache row at the same point (mean, best of 10, APD). Then:
+  $\text{gap}_m = \Delta m - [F(a_0 + \Delta a) - F(a_0)]$, $\text{gap}_b = \Delta b - [G(a_0 + \Delta a) - G(a_0)]$,
+  score $S = (\text{gap}_m + \text{gap}_b)/2$ in mm. Negative is better than s10 can reach by changing its settings.
+- **Interval.** A 95% paired bootstrap over poses: Δm, Δb and Δa are recomputed per resample, and the fronts stay
+  fixed.
+- **Use.** A lower S ranks higher. "Better than s10" means the upper end of the interval is below 0. A row whose
+  a0 + Δa falls between front points more than 0.25 cm apart is flagged "sparse front".
+- **Check, after this was written.** The check is Kendall τ between S on validation and the test mean, and the test
+  best of 10. It uses the rows that have both: s10, ft, kx12, kx123, kx123b, kx1234 and kxp at t91r5 (ft_full has
+  no per-pose validation row on the Mac). The comparison is with τ of the raw validation mean. It informs and is not
+  a gate. Its known weakness: kxp. Seven rows and a known test order are mild data snooping, accepted by the user.
+  After the check, S is the validation metric of this line.
+
+**The check (2026-12-07; `explore/noise_expert/front_gap.py`; validation, 1000 poses, t91r5; mm, cm).** The
+test-front gap is a rough check, not part of the rule. It compares with a test front of s10 made from the 12
+trials of `rsgm_inpaint_testfit_rdw_b0` (2000 test poses) and the s10 test rows at t91r5 and t14 (5000 poses).
+
+| row | Δ mean | Δ best10 | Δ APD | gap mean | gap best10 | S [95%] | test mean | test gap to s10's test front |
+|---|---|---|---|---|---|---|---|---|
+| s10 | 0 | 0 | 0 | 0 | 0 | 0 | 87.76 | 0 |
+| ft t0.03 | −1.51 | −0.75 | −0.165 | +0.52 | +0.09 | +0.30 [+0.04, +0.58] | 84.10 | −1.40 |
+| 1. E1, E2 | −0.51 | −0.53 | −0.039 | −0.21 | −0.41 | −0.31 [−0.65, +0.08] | 83.11 | −3.23 |
+| 2. E1, E2, E3 | −0.58 | −0.47 | −0.028 | −0.44 | −0.41 | −0.42 [−0.81, +0.09] | 82.06 | −3.94 |
+| 3. as 2, blended | −0.66 | −0.51 | −0.033 | −0.44 | −0.43 | −0.43 [−0.83, +0.08] | 82.09 | −3.91 |
+| 4. E1 to E4 | −0.39 | −0.48 | +0.006 | −0.54 | −0.49 | −0.51 [−1.03, −0.04] | 82.15 | −4.27 |
+| 5. P (dropout 0.3) | +0.27 | +0.06 | +0.037 | −0.54 | +0.03 | −0.25 [−0.47, −0.03] | 87.16 | −0.35 |
+
+Kendall τ over the 7 rows, at t91r5:
+
+| validation metric | test mean | test best of 10 | test front gap |
+|---|---|---|---|
+| raw mean | +0.33 | +0.14 | – |
+| gap mean only | +0.14 | +0.33 | – |
+| S | +0.52 | +0.71 | +0.71 |
+
+- **S ranks the cascades above the single expert, as the test does.** The single expert's validation gain is a
+  move along s10's front (S +0.30). The cascades lie below it (−0.31 to −0.51).
+- **The test agrees once APD is accounted for.** Against s10's test front, the cascades gain 3.2-4.3 mm and the
+  single expert 1.4 mm at t91r5. Most of ft's raw −3.65 mm there is its loss of APD. At t14, kx123 (APD 5.46) is
+  6.5 mm below the best s10 setting tuned on test poses (80.96 at APD 5.91).
+- **What S gets wrong.** It places ft below s10 (+0.30), while on the test ft is 1.4 mm below s10's front. kxp
+  ranks above ft on S, and the two are swapped on the test. S stays small: no more than 0.5 mm on validation
+  against 3-4 mm on test, with intervals of about ±0.4 mm. It ranks, but it cannot measure the size of the gain.
+- **At t14 the validation front is too short.** Its lowest APD is 5.374 (s10 t14 itself). Rows with less APD are
+  compared with s10 t14 alone. ft at t14: S −0.32 [−0.78, +0.12].
+
 This reopens one item of the deferral of 2026-11-27 ([rsgm_state_and_growth.md](rsgm_state_and_growth.md),
 section 5: experts per band of noise), on the user's decision of 2026-12-02. Post-hoc mixtures and products of
 separately trained models stay deferred. Here the two networks never mix: each time t has exactly one network.
