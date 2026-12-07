@@ -161,6 +161,23 @@ poses, 95% intervals; MPVPE in mm, APD in cm):**
 - The gain is larger than at t91r5 (−2.0 against ft) and appears in all four occlusions, least in arms.
 - These are test numbers seen after the fact, as above; the t14 point itself was chosen for s10, not re-tuned.
 
+**Composite 2 at t14 on validation (2026-12-07; 1000 poses, `--together --batch 250`, workstation2, 21 min;
+paired, 95% bootstrap intervals; `noise_expert/kx_valid_t14.log`, row `cache/valid/kx123_S1_t14`).** Run after
+the test, to fill the validation cell.
+
+| row | left_leg | legs | arms | trunk | mean | best of 10 | APD |
+|---|---|---|---|---|---|---|---|
+| s10 | 80.53 | 100.95 | 104.00 | 44.08 | 82.39 | 48.61 | 5.37 |
+| ft t0.03 | 79.41 | 100.47 | 104.05 | 43.11 | 81.76 | 48.60 | 5.31 |
+| 2. E1, E2, E3 | 83.85 | 103.29 | 105.37 | 44.42 | 84.23 | 49.17 | 5.72 |
+
+- Against s10: mean +1.84 [+1.05, +2.65], best of 10 +0.56 [−0.14, +1.28], at a higher APD (5.72 against 5.37 cm).
+  On s10's validation front 0.35 cm of APD is worth about 1 mm, so at equal APD the composite is still worse.
+- Against ft: mean +2.47 [+1.89, +3.06], best of 10 +0.57 [−0.03, +1.15].
+- The legs lose most (+3.3 and +2.3 mm against s10), where the test gains most (−11.1 and −11.4 mm).
+- At t14 validation and test disagree in sign: +1.84 against −7.28 mm against s10. This is the strongest case of
+  the valid/test gap on this line.
+
 **Generation (2026-12-07; reported, decides nothing).** Validation: Heun 25 steps, 8601 samples, `--quick`, on the
 Mac (`noise_expert/generation_valid_kx.log`). Test: the protocol of the main table, 54200 samples, own sampler 100
 steps (`--like own`), log-likelihood on 15000 test poses, workstation1 (`noise_expert/generation_test_kx.log`; ft
@@ -237,9 +254,57 @@ Kendall τ over the 7 rows, at t91r5:
 - **At t14 the validation front is too short.** Its lowest APD is 5.374 (s10 t14 itself). Rows with less APD are
   compared with s10 t14 alone. ft at t14: S −0.32 [−0.78, +0.12].
 
+**Composite 2 at t14 on validation (2026-12-07; 1000 poses; `noise_expert/kx_valid_t14.log`).** The row is
+84.23 / 49.17 / 5.72 (mean / best of 10 / APD), against s10 82.39 / 48.61 / 5.37 and ft 81.76 / 48.60 / 5.31. The
+paired differences against s10 are mean +1.84 [+1.00, +2.69] and best of 10 +0.56 [−0.12, +1.29], at an APD
+0.35 cm higher. On S: the gap mean is +0.71, the gap best of 10 +0.56, and S +0.63 [−0.14, +1.33]. The row is
+flagged "sparse front", but a0 + Δa = 5.727 lies 0.006 cm from the front point 5.721, so the gap is read off the
+front itself. Between 5.37 and 5.72 the front is shallow (about 2.9 mm per cm), so the extra APD buys little.
+**At t14, S does not agree with the test.** On validation the cascade at t14 raises APD by 0.35 cm and loses
+0.7 mm against the front. On the test its APD stays at s10's (5.46 against 5.50) and the mean falls by 7.3 mm.
+At t91r5, S and the test agree. The disagreement is one of points and data: the same sampler setting behaves
+differently on the two pose sets.
+
 This reopens one item of the deferral of 2026-11-27 ([rsgm_state_and_growth.md](rsgm_state_and_growth.md),
 section 5: experts per band of noise), on the user's decision of 2026-12-02. Post-hoc mixtures and products of
 separately trained models stay deferred. Here the two networks never mix: each time t has exactly one network.
+
+## Expert grid (plan, 2026-12-07, agreed with the user; written before any of its runs)
+
+**Question.** Which expert size, dropout and number of log-spaced bands make the best composite with s10, chosen on
+validation by the front-gap metric S.
+
+**Grid** (announced; `scripts/expert_grid.py`, configs `g{k}_{i}_{size}_{d}` in `scripts/train_rsgm_posedflow.py`):
+
+- Expert sizes, each fine-tuned from the factorial run of its size (10k steps, lr 5e-4, seed 10, skip connections
+  on): 512x2 from fact_RD s10, 512x5 from fact_d5_RD s10, 1024x2 from fact_RDW s10 (= s10).
+- Dropout 0 or 0.1.
+- k = 2, 3, 5, 7 bands equally spaced in log t on [0.002, 0.06] (`hp.models.band.log_bands`): edges
+  $0.002 \cdot 30^{i/k}$ to 2 significant figures, training ranges ×1.5 on each side; s10 above 0.06, hard switches.
+- 24 composites, 102 expert trainings; and the seed control: 1024x2, k = 3, both dropouts, seed 11 (6 trainings).
+- Workstation1 (shard 0, all 512x5 and the seed control, 55 experts) and workstation2 (shard 1, 53 experts), about
+  50 minutes of training and 35 minutes of evaluation each.
+
+**Measured per composite, on validation only:**
+
+- Inpainting at t91r5 (`--like` s10 t14 point with resample 5, guidance 0.0333), the first 500 of the 1000
+  validation poses, 4 occlusions, 10 hypotheses; cache `completion/cache/valid_first500/<name>_G_t91r5`.
+- S against s10's validation front (section "Validation metric: the gap to s10's front"), paired with s10's first
+  500 poses, 95% bootstrap interval. On 500 poses S ranks with a median τ of 0.90 against 1000 poses.
+- Log-likelihood of 3000 validation poses (seed-0 draw), Δ against s10 (`noise_expert/grid/loglik`).
+
+**Rule:**
+
+1. Gate: Δ log-likelihood against s10 above +1.0 nats per pose. Composites below it are out.
+2. Rank those through the gate by S (lower is better).
+3. The top 3 are run on all 1000 validation poses at t91r5 and t14. The winner has the lowest S at t91r5 on 1000
+   poses; t14 is reported, not used (at t14, S disagreed with the test for composite 2).
+4. The seed control sets the noise floor: |S(seed 10) − S(seed 11)| for the two 1024x2 k = 3 composites. Winners
+   closer than that are tied; a tie goes to the smaller k, then the smaller expert.
+5. The winner is tested once, at t91r5 and t14 (5000 test poses). After that: the upper edge 0.1 and 30k steps,
+   on the winner only, then the per-band mixing study (Optuna, announced separately).
+6. If no composite passes the gate, or none has S below that of composite 2 (E1, E2, E3) on the same 500 poses,
+   the grid is reported as negative and composite 2 stays the reference.
 
 ## Why
 

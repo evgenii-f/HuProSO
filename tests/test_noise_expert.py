@@ -256,3 +256,19 @@ def test_make_band_model_joins_several_runs(tmp_path):
         out = model.score(x, t)
         for member, row in ((experts[0], 0), (experts[1], 1), (base, 2)):
             assert torch.allclose(out[row:row + 1], member.score(x[row:row + 1], t[row:row + 1]), atol=1e-6)
+
+
+def test_log_bands():
+    from hp.models.band import log_bands
+
+    edges, ranges = log_bands(3)
+    assert edges == [0.0062, 0.019, 0.06]
+    assert ranges[0] == (0.002, round(0.0062 * 1.5, 6)) and ranges[2] == (round(0.019 / 1.5, 6), 0.09)
+    for k in (1, 2, 5, 7):
+        edges, ranges = log_bands(k)
+        assert len(edges) == len(ranges) == k and edges[-1] == 0.06
+        assert all(a < b for a, b in zip(edges, edges[1:]))
+        lower = [0.002] + edges[:-1]
+        assert all(lo <= a and b <= hi for (lo, hi), a, b in zip(ranges, lower, edges))  # each band inside its range
+    with pytest.raises(ValueError):
+        log_bands(0)

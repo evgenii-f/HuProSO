@@ -201,3 +201,17 @@ class MultiBandRSGM(RSGM):
 
     def velocity_and_divergence(self, x: torch.Tensor, t: torch.Tensor, f: Optional[torch.Tensor] = None):
         return self._mix(t, 1, x, t)
+
+
+def log_bands(k: int, low: float = 0.002, high: float = 0.06, overlap: float = 1.5):
+    """k bands equally spaced in log t on [low, high]: (edges, training ranges). edges[i] is the upper edge of band i
+    (two significant digits, the last is `high`); band i is trained on [edge[i-1] / overlap, edge[i] * overlap],
+    clipped below at `low` (the expert grid of docs/noise_expert_plan.md; kx_e1-e3 are k = 3 with rounder edges)."""
+    if k < 1 or not 0 < low < high < 1 or overlap < 1:
+        raise ValueError(f"log_bands needs k >= 1, 0 < low < high < 1 and overlap >= 1, got {k}, {low}, {high}, "
+                         f"{overlap}")
+    edges = [float(f"{low * (high / low) ** (i / k):.2g}") for i in range(1, k + 1)]
+    edges[-1] = high
+    lower = [low] + edges[:-1]
+    ranges = [(round(max(low, a / overlap), 6), round(b * overlap, 6)) for a, b in zip(lower, edges)]
+    return edges, ranges

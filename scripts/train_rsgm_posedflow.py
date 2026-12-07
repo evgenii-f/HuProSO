@@ -36,6 +36,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from hp.evaluation.data import load_reference  # noqa: E402
 from hp.models.io import load_model  # noqa: E402
 from hp.models.ace_features import AceFeatures, ace_statistics  # noqa: E402
+from hp.models.band import log_bands  # noqa: E402
 from hp.models.rsgm import fit_joint_scale, joint_cov_power, joint_covariance, z_statistics  # noqa: E402
 from hp.training import cli  # noqa: E402
 from hp.training.config import load_config  # noqa: E402
@@ -302,6 +303,21 @@ for _name, (_lo, _hi) in {"kx_e1": (0.002, 0.009), "kx_e2": (0.004, 0.03), "kx_e
                           "kx_e4": (0.04, 0.3)}.items():
     CONFIGS[_name] = CONFIGS["fact_RDW"] + [f"model.args.loss_t_min={_lo}", f"model.args.loss_t_max={_hi}"] + FINE_TUNE
 CONFIGS["kx_p"] = CONFIGS["expert_ft"] + ["model.args.dropout=0.3"]
+# The expert grid (docs/noise_expert_plan.md, "The expert grid"): experts of three sizes, each fine-tuned (10k steps,
+# lr 5e-4) from the factorial run of its size, dropout 0 or 0.1, on k = 2, 3, 5, 7 log-spaced bands of [0.002, 0.06]
+# (hp.models.band.log_bands). g{k}_{i}_{size}_d{0|01}: band i (from 1, lowest first) of k. scripts/expert_grid.py
+# lists them, joins them with s10 and evaluates the composites. --run-root ~/data/experiments/noise_expert/grid
+GRID_SIZES = {"512x2": ("fact_RD", "~/data/experiments/factorial/rsgm_posedflow_fact_RD_s10/run_0001"),
+              "512x5": ("fact_d5_RD", "~/data/experiments/factorial_depth/rsgm_posedflow_fact_d5_RD_s10/run_0001"),
+              "1024x2": ("fact_RDW", "~/data/experiments/factorial/rsgm_posedflow_fact_RDW_s10/run_0001")}
+GRID_K, GRID_DROPOUT = (2, 3, 5, 7), {"d0": 0.0, "d01": 0.1}
+for _k in GRID_K:
+    for _i, (_lo, _hi) in enumerate(log_bands(_k)[1], 1):
+        for _size, (_cell, _init) in GRID_SIZES.items():
+            for _d, _p in GRID_DROPOUT.items():
+                CONFIGS[f"g{_k}_{_i}_{_size}_{_d}"] = CONFIGS[_cell] + [
+                    f"model.args.loss_t_min={_lo}", f"model.args.loss_t_max={_hi}", f"model.args.dropout={_p}",
+                    f"train.init_weights={_init}", "train.max_iterations=10000", "train.lr=5e-4"]
 STD_FLOOR = 0.1  # the smallest std of a descriptor (ace_statistics): |z| <= 20 at any noise
 # ----------------------------------------------------------------------------------------
 

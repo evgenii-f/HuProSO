@@ -1,0 +1,213 @@
+"""The expert grid of docs/noise_expert_plan.md ("The expert grid"): experts of three sizes (512x2, 512x5, 1024x2,
+each fine-tuned from the factorial run of its size), dropout 0 or 0.1, on k = 2, 3, 5, 7 log-spaced bands of
+[0.002, 0.06], joined with s10 (fact_RDW s10) as the base: 24 composites, and the seed control (1024x2, k = 3, both
+dropouts, seed 11). The configs of the experts are in scripts/train_rsgm_posedflow.py (g{k}_{i}_{size}_{d}).
+
+    # 1. the experts of a shard (0 = ws1, which has the 512x5 init; 1 = ws2), then train them
+    python scripts/expert_grid.py plan
+    python scripts/train_rsgm_posedflow.py --config $(python scripts/expert_grid.py configs --shard 0) \\
+        --seeds 10 --run-root ~/data/experiments/noise_expert/grid
+    python scripts/train_rsgm_posedflow.py --config $(python scripts/expert_grid.py configs --shard 0 --control) \\
+        --seeds 11 --run-root ~/data/experiments/noise_expert/grid
+    # 2. join and evaluate (completion on the first 500 validation poses at t91r5, log-likelihood of 3000)
+    python scripts/expert_grid.py run --shard 0 --device cuda:0
+    # 3. on the Mac, after copying the caches back: the table and the rule (log-likelihood gate, then S)
+    python scripts/expert_grid.py summary
+
+The experts of a composite train and are joined on one host: a shard holds whole composites, the 512x5 ones on
+shard 0, the rest spread so that both shards train about as many experts. A composite is skipped when its result is there; one that lacks an expert is reported and skipped.
+"""
+import argparse
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import torch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from hp.models.band import log_bands  # noqa: E402
+
+GRID = Path("~/data/experiments/noise_expert/grid").expanduser()
+CACHE = Path("~/data/experiments/completion/cache").expanduser()
+VALID = f"valid_first{500}"  # where evaluate.py puts --poses 500
+S10 = Path("~/data/experiments/factorial/rsgm_posedflow_fact_RDW_s10/run_0001").expanduser()
+SIZES, DROPOUTS, KS = ("512x2", "512x5", "1024x2"), ("d0", "d01"), (2, 3, 5, 7)
+CONTROL = [(3, "1024x2", "d0"), (3, "1024x2", "d01")]  # trained again with seed 11
+POINT = "RDW b0 factorial/rsgm_posedflow_fact_RDW_s10, rsgm_inpaint_mean_apd_rdw_b0_wide t14"
+T91R5 = ["resample=5", "guidance=0.03330060246460422"]
+POSES, LL_POSES = 500, 3000
+GATE = 1.0  # log-likelihood above s10 (nats per pose) to pass
+
+
+def composites():
+    """(name, k, size, dropout, seed) of every composite, the grid first."""
+    out = [(f"g{k}_{size}_{d}_s10", k, size, d, 10) for k in KS for size in SIZES for d in DROPOUTS]
+    return out + [(f"g{k}_{size}_{d}_s11", k, size, d, 11) for k, size, d in CONTROL]
+
+
+def expert_run(k, i, size, d, seed) -> Path:
+    return GRID / f"rsgm_posedflow_g{k}_{i}_{size}_{d}_s{seed}" / "run_0001"
+
+
+def finished(run: Path) -> bool:
+    status = run / "status.json"
+    return status.is_file() and json.loads(status.read_text()).get("finished", False) and (run / "weights.pt").is_file()
+
+
+def assign(n=2):
+    """composite name -> shard: the 512x5 composites on shard 0, the rest to the shard with the fewest experts."""
+    load, out = [0] * n, {}
+    first = sorted(composites(), key=lambda c: (c[2] != "512x5", -c[1], c[0]))
+    for name, k, size, d, seed in first:
+        i = 0 if size == "512x5" else min(range(n), key=lambda j: load[j])
+        out[name], load[i] = i, load[i] + k
+    return out
+
+
+def mine(shard):
+    where = assign()
+    return [c for c in composites() if shard is None or where[c[0]] == shard]
+
+
+def label(name):
+    return f"{name} G t91r5"
+
+
+def row_of(name):
+    return f"{VALID}/{label(name).replace(' ', '_')}"
+
+
+def cmd_plan(args):
+    where = assign()
+    for j in (0, 1):
+        cs = [c for c in composites() if where[c[0]] == j]
+        print(f"shard {j}: {len(cs)} composites, {sum(c[1] for c in cs)} experts "
+              f"({sum(c[1] for c in cs if c[4] == 11)} of them seed 11): {', '.join(c[0] for c in cs)}")
+
+
+def cmd_configs(args):
+    seed = 11 if args.control else 10
+    print(" ".join(f"g{k}_{i}_{size}_{d}" for _, k, size, d, s in mine(args.shard) if s == seed
+                   for i in range(1, k + 1)))
+
+
+def valid_ll_poses():
+    from hp.evaluation import pareto as P
+    from hp.evaluation.data import load_reference
+
+    poses = torch.as_tensor(load_reference("valid", P.ROTATIONS, "posedflow")).float()
+    return poses[np.random.default_rng(0).choice(len(poses), LL_POSES, replace=False)]
+
+
+def log_likelihood(path: Path, poses, device, batch=250):
+    from hp.models.io import load_model
+
+    model = load_model(path, device=device, weights="weights")
+    with torch.no_grad():
+        return torch.cat([model.log_prob(poses[i: i + batch].to(device)).float().cpu()
+                          for i in range(0, len(poses), batch)])
+
+
+def cmd_run(args):
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from make_band_model import make_multi
+    from hp.models.io import save_model
+
+    (GRID / "composites").mkdir(parents=True, exist_ok=True)
+    (GRID / "loglik").mkdir(parents=True, exist_ok=True)
+    poses = valid_ll_poses()
+    if not (GRID / "loglik" / "s10.pt").exists():
+        torch.save(log_likelihood(S10, poses, args.device), GRID / "loglik" / "s10.pt")
+    for name, k, size, d, seed in mine(args.shard):
+        runs = [expert_run(k, i, size, d, seed) for i in range(1, k + 1)]
+        missing = [r for r in runs if not finished(r)]
+        if missing:
+            print(f"{name}: skipped, missing {', '.join(str(m) for m in missing)}", flush=True)
+            continue
+        folder = GRID / "composites" / name
+        if not (folder / "weights.pt").exists():
+            model = make_multi(S10, runs, log_bands(k)[0])
+            for w in ("weights", "weights_ema"):
+                save_model(model, folder, weights=w)
+        row = CACHE / row_of(name)
+        if not all((row / f"{o}_metrics.pt").exists() for o in ("left_leg", "legs", "arms", "trunk")):
+            subprocess.run([sys.executable, "-u", str(ROOT / "scripts/evaluate.py"), "completion",
+                            "--run", f"{label(name)}={folder}", "--like", POINT, "--set", *T91R5,
+                            "--split", "valid", "--poses", str(POSES), "--device", args.device],
+                           check=True, cwd=ROOT)
+        ll = GRID / "loglik" / f"{name}.pt"
+        if not ll.exists():
+            torch.save(log_likelihood(folder, poses, args.device), ll)
+        print(f"{name}: done", flush=True)
+
+
+def cmd_summary(args):
+    sys.path.insert(0, str(ROOT / "explore/noise_expert"))
+    from front_gap import ANCHOR, at, front, per_pose, trials
+
+    tr = trials()
+    F, G = front(tr.values(), 0), front(tr.values(), 2)
+    a0 = tr[ANCHOR["t91r5"]][1]
+    base = [x[:POSES] for x in per_pose("valid/s10_S1_t91r5")]
+    ll0 = torch.load(GRID / "loglik" / "s10.pt", weights_only=True).double().numpy()
+    rng = np.random.default_rng(0)
+    rows = []
+    for name, k, size, d, seed in composites():
+        row = row_of(name)
+        ll = GRID / "loglik" / f"{name}.pt"
+        if not (CACHE / row).exists() or not ll.exists():
+            continue
+        diff = [x - b for x, b in zip(per_pose(row), base)]
+        n = len(diff[0])
+
+        def s_of(idx):
+            dm, db, da = (x[idx].mean() for x in diff)
+            return ((dm - (at(F, a0 + da) - at(F, a0))) + (db - (at(G, a0 + da) - at(G, a0)))) / 2
+
+        boot = [s_of(rng.integers(0, n, n)) for _ in range(2000)]
+        dll = torch.load(ll, weights_only=True).double().numpy() - ll0
+        m, b, a = (x.mean() for x in per_pose(row))
+        rows.append(dict(name=name, k=k, size=size, d=d, seed=seed, mean=m, best=b, apd=a, s=s_of(np.arange(n)),
+                         lo=np.quantile(boot, 0.025), hi=np.quantile(boot, 0.975), dll=dll.mean(),
+                         gate=dll.mean() > GATE))
+    rows.sort(key=lambda r: (not r["gate"], r["s"]))
+    ref = [x[:POSES] for x in per_pose("valid/kx123_S1_t91r5")]
+    d = [x - b for x, b in zip(ref, base)]
+    dm, db, da = (x.mean() for x in d)
+    s_ref = ((dm - (at(F, a0 + da) - at(F, a0))) + (db - (at(G, a0 + da) - at(G, a0)))) / 2
+    print(f"reference, composite 2 (kx123) on the same {POSES} poses: S {s_ref:+.2f} (rule 6: the winner must be lower)")
+    print(f"validation: completion on {POSES} poses at t91r5 (mm, cm), S against s10's front; log-likelihood of "
+          f"{LL_POSES} poses, Δ against s10 (gate: > {GATE}). Ranked: through the gate by S, then the rest.\n")
+    print("| composite | k | size | dropout | seed | mean | best10 | APD | S [95%] | Δ log-lik | gate |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|")
+    for r in rows:
+        print(f"| {r['name']} | {r['k']} | {r['size']} | {r['d']} | {r['seed']} | {r['mean']:.2f} | {r['best']:.2f} | "
+              f"{r['apd']:.2f} | {r['s']:+.2f} [{r['lo']:+.2f}, {r['hi']:+.2f}] | {r['dll']:+.2f} | "
+              f"{'pass' if r['gate'] else 'fail'} |")
+    out = GRID / "summary.jsonl"
+    out.write_text("".join(json.dumps({k: (float(v) if isinstance(v, np.floating) else v) for k, v in r.items()})
+                           + "\n" for r in rows))
+    print(f"\n{len(rows)} composites; {out}")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    c = sub.add_parser("configs", help="the expert configs to train")
+    c.add_argument("--shard", type=int, choices=(0, 1), default=None, help="0 (ws1) or 1 (ws2); none: all")
+    c.add_argument("--control", action="store_true", help="the configs of the seed control (train with --seeds 11)")
+    sub.add_parser("plan", help="which composites and experts each shard has")
+    r = sub.add_parser("run", help="join and evaluate the composites")
+    r.add_argument("--shard", type=int, choices=(0, 1), default=None)
+    r.add_argument("--device", default="cuda:0")
+    sub.add_parser("summary", help="the table and the rule")
+    args = p.parse_args()
+    {"configs": cmd_configs, "plan": cmd_plan, "run": cmd_run, "summary": cmd_summary}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()
