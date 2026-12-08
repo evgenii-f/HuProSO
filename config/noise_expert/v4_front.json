@@ -1,0 +1,209 @@
+{
+ "about": "s10's validation front points (PoseD-Flow validation, studies rsgm_inpaint_mean_apd_rdw_b0 and _wide), APD 5.3-7.0 cm, for its front on V4 (scripts/expert_grid.py front)",
+ "points": [
+  {
+   "tag": "fw14",
+   "study": "rsgm_inpaint_mean_apd_rdw_b0_wide",
+   "trial": 14,
+   "params": {
+    "steps": 400,
+    "guidance": 0.059887721615271915,
+    "resample": 15
+   },
+   "valid_apd": 5.374,
+   "valid_mean": 82.41,
+   "valid_best10": 48.33
+  },
+  {
+   "tag": "fw13",
+   "study": "rsgm_inpaint_mean_apd_rdw_b0_wide",
+   "trial": 13,
+   "params": {
+    "steps": 400,
+    "guidance": 0.059887721615271915,
+    "resample": 10
+   },
+   "valid_apd": 5.654,
+   "valid_mean": 83.09,
+   "valid_best10": 47.7
+  },
+  {
+   "tag": "fw31",
+   "study": "rsgm_inpaint_mean_apd_rdw_b0_wide",
+   "trial": 31,
+   "params": {
+    "steps": 400,
+    "guidance": 0.04121078197137593,
+    "resample": 10
+   },
+   "valid_apd": 5.721,
+   "valid_mean": 83.42,
+   "valid_best10": 47.55
+  },
+  {
+   "tag": "fw16",
+   "study": "rsgm_inpaint_mean_apd_rdw_b0_wide",
+   "trial": 16,
+   "params": {
+    "steps": 200,
+    "guidance": 0.059887721615271915,
+    "resample": 10
+   },
+   "valid_apd": 5.786,
+   "valid_mean": 84.79,
+   "valid_best10": 48.45
+  },
+  {
+   "tag": "fw15",
+   "study": "rsgm_inpaint_mean_apd_rdw_b0_wide",
+   "trial": 15,
+   "params": {
+    "steps": 400,
+    "guidance": 0.059887721615271915,
+    "resample": 7
+   },
+   "valid_apd": 5.944,
+   "valid_mean": 84.84,
+   "valid_best10": 47.94
+  },
+  {
+   "tag": "fb99",
+   "study": "rsgm_inpaint_mean_apd_rdw_b0",
+   "trial": 99,
+   "params": {
+    "steps": 400,
+    "guidance": 0.059887721615271915,
+    "resample": 5,
+    "replace": false
+   },
+   "valid_apd": 6.251,
+   "valid_mean": 86.16,
+   "valid_best10": 47.64
+  },
+  {
+   "tag": "fb95",
+   "study": "rsgm_inpaint_mean_apd_rdw_b0",
+   "trial": 95,
+   "params": {
+    "steps": 400,
+    "guidance": 0.05441589270391149,
+    "resample": 5,
+    "replace": false
+   },
+   "valid_apd": 6.266,
+   "valid_mean": 86.32,
+   "valid_best10": 47.71
+  },
+  {
+   "tag": "fb13",
+   "study": "rsgm_inpaint_mean_apd_rdw_b0",
+   "trial": 13,
+   "params": {
+    "steps": 400,
+    "guidance": 0.046684075912128135,
+    "resample": 5,
+    "replace": false
+   },
+   "valid_apd": 6.31,
+   "valid_mean": 86.82,
+   "valid_best10": 47.94
+  },
+  {
+   "tag": "fb92",
+   "study": "rsgm_inpaint_mean_apd_rdw_b0",
+   "trial": 92,
+   "params": {
+    "steps": 400,
+    "guidance": 0.04435144812788966,
+    "resample": 5,
+    "replace": false
+   },
+   "valid_apd": 6.329,
+   "valid_mean": 87.04,
+   "valid_best10": 48.04
+  },
+  {
+   "tag": "fw46",
+   "study": "rsgm_inpaint_mean_apd_rdw_b0_wide",
+   "trial": 46,
+   "params": {
+    "steps": 200,
+    "guidance": 0.06837278673867993,
+    "resample": 5
+   },
+   "valid_apd": 6.415,
+   "valid_mean": 88.33,
+   "valid_best10": 48.55
+  },
+  {
+   "tag": "fb91",
+   "study": "rsgm_inpaint_mean_apd_rdw_b0",
+   "trial": 91,
+   "params": {
+    "steps": 400,
+    "guidance": 0.03330060246460422,
+    "resample": 5,
+    "replace": false
+   },
+   "valid_apd": 6.442,
+   "valid_mean": 88.47,
+   "valid_best10": 48.6
+  },
+  {
+   "tag": "fb40",
+   "study": "rsgm_inpaint_mean_apd_rdw_b0",
+   "trial": 40,
+   "params": {
+    "steps": 100,
+    "guidance": 0.11322314093586029,
+    "resample": 5,
+    "replace": false
+   },
+   "valid_apd": 6.511,
+   "valid_mean": 89.99,
+   "valid_best10": 49.56
+  },
+  {
+   "tag": "fb16",
+   "study": "rsgm_inpaint_mean_apd_rdw_b0",
+   "trial": 16,
+   "params": {
+    "steps": 200,
+    "guidance": 0.11141596542953469,
+    "resample": 3,
+    "replace": false
+   },
+   "valid_apd": 6.828,
+   "valid_mean": 91.05,
+   "valid_best10": 49.38
+  },
+  {
+   "tag": "fb93",
+   "study": "rsgm_inpaint_mean_apd_rdw_b0",
+   "trial": 93,
+   "params": {
+    "steps": 200,
+    "guidance": 0.10008258822971049,
+    "resample": 3,
+    "replace": false
+   },
+   "valid_apd": 6.833,
+   "valid_mean": 91.06,
+   "valid_best10": 49.28
+  },
+  {
+   "tag": "fb80",
+   "study": "rsgm_inpaint_mean_apd_rdw_b0",
+   "trial": 80,
+   "params": {
+    "steps": 200,
+    "guidance": 0.0779211817574805,
+    "resample": 3,
+    "replace": false
+   },
+   "valid_apd": 6.917,
+   "valid_mean": 91.94,
+   "valid_best10": 49.25
+  }
+ ]
+}

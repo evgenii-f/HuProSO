@@ -349,8 +349,61 @@ and SFU are where the cascades gain most (held-out: −8.8 and −6.5 mm for kx1
 `~/data/AMASS_rotations_v4`): 250 poses each of HumanEva, HDM05 and SFU from PoseD-Flow's validation file (by the
 labels above) and of MoSh from AMASS's SMPL+H G release (downloaded by the user, `~/data/amass_smplh/MPI_mosh`, 30 Hz,
 the middle 80% of each sequence), seed 0, equal weight. Median angle to the nearest training pose (c10): HumanEva
-11.6°, HDM05 10.3°, SFU 10.7°, MoSh 11.5°. Next: the 10 known rows on V4 (7 at t91r5, 3 at t14), the calibration
-above with V4 added, then V4 is frozen for the grid.
+11.6°, HDM05 10.3°, SFU 10.7°, MoSh 11.5°.
+
+**V4 calibration (2026-12-08; ws2, `noise_expert/v4_valid.log`, cache `valid/<row>_V4_<setting>`).** V4 agrees with
+the test on 43 of 45 significant pairs (τ +0.91, information only), against 36-37 for PoseD-Flow's validation. The
+two misses are near-ties: kxp against s10 at t91r5 (test 0.59 mm, V4 0.06) and kx123 against kx123b (test 0.03, V4
+0.04). Paired Δ mean against s10 at the same setting (mm):
+
+| row | test | HumanEva | HDM05 | SFU | MoSh | V4 |
+|---|---|---|---|---|---|---|
+| ft_t0.03 t91r5 | −3.65 | −1.41 | −1.55 | −3.40 | −5.01 | −2.84 |
+| kx12 t91r5 | −4.65 | −1.73 | −0.42 | −3.86 | −7.06 | −3.27 |
+| kx123 t91r5 | −5.69 | −1.36 | −0.77 | −4.82 | −8.41 | −3.84 |
+| kx123b t91r5 | −5.66 | −1.45 | −0.82 | −4.84 | −8.39 | −3.88 |
+| kx1234 t91r5 | −5.61 | −1.10 | −0.68 | −4.82 | −8.06 | −3.66 |
+| kxp t91r5 | −0.59 | −0.60 | +0.00 | +0.34 | +0.51 | +0.06 |
+| ft_t0.03 t14 | −4.68 | −0.44 | −1.07 | −3.47 | −6.43 | −2.85 |
+| kx123 t14 | −7.28 | +0.43 | +2.66 | −5.78 | −10.51 | −3.30 |
+
+HDM05 alone makes the cascade at t14 look worse than s10 (+2.66 mm), which is what PoseD-Flow's validation (87%
+HDM05) reported; MoSh and SFU carry the gain the test shows. V4 sees about 60-70% of the test's differences.
+
+**V4 is frozen** as the validation for the grid and the steps after it (dataset weights equal, set as built). The
+test was used once, for this calibration of 10 rows; the report says so.
+
+## Grid on V4 and rule B (plan, 2026-12-08, agreed with the user: all points, and s10's front on V4)
+
+**Runs** (`scripts/expert_grid.py v4`, `front`; written before any of them):
+
+- All 26 composites (d0 and d01, with the seed-11 controls) on the 1000 V4 poses at t91r5 and t14; cache
+  `valid/<name>_V4_<setting>`. d0 is measured too: its exclusion rested on PoseD-Flow's validation only.
+- s10 on V4 at the 15 points of its validation front with APD 5.3-7.0 cm (`config/noise_expert/v4_front.json`, two
+  of them are t14 and t91r5, already run); s10's V4 front for mean and best of 10 is built from these.
+- Cost (minutes per occlusion on 1000 poses: t91r5 3.2, t14 9.5): grid 26 × (13 + 38) min ≈ 22 GPU-hours, front
+  ≈ 2.7 GPU-hours; on one GPU of each workstation about 12 hours, t91r5 first.
+
+**Where rule B comes from.** On V4 the APD of a row matters as much as its mean: near t91r5 s10's front falls about
+22 mm per cm of APD, so 0.1 cm of APD is worth about 2 mm, as large as the differences inside the grid, and a
+composite that only narrows its hypotheses would win on the mean. Two ways to account for it were weighed with the
+user on 2026-12-08: (A) rank by (Δ mean + Δ best of 10) / 2 against s10 and drop rows with Δ APD below −0.2 cm (cheap,
+but the threshold is arbitrary); (B) keep the front-gap S of section "Validation metric: the gap to s10's front",
+which compares a row with s10's own front at the row's APD, but measure that front on V4 instead of carrying it over
+from PoseD-Flow's validation. B was chosen. It is the earlier rule with the validation and the front replaced: the
+old rule ranked by S on PoseD-Flow's validation behind a log-likelihood gate, both of which V4 replaces.
+
+**Rule B** (the rule of the grid, agreed in its form; whether it works is checked first, below):
+
+1. S on V4: the mean of the gaps of mean and of best of 10 to s10's V4 front at the row's APD, against s10 at the
+   same setting (as `explore/noise_expert/front_gap.py`, with the V4 front and V4 anchor).
+2. The check before the ranking: S on V4 of the 8 known rows against the test's (Δ mean + Δ best of 10) / 2
+   (`summary-v4`). If S on V4 orders them as the test does (the cascades ahead of ft_t0.03, kxp level with s10),
+   rule B ranks the grid; if not, we discuss before anything is chosen.
+3. The winner has the lowest S at t14; t91r5 is reported. The seed control sets the noise floor (|S(s10) − S(s11)|
+   of g3_1024x2 at the same setting); closer than that is a tie, which goes to the smaller k, then the smaller expert.
+4. The winner must be below kx123's S on V4 at t14 by more than the noise floor; otherwise kx123 stays.
+5. Log-likelihood (PoseD-Flow's validation) is reported, not used.
 
 ## Why
 

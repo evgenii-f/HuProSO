@@ -14,6 +14,13 @@ dropouts, seed 11). The configs of the experts are in scripts/train_rsgm_posedfl
     # 3. on the Mac, after copying the caches back: the table and the rule (log-likelihood gate, then S)
     python scripts/expert_grid.py summary
 
+V4 (docs/noise_expert_plan.md, "Validation for the grid"): the composites on all 1000 V4 poses at t91r5 and t14,
+s10's front on V4 (the points of config/noise_expert/v4_front.json), then S against that front:
+
+    python scripts/expert_grid.py v4 --shard 0 --settings t91r5 --device cuda:0   # composites of a shard
+    python scripts/expert_grid.py front --device cuda:0                           # s10 at the front points
+    python scripts/expert_grid.py summary-v4                                       # on the Mac
+
 The experts of a composite train and are joined on one host: a shard holds whole composites, the 512x5 ones on
 shard 0, the rest spread so that both shards train about as many experts. A composite is skipped when its result is there; one that lacks an expert is reported and skipped.
 """
@@ -194,6 +201,114 @@ def cmd_summary(args):
     print(f"\n{len(rows)} composites; {out}")
 
 
+V4 = "~/data/AMASS_rotations_v4"
+FRONT = ROOT / "config/noise_expert/v4_front.json"
+SETTINGS = {"t91r5": ["--set", *T91R5], "t14": []}  # both from POINT (wide t14); t91r5 = study rdw_b0 trial 91
+KNOWN = [("s10", "t91r5"), ("ft_t0.03", "t91r5"), ("kx12", "t91r5"), ("kx123", "t91r5"), ("kx123b", "t91r5"),
+         ("kx1234", "t91r5"), ("kxp", "t91r5"), ("s10", "t14"), ("ft_t0.03", "t14"), ("kx123", "t14")]
+OCCS = ("left_leg", "legs", "arms", "trunk")
+
+
+def v4_row(label):
+    return f"valid/{label.replace(' ', '_')}"
+
+
+def evaluate_v4(label, run, extra, device):
+    if all((CACHE / v4_row(label) / f"{o}_metrics.pt").exists() for o in OCCS):
+        print(f"{label}: there", flush=True)
+        return
+    subprocess.run([sys.executable, "-u", str(ROOT / "scripts/evaluate.py"), "completion", "--run", f"{label}={run}",
+                    "--like", POINT, *extra, "--split", "valid", "--rotations", V4, "--device", device],
+                   check=True, cwd=ROOT)
+
+
+def cmd_v4(args):
+    for name, *_ in mine(args.shard):
+        if args.only and name not in args.only:
+            continue
+        folder = GRID / "composites" / name
+        if not (folder / "weights.pt").exists():
+            print(f"{name}: no composite on this host, skipped", flush=True)
+            continue
+        for s in args.settings:
+            evaluate_v4(f"{name} V4 {s}", folder, SETTINGS[s], args.device)
+
+
+def front_points():
+    return json.loads(FRONT.read_text())["points"]
+
+
+def cmd_front(args):
+    for p in front_points():
+        if p["tag"] in ("fw14", "fb91"):  # = s10 V4 t14 and s10 V4 t91r5
+            continue
+        sets = [f"{k}={v}" for k, v in p["params"].items()]
+        evaluate_v4(f"s10 V4 {p['tag']}", S10, ["--set", *sets], args.device)
+
+
+def cmd_summary_v4(args):
+    sys.path.insert(0, str(ROOT / "explore/noise_expert"))
+    from front_gap import at, front, per_pose
+
+    def pp(row):
+        return per_pose(v4_row(row))
+
+    rows = {"fw14": "s10 V4 t14", "fb91": "s10 V4 t91r5"}
+    rows |= {p["tag"]: f"s10 V4 {p['tag']}" for p in front_points() if p["tag"] not in rows}
+    pts = [tuple(x.mean() for x in pp(r)) for r in rows.values() if (CACHE / v4_row(r)).exists()]
+    print(f"s10's front on V4: {len(pts)} of {len(rows)} points")
+    F, G = front(pts, 0), front(pts, 2)
+    rng = np.random.default_rng(0)
+
+    def score(row, s):
+        base, v = pp(f"s10 V4 {s}"), pp(row)
+        a0 = base[2].mean()
+        d = [x - b for x, b in zip(v, base)]
+        n = len(d[0])
+
+        def s_of(idx):
+            dm, db, da = (x[idx].mean() for x in d)
+            return ((dm - (at(F, a0 + da) - at(F, a0))) + (db - (at(G, a0 + da) - at(G, a0)))) / 2
+
+        boot = [s_of(rng.integers(0, n, n)) for _ in range(2000)]
+        return dict(dm=d[0].mean(), db=d[1].mean(), da=d[2].mean(), s=s_of(np.arange(n)),
+                    lo=np.quantile(boot, 0.025), hi=np.quantile(boot, 0.975))
+
+    print("\nRule B check on the rows with known test results (V4 S against the test; information on the rule):\n")
+    print("| row | V4 Δ mean | V4 Δ best10 | V4 Δ APD | V4 S [95%] | test Δ mean | test Δ best10 | test Δ APD |")
+    print("|---|---|---|---|---|---|---|---|")
+    known = {}
+    for r, s in KNOWN:
+        if r == "s10" or not (CACHE / v4_row(f"{r} V4 {s}")).exists():
+            continue
+        x = score(f"{r} V4 {s}", s)
+        t = [a.mean() - b.mean() for a, b in zip(per_pose(f"{r}_T_{s}"), per_pose(f"s10_T_{s}"))]
+        known[r, s] = (x["s"], (t[0] + t[1]) / 2)
+        print(f"| {r} {s} | {x['dm']:+.2f} | {x['db']:+.2f} | {x['da']:+.3f} | {x['s']:+.2f} [{x['lo']:+.2f}, "
+              f"{x['hi']:+.2f}] | {t[0]:+.2f} | {t[1]:+.2f} | {t[2]:+.3f} |")
+    if len(known) > 2:
+        from scipy.stats import kendalltau
+        ks = list(known)
+        print(f"Kendall tau, V4 S against the test's (Δ mean + Δ best10) / 2: "
+              f"{kendalltau([known[k][0] for k in ks], [known[k][1] for k in ks])[0]:+.2f} ({len(ks)} rows)")
+    for s in ("t14", "t91r5"):
+        out = []
+        for name, k, size, d, seed in composites():
+            row = f"{name} V4 {s}"
+            if (CACHE / v4_row(row)).exists():
+                out.append(dict(name=name, **score(row, s)))
+        if not out:
+            continue
+        ref = score(f"kx123 V4 {s}", s)
+        print(f"\nGrid on V4 at {s} (1000 poses; Δ against s10 at {s}; S against s10's V4 front; mm, cm); "
+              f"kx123: S {ref['s']:+.2f} [{ref['lo']:+.2f}, {ref['hi']:+.2f}]\n")
+        print("| composite | Δ mean | Δ best10 | Δ APD | S [95%] |")
+        print("|---|---|---|---|---|")
+        for r in sorted(out, key=lambda r: r["s"]):
+            print(f"| {r['name']} | {r['dm']:+.2f} | {r['db']:+.2f} | {r['da']:+.3f} | {r['s']:+.2f} "
+                  f"[{r['lo']:+.2f}, {r['hi']:+.2f}] |")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -205,8 +320,17 @@ def main():
     r.add_argument("--shard", type=int, choices=(0, 1), default=None)
     r.add_argument("--device", default="cuda:0")
     sub.add_parser("summary", help="the table and the rule")
+    v = sub.add_parser("v4", help="the composites of a shard on V4")
+    v.add_argument("--shard", type=int, choices=(0, 1), default=None)
+    v.add_argument("--settings", nargs="+", choices=list(SETTINGS), default=list(SETTINGS))
+    v.add_argument("--only", nargs="*", default=None, help="these composites only")
+    v.add_argument("--device", default="cuda:0")
+    f = sub.add_parser("front", help="s10 on V4 at the front points of config/noise_expert/v4_front.json")
+    f.add_argument("--device", default="cuda:0")
+    sub.add_parser("summary-v4", help="S on V4: the check on the known rows and the grid")
     args = p.parse_args()
-    {"configs": cmd_configs, "plan": cmd_plan, "run": cmd_run, "summary": cmd_summary}[args.cmd](args)
+    {"configs": cmd_configs, "plan": cmd_plan, "run": cmd_run, "summary": cmd_summary, "v4": cmd_v4,
+     "front": cmd_front, "summary-v4": cmd_summary_v4}[args.cmd](args)
 
 
 if __name__ == "__main__":
