@@ -42,7 +42,8 @@ DPOSER_NORMALIZER = "~/data/pretrained/dposer/github/data/body_data/body_normali
 POSEDFLOW = "~/data/posedflow_ckpt/checkpoints/epoch-009_step-0_loss-0.0000.ckpt"
 
 
-def make_prior(kind: str, model_dir, device, denoise_steps: int = 1, ode_steps: int = 100):
+def make_prior(kind: str, model_dir, device, denoise_steps: int = 1, ode_steps: int = 100, times=None,
+               scale: float = 1.0):
     if kind == "none":
         return NoPrior(), None
     if kind == "posedflow":
@@ -59,7 +60,7 @@ def make_prior(kind: str, model_dir, device, denoise_steps: int = 1, ode_steps: 
         return DPoserPrior(model, denoise_steps), weights
     if kind == "rsgm":
         std = torch.load(Path(DPOSER_NORMALIZER).expanduser(), map_location="cpu", weights_only=True)["std_poses"]
-        return RSGMPrior(model, std), weights
+        return RSGMPrior(model, std, times=tuple(times) if times else None, scale=scale), weights
     raise ValueError(f"prior must be none, dposer or rsgm, got {kind}.")
 
 
@@ -81,6 +82,10 @@ def main():
     parser.add_argument("--limit", type=int, help="first n images (smoke tests only)")
     parser.add_argument("--camera-iters", type=int, default=100)
     parser.add_argument("--body-iters", type=int, help="default: 100 per stage (SDS), 400 (posedflow)")
+    parser.add_argument("--times", type=float, nargs=2, metavar=("T_HI", "T_LO"),
+                        help="rsgm: our own time schedule (a setting chosen by scripts/tune_hmr.py)")
+    parser.add_argument("--scale", type=float, default=1.0, help="rsgm: factor of the prior energy")
+    parser.add_argument("--lr", type=float, help="Adam lr (default: 0.01 for SDS, 0.1 for D-Flow)")
     parser.add_argument("--ode-steps", type=int, default=100, help="posedflow: Euler steps of the flow")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--out", default="~/data/experiments/hmr")
@@ -94,10 +99,11 @@ def main():
     if args.limit:
         ehf = ehf.take(args.limit)
     body = SMPLX(device=args.device)
-    prior, weights = make_prior(args.prior, args.model, args.device, args.denoise_steps, args.ode_steps)
+    prior, weights = make_prior(args.prior, args.model, args.device, args.denoise_steps, args.ode_steps, args.times,
+                                args.scale)
     flip = args.flip or ("batch" if args.protocol == "theirs" else "image")
     dflow = args.prior in ("posedflow", "rsgm-dflow")
-    settings = FitSettings(lr=0.1 if dflow else 1e-2, camera_iters=args.camera_iters,
+    settings = FitSettings(lr=args.lr or (0.1 if dflow else 1e-2), camera_iters=args.camera_iters,
                            body_iters=args.body_iters or 100, flip=flip)
     dflow_settings = DFlowSettings(iters=args.body_iters or 400) if dflow else None
     start = initial(ehf, body, args.protocol, MEAN_PARAMS, BEND_POSE)
@@ -107,7 +113,7 @@ def main():
     out = Path(args.out).expanduser()
     out.mkdir(parents=True, exist_ok=True)
     record = {"name": args.name, "prior": args.prior, "model": args.model, "weights": weights,
-              "protocol": args.protocol, "source": args.source, "synthetic": args.synthetic, "denoise_steps": args.denoise_steps, "settings": asdict(settings),
+              "protocol": args.protocol, "source": args.source, "synthetic": args.synthetic, "times": args.times, "scale": args.scale, "denoise_steps": args.denoise_steps, "settings": asdict(settings),
               "dflow": asdict(dflow_settings) if dflow else None, "ode_steps": args.ode_steps if dflow else None,
               "images": len(ehf), "seeds": {}}
     fits = {}

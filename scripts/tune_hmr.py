@@ -7,12 +7,17 @@ searched:
     scale  factor of the prior energy, log-uniform 0.1 ... 10             (1)
     lr     Adam in both stages, log-uniform 0.003 ... 0.03               (0.01)
 
+The ranges can be widened (--t-hi-range, --scale-range, --lr-range); --seed-from copies the complete trials of an
+earlier study into a new one as known points, so the rule applies to all of them.
+
 The first trial is the setting of the no-tuning row (DPoser's map, scale 1, lr 0.01). One seed of the prior noise per
 trial; the objective is the mean PA-MPJPE (mm) over the images. Rule of choice, fixed before the test: the trial with
 the lowest objective; among the trials within 0.3 mm of it, the one with scale closest to 1 (|log scale| smallest).
 
     python scripts/tune_hmr.py --study hmr_rsgm_rdw --model ~/data/experiments/factorial/rsgm_posedflow_fact_RDW_s10/run_0001 --trials 40
     python scripts/tune_hmr.py --study hmr_rsgm_rdw --summary
+    python scripts/tune_hmr.py --study hmr_rsgm_rdw_wide --seed-from hmr_rsgm_rdw --model <run> --trials 60 \
+        --t-hi-range 0.005 0.3 --scale-range 0.1 30 --lr-range 0.003 0.1
 
 Database: ~/data/experiments/hmr/optuna/<study>.db.
 """
@@ -73,6 +78,10 @@ def main():
     parser.add_argument("--seed", type=int, default=0, help="seed of the prior noise in every trial")
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--summary", action="store_true")
+    parser.add_argument("--t-hi-range", type=float, nargs=2, default=[0.005, 0.1])
+    parser.add_argument("--scale-range", type=float, nargs=2, default=[0.1, 10.0])
+    parser.add_argument("--lr-range", type=float, nargs=2, default=[0.003, 0.03])
+    parser.add_argument("--seed-from", help="an earlier study whose complete trials are copied in first")
     args = parser.parse_args()
     if args.summary:
         return summary(args.study)
@@ -89,10 +98,10 @@ def main():
     keypoints = data.keypoints.to(args.device)
 
     def objective(trial: optuna.Trial) -> float:
-        t_hi = trial.suggest_float("t_hi", 0.005, 0.1, log=True)
+        t_hi = trial.suggest_float("t_hi", *args.t_hi_range, log=True)
         ratio = trial.suggest_float("ratio", 0.1, 1.0)
-        scale = trial.suggest_float("scale", 0.1, 10.0, log=True)
-        lr = trial.suggest_float("lr", 0.003, 0.03, log=True)
+        scale = trial.suggest_float("scale", *args.scale_range, log=True)
+        lr = trial.suggest_float("lr", *args.lr_range, log=True)
         prior = RSGMPrior(model, std, times=(t_hi, ratio * t_hi), scale=scale)
         fitter = Fitter(body, prior, FitSettings(lr=lr))
         torch.manual_seed(args.seed)
@@ -112,7 +121,19 @@ def main():
     if not study.trials:
         study.set_user_attr("model", str(path))
         study.set_user_attr("valid", args.valid)
-        study.enqueue_trial({"t_hi": t_hi0, "ratio": t_lo0 / t_hi0, "scale": 1.0, "lr": 0.01})
+        if args.seed_from:
+            study.set_user_attr("seed_from", args.seed_from)
+            dists = {"t_hi": optuna.distributions.FloatDistribution(*args.t_hi_range, log=True),
+                     "ratio": optuna.distributions.FloatDistribution(0.1, 1.0),
+                     "scale": optuna.distributions.FloatDistribution(*args.scale_range, log=True),
+                     "lr": optuna.distributions.FloatDistribution(*args.lr_range, log=True)}
+            old = optuna.load_study(study_name=args.seed_from, storage=storage(args.seed_from))
+            for t in old.trials:
+                if t.state == optuna.trial.TrialState.COMPLETE:
+                    study.add_trial(optuna.trial.create_trial(params=t.params, distributions=dists, value=t.value,
+                                                              user_attrs={**t.user_attrs, "from": t.number}))
+        else:
+            study.enqueue_trial({"t_hi": t_hi0, "ratio": t_lo0 / t_hi0, "scale": 1.0, "lr": 0.01})
     left = args.trials - len([t for t in study.trials if t.state == optuna.trial.TrialState.COMPLETE])
     if left > 0:
         study.optimize(objective, n_trials=left)
