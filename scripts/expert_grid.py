@@ -173,7 +173,7 @@ def cmd_summary(args):
         m, b, a = (x.mean() for x in per_pose(row))
         rows.append(dict(name=name, k=k, size=size, d=d, seed=seed, mean=m, best=b, apd=a, s=s_of(np.arange(n)),
                          lo=np.quantile(boot, 0.025), hi=np.quantile(boot, 0.975), dll=dll.mean(),
-                         gate=dll.mean() > GATE))
+                         gate=bool(dll.mean() > GATE)))
     rows.sort(key=lambda r: (not r["gate"], r["s"]))
     ref = [x[:POSES] for x in per_pose("valid/kx123_S1_t91r5")]
     d = [x - b for x, b in zip(ref, base)]

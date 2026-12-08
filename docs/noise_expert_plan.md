@@ -269,7 +269,12 @@ This reopens one item of the deferral of 2026-11-27 ([rsgm_state_and_growth.md](
 section 5: experts per band of noise), on the user's decision of 2026-12-02. Post-hoc mixtures and products of
 separately trained models stay deferred. Here the two networks never mix: each time t has exactly one network.
 
-## Expert grid (plan, 2026-12-07, agreed with the user; written before any of its runs)
+## Expert grid (plan, 2026-12-07; the grid agreed with the user, the selection rule not)
+
+**Status of the rule (corrected 2026-12-07).** The user agreed to train the grid and to decide how to measure it
+while it trains. The rule below is a proposal of the assistant, not agreed; it was mislabelled as agreed in
+3530202. Which validation chooses (S on PoseD-Flow's validation, a validation over more held-out AMASS datasets,
+or a split of the test) is open. Nothing has been chosen on the grid.
 
 **Question.** Which expert size, dropout and number of log-spaced bands make the best composite with s10, chosen on
 validation by the front-gap metric S.
@@ -293,7 +298,7 @@ validation by the front-gap metric S.
   500 poses, 95% bootstrap interval. On 500 poses S ranks with a median τ of 0.90 against 1000 poses.
 - Log-likelihood of 3000 validation poses (seed-0 draw), Δ against s10 (`noise_expert/grid/loglik`).
 
-**Rule:**
+**Proposed rule (not agreed):**
 
 1. Gate: Δ log-likelihood against s10 above +1.0 nats per pose. Composites below it are out.
 2. Rank those through the gate by S (lower is better).
@@ -305,6 +310,47 @@ validation by the front-gap metric S.
    on the winner only, then the per-band mixing study (Optuna, announced separately).
 6. If no composite passes the gate, or none has S below that of composite 2 (E1, E2, E3) on the same 500 poses,
    the grid is reported as negative and composite 2 stays the reference.
+
+## Validation for the grid (2026-12-08)
+
+**Agreed with the user:** option (a): AMASS's recommended validation datasets (HumanEva, HDM05, SFU, MoSh) with equal
+weight per dataset, checked on how it orders the rows whose test results we know. The check is a calibration that
+uses the test; the report must say so. Not yet decided: which fits of those datasets (below).
+
+**Literature (two reading passes of the papers and their code, 2026-12-08).** The split is the "recommended" one of
+the AMASS repository (notebook `02-AMASS_DNN.ipynb`), not of the AMASS paper; its only stated reason is to keep
+marker layouts apart, so validation and test differ by design. DPoser (code), NRDF and Pose-NDF use it; PoseD-Flow
+inherits it from DPoser. HuMoR moves HumanEva to the test; VPoser v2 (released) uses a split inside BMLrub; BABEL and
+HumanML3D split at random by sequence. None of DPoser, DPoser-X, PoseD-Flow, NRDF, Pose-NDF, GFPose, MOPED or
+HuProSO3 states that completion settings were chosen on validation; validation serves training (checkpoint, LR
+schedule, early stopping) at most. DPoser's evaluation code defaults to the test split, and its ablations are on
+"AMASS with left leg occlusion" (inferred, not stated, to be the test).
+
+**PoseD-Flow's validation file is 87% HDM05 and has no MoSh** (`explore/noise_expert/valid_labels.py`: nearest
+SMPL-X frame of the four datasets, median margin to the second dataset 6.3°, 2.6% of poses below 1°). Of the 8601
+poses: HDM05 7446, HumanEva 586, SFU 567, MoSh 2. Of the 1000 poses we validate on: HDM05 865, SFU 68, HumanEva 67.
+
+**Calibration on the known rows** (`explore/noise_expert/valid_calibration.py`; 7 rows at t91r5 and 3 at t14; a
+pair counts when its test difference has a 95% paired bootstrap interval excluding 0; the set agrees when its point
+difference has the same sign):
+
+| set | rows | agree / significant test pairs | Kendall τ (info) |
+|---|---|---|---|
+| S1 raw: PoseD-Flow validation, 1000 poses | 10 | 36 / 45 | +0.60 |
+| S1 macro: same poses, equal weight HumanEva, HDM05, SFU | 10 | 37 / 45 | +0.64 |
+| H raw: held-out SMPL-X, 1000 poses incl. WEIZMANN | 7 | 20 / 21 | +0.90 |
+| H macro4: held-out SMPL-X, 200 each of the four datasets | 7 | 19 / 21 | +0.81 |
+
+Equal weights alone fix the sign of kx123 at t14 against s10 (+1.84 → −1.31 mm; test −7.28) but still put ft_t0.03
+level with the cascades (test: the cascades 2.0-2.6 mm ahead). The set with MoSh agrees on 19-20 of 21 pairs; MoSh
+and SFU are where the cascades gain most (held-out: −8.8 and −6.5 mm for kx123).
+
+**Decided (user, 2026-12-08): the SMPL+H fits.** V4 (`explore/noise_expert/v4_valid.py`,
+`~/data/AMASS_rotations_v4`): 250 poses each of HumanEva, HDM05 and SFU from PoseD-Flow's validation file (by the
+labels above) and of MoSh from AMASS's SMPL+H G release (downloaded by the user, `~/data/amass_smplh/MPI_mosh`, 30 Hz,
+the middle 80% of each sequence), seed 0, equal weight. Median angle to the nearest training pose (c10): HumanEva
+11.6°, HDM05 10.3°, SFU 10.7°, MoSh 11.5°. Next: the 10 known rows on V4 (7 at t91r5, 3 at t14), the calibration
+above with V4 added, then V4 is frozen for the grid.
 
 ## Why
 
