@@ -12,7 +12,8 @@ using the prior works for it: their D-Flow or DPoser's optimization (score disti
   gives RSGM `fact_RDW` s10 15.34 / 27.41 and 26.09 / 38.61 mm, DPoser 15.32 / 27.62 and 26.79 / 38.73 mm (MPJPE /
   MPVPE at 40 / 100 mm); paired, MPJPE +0.02 [−0.04, +0.08] and −0.71 [−0.85, −0.57] mm. The gain needs the filter:
   without it the tuned settings are worse than before (validation). Guided reverse sampling instead of SDS and the noise-expert
-  cascade kx123 bring nothing (negative). See the section "2026-12-06".
+  cascade kx123 bring nothing (negative), and tuning the noise window again with the weights gains at most
+  0.04 mm (negative). See the section "2026-12-06".
 - **Tuned alike, RSGM matches DPoser in MPJPE with half the steps, and beats it at the same steps.** DPoser was
   tuned afterwards by the same procedure as RSGM (section "2026-11-20: DPoser tuned the same way") and chose about
   twice RSGM's steps (399 against 201 at 40 mm, 801 against 399 at 100 mm). Against it, "ours" (RSGM 1536x6 c10 with
@@ -439,6 +440,29 @@ Paired over the chunks (mean, 95% bootstrap interval, share of chunks where the 
   RSGM's favour: the rule paid off.
 - PoseD-Flow is now 3.3 / 7.7 mm behind RSGM.
 
+### The window tuned again with the weights (2026-12-08, validation, negative)
+
+The window, lr and steps of "ours" came from RSGM 512x4 c10 without a filter; the weights studies kept them. Studies
+`config/denoising_tuning/rsgm_rdw_window_{40,100}mm.yaml` (commit 9918d50, workstation2) tuned t_max, t_min, lr,
+sds_weight, temp_weight, data_decay and the filter (sigma 1-3) together, 40 trials each on the first 100 validation
+chunks, trial 0 the best point of the weights studies. The rule, in the files before the runs: the 3 best trials run
+again on all 200 chunks (`explore/evaluation/denoising_weights/confirm_top.py`; chunks 101-200 unseen), and the best
+of them goes to the test only if it beats the weights studies' 15.49 / 27.67 mm by more than 0.3 mm. MPJPE / MPVPE, mm:
+
+| study | trial | on 100 (search) | on 200 |
+|---|---|---|---|
+| 40 mm | 0 (the earlier best) | **15.43** | **15.49** / **31.19** |
+| 40 mm | 36 (t_max 0.085, weight 6.4) | 15.52 | 15.59 / 32.04 |
+| 40 mm | 24 | 15.69 | 15.80 / 33.75 |
+| 100 mm | 38 (t_max 0.030, t_min 0.68 t_max, weight 27.9) | **27.51** | **27.63** / **47.80** |
+| 100 mm | 0 (the earlier best) | 27.56 | 27.67 / 48.17 |
+| 100 mm | 22 | 27.57 | 27.74 / 48.35 |
+
+No trial beat the earlier point at 40 mm, and at 100 mm the best gains 0.04 mm: no test row. At 100 mm the leaders
+move to a lower, wider window (t_max 0.025-0.036 instead of 0.051) with a larger prior weight, at the same error: the
+surface is flat. Every leader keeps the filter at sigma 2. The settings of SDS for this model are exhausted; further
+gains need a change of the method or of the model.
+
 ### Two negative side lines
 
 - **Reverse process instead of SDS** (`explore/evaluation/denoising_weights/reverse_probe.py`, validation, the first
@@ -548,13 +572,15 @@ Paired over the chunks (mean, 95% bootstrap interval, share of chunks where the 
     `test_abl_rest.log` (lik / ln), `test_dposer_tuned.log` and `test_rsgm_budget.log`, in
     `~/data/experiments/denoising/`.
 - **2026-12-06, the weights phase** (branch `experimental/denoise-weights`).
-  - Configs: `config/denoising_tuning/rsgm_rdw_weights_{40,100}mm.yaml`, `dposer_weights_{40,100}mm.yaml`.
-  - Studies: `~/data/experiments/denoising/optuna/{rsgm_rdw,dposer}_weights_{40,100}mm.{db,json}` (Mac; also on the
-    server that ran them).
+  - Configs: `config/denoising_tuning/rsgm_rdw_weights_{40,100}mm.yaml`, `dposer_weights_{40,100}mm.yaml`,
+    `rsgm_rdw_window_{40,100}mm.yaml`.
+  - Studies: `~/data/experiments/denoising/optuna/{rsgm_rdw,dposer}_weights_{40,100}mm.{db,json}` and
+    `rsgm_rdw_window_{40,100}mm.{db,json}` (Mac; also on the server that ran them); the confirmation on 200 chunks in
+    `~/data/experiments/denoising/window_confirm/confirm.json`.
   - Scripts: `explore/evaluation/denoising_weights/diagnostic.py` (out `denoising/weights_diagnostic/`),
     `smooth_edge.py` (`denoising/smooth_edge/`), `reverse_probe.py` (`denoising/reverse_probe{,2}/`),
-    `test_compare.py` (the test tables of the section).
+    `confirm_top.py` (`denoising/window_confirm/`), `test_compare.py` (the test tables of the section).
   - Test rows: `~/data/experiments/denoising/tuned_weights_test/<row>/test_{40,100}mm.pt`; s10 "ours" and kx123:
     `~/data/experiments/noise_expert/denoising_ws2/`.
   - Logs (Mac, `~/data/experiments/denoising/`): `weights_gpu1.log`, `weights_100mm.log`,
-    `dposer_weights_chain.log`, `tuned_weights_test.log`, `reverse_probe2.log`.
+    `dposer_weights_chain.log`, `tuned_weights_test.log`, `reverse_probe2.log`, `window_chain.log`.
