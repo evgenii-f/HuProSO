@@ -15,7 +15,8 @@ shape priors and the running cost. --body-iters sets its 400 steps, --ode-steps 
 (hp.models.dflow.ScorePrior: 100 geodesic Euler steps from t = 1 to eps, uniform noise), the toes fitted freely.
 
 Writes <out>/<name>.json (settings, per seed the means and the per-image metrics) and <out>/<name>.pt (the fitted
-parameters per seed). --images none runs without the images and meshes (sizes 1600 x 1200, no metrics): a smoke test.
+parameters per seed). --synthetic <file.pt> evaluates on a synthetic validation set (scripts/make_hmr_valid.py)
+instead of EHF. --images none runs without the images and meshes (sizes 1600 x 1200, no metrics): a smoke test.
 """
 import argparse
 import json
@@ -26,7 +27,7 @@ from pathlib import Path
 import torch
 
 from hp.hmr.body import SMPLX
-from hp.hmr.ehf import initial, load_ehf, metrics
+from hp.hmr.ehf import initial, load_ehf, load_synthetic, metrics
 from hp.hmr.fit import DFlowFitter, DFlowSettings, Fitter, FitSettings
 from hp.hmr.priors import DPoserPrior, NoPrior, RSGMPrior
 from hp.models.dflow import FlowPrior, ScorePrior
@@ -75,6 +76,7 @@ def main():
     parser.add_argument("--keypoints", default=KEYPOINTS)
     parser.add_argument("--source", choices=["vitpose", "openpose"], default="vitpose",
                         help="ViTPose (PoseD-Flow's files, default) or the OpenPose detections of EHF")
+    parser.add_argument("--synthetic", help="a synthetic validation set (scripts/make_hmr_valid.py) instead of EHF")
     parser.add_argument("--images", default=IMAGES, help="EHF folder (images, meshes); 'none' for a smoke test")
     parser.add_argument("--limit", type=int, help="first n images (smoke tests only)")
     parser.add_argument("--camera-iters", type=int, default=100)
@@ -85,7 +87,8 @@ def main():
     args = parser.parse_args()
 
     images = None if args.images == "none" else args.images
-    ehf = load_ehf(args.keypoints, images, args.source)
+    ehf = load_synthetic(args.synthetic) if args.synthetic else load_ehf(args.keypoints, images, args.source)
+    rotation = [0.0, 0.0, 0.0] if args.synthetic else None
     if images is None:
         ehf.height.fill_(1200.0), ehf.width.fill_(1600.0)
     if args.limit:
@@ -104,7 +107,7 @@ def main():
     out = Path(args.out).expanduser()
     out.mkdir(parents=True, exist_ok=True)
     record = {"name": args.name, "prior": args.prior, "model": args.model, "weights": weights,
-              "protocol": args.protocol, "source": args.source, "denoise_steps": args.denoise_steps, "settings": asdict(settings),
+              "protocol": args.protocol, "source": args.source, "synthetic": args.synthetic, "denoise_steps": args.denoise_steps, "settings": asdict(settings),
               "dflow": asdict(dflow_settings) if dflow else None, "ode_steps": args.ode_steps if dflow else None,
               "images": len(ehf), "seeds": {}}
     fits = {}
@@ -120,7 +123,7 @@ def main():
         entry = {"minutes": round(minutes, 2), "flipped": int(fitted["flipped"].sum()),
                  "reprojection": float(fitted["reprojection"].mean())}
         if ehf.vertices is not None:
-            m = metrics(body, fitted, ehf.vertices)
+            m = metrics(body, fitted, ehf.vertices, **({"rotation": rotation} if rotation else {}))
             entry["mean"] = {k: float(v.mean()) for k, v in m.items()}
             entry["per_image"] = {k: [round(float(x), 3) for x in v] for k, v in m.items()}
         record["seeds"][str(seed)] = entry

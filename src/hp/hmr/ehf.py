@@ -127,14 +127,15 @@ def procrustes(pred: torch.Tensor, gt: torch.Tensor) -> torch.Tensor:
     return scale[:, None, None] * a @ rot.transpose(1, 2) + mg
 
 
-def metrics(body: SMPLX, fitted: dict, gt_vertices: torch.Tensor) -> dict:
-    """Per image [N] (mm, %): pa_mpjpe, pa_mpvpe, pck50, mpjpe."""
+def metrics(body: SMPLX, fitted: dict, gt_vertices: torch.Tensor, rotation=EHF_ROTATION) -> dict:
+    """Per image [N] (mm, %): pa_mpjpe, pa_mpvpe, pck50, mpjpe; rotation: the rotation vector that turns the ground
+    truth into the camera frame (EHF's; zero for meshes already in it)."""
     device = body.device
     with torch.no_grad():
         n = len(gt_vertices)
         vertices, _, _ = body(fitted["root"].to(device), fitted["body_pose"].to(device), fitted["betas"].to(device),
                               torch.zeros(n, 3, device=device))
-        rot = roma.rotvec_to_rotmat(torch.tensor(EHF_ROTATION)).to(device)
+        rot = roma.rotvec_to_rotmat(torch.tensor(rotation, dtype=torch.float32)).to(device)
         gt = gt_vertices.to(device) @ rot.T
         joints, joints_gt = body.body_joints(vertices), body.body_joints(gt)
         aligned = procrustes(joints, joints_gt)
@@ -143,3 +144,13 @@ def metrics(body: SMPLX, fitted: dict, gt_vertices: torch.Tensor) -> dict:
         rel = (joints - joints[:, :1]) - (joints_gt - joints_gt[:, :1])
     return {"pa_mpjpe": joint_err.mean(-1).cpu() * 1000, "pa_mpvpe": vertex_err.mean(-1).cpu() * 1000,
             "pck50": (joint_err < 0.05).double().mean(-1).cpu() * 100, "mpjpe": rel.norm(dim=-1).mean(-1).cpu() * 1000}
+
+
+def load_synthetic(path) -> EHF:
+    """A synthetic validation set of scripts/make_hmr_valid.py as an EHF (ground truth already in the camera frame:
+    evaluate with metrics(..., rotation=[0, 0, 0]))."""
+    data = torch.load(Path(path).expanduser(), map_location="cpu", weights_only=True)
+    n = len(data["keypoints"])
+    return EHF(names=[f"s{i:03d}" for i in range(n)], keypoints=data["keypoints"].float(),
+               height=torch.full((n,), float(data["height"])), width=torch.full((n,), float(data["width"])),
+               vertices=data["vertices"].float())
