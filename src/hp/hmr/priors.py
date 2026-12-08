@@ -14,6 +14,10 @@ joints (std(t_D)^2 times the variance of a joint's coordinates in DPoser's norma
     E_p = w(t_D) sum_j d(x_j, x0_hat_j)^2 / var_j,
 d the geodesic distance, var_j the mean variance of joint j's three coordinates in DPoser's normalizer, which makes a
 pose error cost what it costs in DPoser's z-scored coordinates.
+
+For tuning, RSGMPrior also takes its own schedule and a scale of the energy: times = (t_hi, t_lo) in our time, linear
+over the K steps as DPoser's, and the weight w at the DPoser noise the same map gives back,
+sigma_D^2 = s(t) mean_j c_j / mean_j var_j, alpha_D = sqrt(1 - sigma_D); E_p is multiplied by `scale`.
 """
 import roma
 import torch
@@ -85,9 +89,10 @@ class DPoserPrior:
 
 
 class RSGMPrior:
-    def __init__(self, model: RSGM, dposer_std: torch.Tensor):
-        """dposer_std [63]: the std of the axis-angle coordinates in DPoser's normalizer (std_poses)."""
-        self.model = model
+    def __init__(self, model: RSGM, dposer_std: torch.Tensor, times: tuple = None, scale: float = 1.0):
+        """dposer_std [63]: the std of the axis-angle coordinates in DPoser's normalizer (std_poses); times
+        (t_hi, t_lo): our own schedule instead of DPoser's mapped one; scale: a factor of the energy."""
+        self.model, self.times, self.scale = model, times, scale
         self.joints = joints_of(model)
         var = torch.as_tensor(dposer_std, dtype=torch.float64).reshape(21, 3).pow(2).mean(-1)
         self.var = var[self.joints]
@@ -100,14 +105,24 @@ class RSGMPrior:
         s = std ** 2 * self.var.mean() / self.mean_c
         return self.model.t_of_s(s.reshape(1))
 
+    def schedule(self, step: int, total: int) -> tuple:
+        """(our time [1] float64, DPoser's alpha, DPoser's std) at step k of K."""
+        if self.times is None:
+            t_d = dposer_time(step, total)
+            alpha, std = subvp(torch.tensor(t_d, dtype=torch.float64))
+            return self.time(t_d), alpha, std
+        t_hi, t_lo = self.times
+        t = torch.tensor([dposer_time(step, total, t_hi, t_lo)], dtype=torch.float64)
+        std = (self.model.s(t)[0] * self.mean_c / self.var.mean()).sqrt()
+        return t, (1 - std).clamp_min(1e-12).sqrt(), std
+
     def energy(self, body: torch.Tensor, step: int, total: int) -> torch.Tensor:
         model, n = self.model, len(body)
-        t_d = dposer_time(step, total)
-        alpha, std = subvp(torch.tensor(t_d, dtype=torch.float64))
-        t64 = self.time(t_d).expand(n)
+        t, alpha, std = self.schedule(step, total)
+        t64 = t.expand(n)
         x = roma.rotvec_to_rotmat(body.reshape(n, 21, 3)[:, self.joints])
         noise = model.tangent_noise(model.joint_s(t64)).to(x.device, x.dtype)
         x0 = rsgm_denoise(model, exp_frame(x.detach(), noise), t64.to(x.device, x.dtype))
         angle2 = roma.rotmat_to_rotvec(x.transpose(-1, -2) @ x0).pow(2).sum(-1)
-        weight = float(0.5 * torch.sqrt(1 + (alpha / std) ** 2))
+        weight = self.scale * float(0.5 * torch.sqrt(1 + (alpha / std) ** 2))
         return weight * (angle2 / self.var.to(x.device, x.dtype)).sum(-1)
