@@ -1,0 +1,118 @@
+"""Mesh recovery on EHF (SMPL-X fitted to ViTPose keypoints) with a pose prior: one row, one setting, the authors'
+weights (docs/hmr_plan.md). EHF is the test: run a row once; nothing here is chosen on it.
+
+    python scripts/evaluate_hmr.py --name no_prior --prior none
+    python scripts/evaluate_hmr.py --name dposer_x --prior dposer --model ~/data/pretrained/dposer/dposer_x_body
+    python scripts/evaluate_hmr.py --name rsgm_1536_s10 --prior rsgm --model ~/data/experiments/rsgm_posedflow_s10/run_0001
+    python scripts/evaluate_hmr.py --name smoke --prior none --images none --limit 4 --camera-iters 5 --body-iters 5
+
+Writes <out>/<name>.json (settings, per seed the means and the per-image metrics) and <out>/<name>.pt (the fitted
+parameters per seed). --images none runs without the images and meshes (sizes 1600 x 1200, no metrics): a smoke test.
+"""
+import argparse
+import json
+import time
+from dataclasses import asdict
+from pathlib import Path
+
+import torch
+
+from hp.hmr.body import SMPLX
+from hp.hmr.ehf import initial, load_ehf, metrics
+from hp.hmr.fit import Fitter, FitSettings
+from hp.hmr.priors import DPoserPrior, NoPrior, RSGMPrior
+from hp.models.io import load_model
+
+KEYPOINTS = "~/data/ehf/posedflow_zip/data/ehf/EHF_keypoints/vitpose_keypoints/predictions"
+IMAGES = "~/data/ehf/EHF"
+MEAN_PARAMS = "~/data/ehf/dposer_data/smpl_mean_params.npz"
+BEND_POSE = "~/data/ehf/dposer_data/bend_pose.npz"
+DPOSER_NORMALIZER = "~/data/pretrained/dposer/github/data/body_data/body_normalizer/axis_normalize2.pt"
+
+
+def make_prior(kind: str, model_dir, device, denoise_steps: int = 1):
+    if kind == "none":
+        return NoPrior(), None
+    path = Path(model_dir).expanduser()
+    weights = "weights_ema" if (path / "weights_ema.pt").is_file() else "weights"
+    model = load_model(path, device=device, weights=weights)
+    if kind == "dposer":
+        return DPoserPrior(model, denoise_steps), weights
+    if kind == "rsgm":
+        std = torch.load(Path(DPOSER_NORMALIZER).expanduser(), map_location="cpu", weights_only=True)["std_poses"]
+        return RSGMPrior(model, std), weights
+    raise ValueError(f"prior must be none, dposer or rsgm, got {kind}.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--name", required=True)
+    parser.add_argument("--prior", choices=["none", "dposer", "rsgm"], required=True)
+    parser.add_argument("--model", help="model folder (model.json); runs use weights_ema.pt when it exists")
+    parser.add_argument("--denoise-steps", type=int, default=1,
+                        help="DPoser: 10 = the multi-step denoising of their first version (diagnostic)")
+    parser.add_argument("--protocol", choices=["theirs", "clean"], default="theirs")
+    parser.add_argument("--flip", choices=["batch", "image", "none"], help="default: batch (theirs), image (clean)")
+    parser.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
+    parser.add_argument("--keypoints", default=KEYPOINTS)
+    parser.add_argument("--source", choices=["vitpose", "openpose"], default="vitpose",
+                        help="ViTPose (PoseD-Flow's files, default) or the OpenPose detections of EHF")
+    parser.add_argument("--images", default=IMAGES, help="EHF folder (images, meshes); 'none' for a smoke test")
+    parser.add_argument("--limit", type=int, help="first n images (smoke tests only)")
+    parser.add_argument("--camera-iters", type=int, default=100)
+    parser.add_argument("--body-iters", type=int, default=100)
+    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--out", default="~/data/experiments/hmr")
+    args = parser.parse_args()
+
+    images = None if args.images == "none" else args.images
+    ehf = load_ehf(args.keypoints, images, args.source)
+    if images is None:
+        ehf.height.fill_(1200.0), ehf.width.fill_(1600.0)
+    if args.limit:
+        ehf = ehf.take(args.limit)
+    body = SMPLX(device=args.device)
+    prior, weights = make_prior(args.prior, args.model, args.device, args.denoise_steps)
+    flip = args.flip or ("batch" if args.protocol == "theirs" else "image")
+    settings = FitSettings(camera_iters=args.camera_iters, body_iters=args.body_iters, flip=flip)
+    start = initial(ehf, body, args.protocol, MEAN_PARAMS, BEND_POSE)
+    keypoints = ehf.keypoints.to(args.device)
+    fitter = Fitter(body, prior, settings)
+
+    out = Path(args.out).expanduser()
+    out.mkdir(parents=True, exist_ok=True)
+    record = {"name": args.name, "prior": args.prior, "model": args.model, "weights": weights,
+              "protocol": args.protocol, "source": args.source, "denoise_steps": args.denoise_steps, "settings": asdict(settings), "images": len(ehf), "seeds": {}}
+    fits = {}
+    for seed in args.seeds:
+        torch.manual_seed(seed)
+        tic = time.time()
+        fitted = fitter.fit(keypoints, start["root"], start["body_pose"], start["betas"], start["transl"],
+                            start["focal"], start["center"])
+        minutes = (time.time() - tic) / 60
+        fits[seed] = {k: v.cpu() for k, v in fitted.items()}
+        entry = {"minutes": round(minutes, 2), "flipped": int(fitted["flipped"].sum()),
+                 "reprojection": float(fitted["reprojection"].mean())}
+        if ehf.vertices is not None:
+            m = metrics(body, fitted, ehf.vertices)
+            entry["mean"] = {k: float(v.mean()) for k, v in m.items()}
+            entry["per_image"] = {k: [round(float(x), 3) for x in v] for k, v in m.items()}
+        record["seeds"][str(seed)] = entry
+        summary = entry.get("mean", {})
+        print(f"seed {seed}: " + ", ".join(f"{k} {v:.2f}" for k, v in summary.items())
+              + f" | reprojection {entry['reprojection']:.1f} | {minutes:.1f} min", flush=True)
+    means = [r["mean"] for r in record["seeds"].values() if "mean" in r]
+    if means:
+        record["over_seeds"] = {k: {"mean": float(torch.tensor([m[k] for m in means]).mean()),
+                                    "std": float(torch.tensor([m[k] for m in means]).std()) if len(means) > 1 else 0.0}
+                                for k in means[0]}
+        print("over seeds: " + ", ".join(f"{k} {v['mean']:.2f} +- {v['std']:.2f}"
+                                          for k, v in record["over_seeds"].items()))
+    record["names"] = ehf.names
+    (out / f"{args.name}.json").write_text(json.dumps(record, indent=1))
+    torch.save(fits, out / f"{args.name}.pt")
+    print("written", out / f"{args.name}.json")
+
+
+if __name__ == "__main__":
+    main()

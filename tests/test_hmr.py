@@ -1,0 +1,100 @@
+"""Mesh recovery (hp.hmr): keypoint conversion, camera, Procrustes, the time map of RSGMPrior, the flip, and a
+fit on synthetic keypoints (needs the SMPL-X model)."""
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import roma
+import torch
+
+from hp.hmr.body import vitpose_to_openpose
+from hp.hmr.camera import CROP_CAMERA, FIXED_BOX, box_center_scale, crop_to_full, focal_length, project
+from hp.hmr.ehf import procrustes
+from hp.hmr.fit import flip_root
+from hp.hmr.priors import RSGMPrior, dposer_time, subvp
+
+SMPLX_FILE = Path("~/data/body_models/smplx/SMPLX_NEUTRAL.npz").expanduser()
+MEAN_PARAMS = Path("~/data/ehf/dposer_data/smpl_mean_params.npz").expanduser()
+
+
+def test_vitpose_to_openpose():
+    kp = np.stack([np.arange(133.0), 10 * np.arange(133.0), np.linspace(0.1, 1.0, 133)], -1)
+    op = vitpose_to_openpose(kp)
+    np.testing.assert_allclose(op[0], kp[0])  # nose
+    np.testing.assert_allclose(op[2], kp[6])  # right shoulder
+    np.testing.assert_allclose(op[12], kp[11])  # left hip
+    np.testing.assert_allclose(op[19], kp[17])  # left big toe
+    np.testing.assert_allclose(op[24], kp[22])  # right heel
+    np.testing.assert_allclose(op[1, :2], (kp[5, :2] + kp[6, :2]) / 2)  # neck
+    assert op[8, 2] == pytest.approx(kp[11, 2] * kp[12, 2])  # MidHip: product of the confidences
+
+
+def test_fixed_box_camera_of_their_ehf_run():
+    h, w = torch.tensor([1200.0]), torch.tensor([1600.0])
+    f = focal_length(h, w)
+    center, scale = box_center_scale(FIXED_BOX)
+    t = crop_to_full(torch.tensor([CROP_CAMERA]), center[None], torch.tensor([scale]), h, w, f)
+    np.testing.assert_allclose(t[0].numpy(), [-0.1837, 0.0918, 3.6731], atol=1e-3)
+
+
+def test_project_centre():
+    p = torch.tensor([[[0.0, 0.0, 2.0], [1.0, -1.0, 4.0]]])
+    px = project(p, torch.tensor([100.0]), torch.tensor([[50.0, 60.0]]))
+    np.testing.assert_allclose(px[0].numpy(), [[50.0, 60.0], [75.0, 35.0]])
+
+
+def test_procrustes_removes_a_similarity():
+    torch.manual_seed(0)
+    gt = torch.randn(3, 22, 3, dtype=torch.float64)
+    rot = roma.random_rotmat(3, dtype=torch.float64)
+    pred = 0.7 * gt @ rot.transpose(1, 2) + torch.randn(3, 1, 3, dtype=torch.float64)
+    np.testing.assert_allclose(procrustes(pred, gt).numpy(), gt.numpy(), atol=1e-9)
+
+
+def test_flip_root_twice_is_identity():
+    root = torch.tensor([[0.3, -1.2, 2.0]])
+    np.testing.assert_allclose(roma.rotvec_to_rotmat(flip_root(flip_root(root))).numpy(),
+                               roma.rotvec_to_rotmat(root).numpy(), atol=1e-5)
+
+
+def test_dposer_time_runs_from_t_max_to_t_min():
+    assert dposer_time(0, 500) == pytest.approx(0.12 - 0.04 / 500)
+    assert dposer_time(499, 500) == pytest.approx(0.08)
+
+
+def test_rsgm_time_matches_dposer_noise():
+    std = torch.full((63,), 0.2)
+    model = SimpleNamespace(num_joints=21, joint_scale=None, t_of_s=lambda s: s)  # t = s for the test
+    prior = RSGMPrior(model, std)
+    s = prior.time(0.1)
+    expected = subvp(torch.tensor(0.1, dtype=torch.float64))[1] ** 2 * 0.04
+    assert float(s) == pytest.approx(float(expected))
+
+
+@pytest.mark.skipif(not (SMPLX_FILE.is_file() and MEAN_PARAMS.is_file()), reason="SMPL-X or the mean pose is missing")
+def test_fit_reduces_the_reprojection_of_synthetic_keypoints():
+    from hp.hmr.body import SMPLX, mean_pose_and_shape
+    from hp.hmr.fit import Fitter, FitSettings
+    from hp.hmr.priors import NoPrior
+
+    torch.manual_seed(0)
+    body = SMPLX()
+    pose, shape = mean_pose_and_shape(MEAN_PARAMS)
+    n = 2
+    root, body_pose = pose[:3].expand(n, -1).clone(), pose[3:].expand(n, -1).clone()
+    betas = shape.expand(n, -1).clone()
+    true_pose = body_pose + 0.15 * torch.randn_like(body_pose)
+    transl = torch.tensor([[0.0, 0.2, 4.0]]).expand(n, -1)
+    focal, center = torch.full((n,), 2000.0), torch.tensor([[800.0, 600.0]]).expand(n, -1)
+    with torch.no_grad():
+        _, _, joints = body(root, true_pose, betas, transl)
+    keypoints = torch.cat([project(joints, focal, center), torch.ones(n, 25, 1)], -1)
+    fitter = Fitter(body, NoPrior(), FitSettings(camera_iters=30, body_iters=20, flip="none"))
+    with torch.no_grad():
+        _, _, start_joints = body(root, body_pose, betas, torch.zeros(n, 3))
+        conf = keypoints[..., 2].clone()
+        conf[:, [1, 9, 12]] = 0
+        before = fitter.reprojection(start_joints, transl, keypoints[..., :2], conf, focal, center)
+    fitted = fitter.fit(keypoints, root, body_pose, betas, transl + torch.tensor([0.05, -0.05, 0.3]), focal, center)
+    assert (fitted["reprojection"] < 0.2 * before).all()
