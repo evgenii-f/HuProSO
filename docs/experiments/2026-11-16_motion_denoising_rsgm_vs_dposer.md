@@ -487,6 +487,28 @@ gains need a change of the method or of the model.
 
   Stronger guidance and a stiffer temporal term make it worse; the best setting is 7.6 mm behind SDS at 100 mm and
   costs 2-4 times as much. A single sample is 3-4 mm worse than the mean of 8. Closed as negative.
+
+  A second try (2026-12-08, `explore/evaluation/denoising_weights/prox_probe.py`, the same 100 chunks, workstation2,
+  commit b914dff) added what the first lacked: a proximal data step at every sampler step (DiffPIR-like: 50 Adam
+  steps on |FK(x) − y|² / 2σ² + a velocity term + d(x, x̂0)² / 2λs(t), then re-noising), a small start t0 from the
+  SDS result with tuned weights, and the filter on x̂0 inside the loop. 20 steps from t0 to 0.001, K = 1. MPJPE /
+  MPVPE, mm:
+
+  | setting | 40 mm | 100 mm |
+  |---|---|---|
+  | SDS tuned weights (the start) | **15.43** / **30.46** | **27.56** / **47.13** |
+  | t0 0.005 | 16.45 / 31.86 | 28.50 / 49.29 |
+  | t0 0.01 | 16.91 / 32.50 | 30.56 / 51.98 |
+  | t0 0.02 | 17.15 / 33.12 | 33.21 / 54.96 |
+  | t0 0.01, λ 0.1 (+ filter 2) | 19.61 / 35.96 (19.11) | 30.64 / 52.46 (29.91) |
+  | t0 0.01, filter inside the loop | 18.15 / 33.23 | 31.60 / 52.71 |
+
+  Every setting is worse than the SDS result it starts from, and the more of the reverse pass (larger t0), the
+  worse. The data step alone reproduces SDS (checked on 4 chunks with t0 0.001 and one step), so the loss is the
+  per-frame reverse pass itself: its one-step denoising moves each frame towards typical poses, and the data step
+  anchored to it does not undo that. SDS uses the prior only as a weak regulariser in a narrow window, which is why
+  it wins. The rule written before the run (no setting 0.3 mm better than SDS at 100 mm) closes the reverse process
+  for denoising.
 - **The noise-expert cascade kx123** (s10 above t = 0.06, experts fine-tuned from s10 below; branch
   `experimental/noise-expert`, `~/data/experiments/noise_expert/band/kx123`), at the "ours" settings of s10, test:
   17.74 / 30.98 and 28.54 / 41.23 mm against s10's 17.71 / 31.19 and 28.57 / 41.37 mm. Paired: MPJPE +0.03
@@ -578,9 +600,9 @@ gains need a change of the method or of the model.
     `rsgm_rdw_window_{40,100}mm.{db,json}` (Mac; also on the server that ran them); the confirmation on 200 chunks in
     `~/data/experiments/denoising/window_confirm/confirm.json`.
   - Scripts: `explore/evaluation/denoising_weights/diagnostic.py` (out `denoising/weights_diagnostic/`),
-    `smooth_edge.py` (`denoising/smooth_edge/`), `reverse_probe.py` (`denoising/reverse_probe{,2}/`),
+    `smooth_edge.py` (`denoising/smooth_edge/`), `reverse_probe.py` (`denoising/reverse_probe{,2}/`), `prox_probe.py` (`denoising/prox_probe/`),
     `confirm_top.py` (`denoising/window_confirm/`), `test_compare.py` (the test tables of the section).
   - Test rows: `~/data/experiments/denoising/tuned_weights_test/<row>/test_{40,100}mm.pt`; s10 "ours" and kx123:
     `~/data/experiments/noise_expert/denoising_ws2/`.
   - Logs (Mac, `~/data/experiments/denoising/`): `weights_gpu1.log`, `weights_100mm.log`,
-    `dposer_weights_chain.log`, `tuned_weights_test.log`, `reverse_probe2.log`, `window_chain.log`.
+    `dposer_weights_chain.log`, `tuned_weights_test.log`, `reverse_probe2.log`, `window_chain.log`, `prox_probe.log`.
