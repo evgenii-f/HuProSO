@@ -30,6 +30,20 @@ def test_vitpose_to_openpose():
     assert op[8, 2] == pytest.approx(kp[11, 2] * kp[12, 2])  # MidHip: product of the confidences
 
 
+def test_3dpw_coco18_to_body25():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("make3dpw", Path(__file__).parents[1] / "scripts" / "make_hmr_valid_3dpw.py")
+    make3dpw = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(make3dpw)
+    coco = np.stack([np.arange(18.0), 10 * np.arange(18.0), np.linspace(0.1, 1.0, 18)], -1)
+    op = make3dpw.to_body25(coco)
+    np.testing.assert_allclose(op[:8], coco[:8])  # nose, neck, arms
+    np.testing.assert_allclose(op[9:19], coco[8:18])  # hips, legs, eyes, ears
+    np.testing.assert_allclose(op[8, :2], (coco[8, :2] + coco[11, :2]) / 2)  # MidHip
+    assert op[8, 2] == pytest.approx(coco[8, 2] * coco[11, 2])
+    assert (op[19:, 2] == 0).all()  # no feet
+
+
 def test_fixed_box_camera_of_their_ehf_run():
     h, w = torch.tensor([1200.0]), torch.tensor([1600.0])
     f = focal_length(h, w)

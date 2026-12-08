@@ -1,5 +1,5 @@
-"""Optuna study of the SDS settings of an RSGM prior for mesh recovery, on the synthetic validation set
-(scripts/make_hmr_valid.py), never on EHF. DPoser's procedure (two stages, 5 x 100 body steps) with four settings
+"""Optuna study of the SDS settings of an RSGM prior for mesh recovery, on a validation set (--valid: synthetic,
+scripts/make_hmr_valid.py, or 3DPW, scripts/make_hmr_valid_3dpw.py), never on EHF. DPoser's procedure (two stages, 5 x 100 body steps) with four settings
 searched:
 
     t_hi   our time at the first body step, log-uniform 0.005 ... 0.1    (DPoser's map: 0.0194)
@@ -30,7 +30,7 @@ import optuna
 import torch
 
 from hp.hmr.body import SMPLX
-from hp.hmr.ehf import initial, load_synthetic, metrics
+from hp.hmr.ehf import initial, load_valid, score
 from hp.hmr.fit import Fitter, FitSettings
 from hp.hmr.priors import RSGMPrior
 from hp.models.io import load_model
@@ -63,7 +63,7 @@ def summary(name: str):
     print("trial  pa_mpjpe  pa_mpvpe  pck50   mpjpe   t_hi     ratio  scale   lr")
     for t in done[:10] + [t for t in done if t.number == 0 and t not in done[:10]]:
         a, p = t.user_attrs, t.params
-        print(f"{t.number:5d}  {t.value:8.2f}  {a['pa_mpvpe']:8.2f}  {a['pck50']:5.2f}  {a['mpjpe']:6.2f}  "
+        print(f"{t.number:5d}  {t.value:8.2f}  {a.get('pa_mpvpe', float('nan')):8.2f}  {a['pck50']:5.2f}  {a['mpjpe']:6.2f}  "
               f"{p['t_hi']:.4f}  {p['ratio']:.3f}  {p['scale']:6.3f}  {p['lr']:.4f}")
     c = chosen(study)
     print(f"chosen by the rule: trial {c.number}, {c.value:.2f} mm, {c.params}")
@@ -86,7 +86,7 @@ def main():
     if args.summary:
         return summary(args.study)
 
-    data = load_synthetic(args.valid)
+    data = load_valid(args.valid)
     body = SMPLX(device=args.device)
     path = Path(args.model).expanduser()
     weights = "weights_ema" if (path / "weights_ema.pt").is_file() else "weights"
@@ -94,7 +94,7 @@ def main():
     std = torch.load(Path(DPOSER_NORMALIZER).expanduser(), map_location="cpu", weights_only=True)["std_poses"]
     default = RSGMPrior(model, std)
     t_hi0, t_lo0 = float(default.time(0.12)), float(default.time(0.08))
-    start = initial(data, body, "theirs", MEAN_PARAMS, BEND_POSE)
+    start = initial(data, body, "theirs", MEAN_PARAMS, None if data.boxes is not None else BEND_POSE)
     keypoints = data.keypoints.to(args.device)
 
     def objective(trial: optuna.Trial) -> float:
@@ -108,11 +108,11 @@ def main():
         tic = time.time()
         fitted = fitter.fit(keypoints, start["root"], start["body_pose"], start["betas"], start["transl"],
                             start["focal"], start["center"])
-        m = {k: float(v.mean()) for k, v in metrics(body, fitted, data.vertices, rotation=[0.0, 0.0, 0.0]).items()}
+        m = {k: float(v.mean()) for k, v in score(body, fitted, data, rotation=[0.0, 0.0, 0.0]).items()}
         for k, v in m.items():
             trial.set_user_attr(k, v)
         trial.set_user_attr("minutes", round((time.time() - tic) / 60, 2))
-        print(f"trial {trial.number}: pa_mpjpe {m['pa_mpjpe']:.2f} pa_mpvpe {m['pa_mpvpe']:.2f} "
+        print(f"trial {trial.number}: pa_mpjpe {m['pa_mpjpe']:.2f} pck50 {m['pck50']:.2f} "
               f"| t_hi {t_hi:.4f} ratio {ratio:.3f} scale {scale:.3f} lr {lr:.4f}", flush=True)
         return m["pa_mpjpe"]
 

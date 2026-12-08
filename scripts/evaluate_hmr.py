@@ -15,8 +15,8 @@ shape priors and the running cost. --body-iters sets its 400 steps, --ode-steps 
 (hp.models.dflow.ScorePrior: 100 geodesic Euler steps from t = 1 to eps, uniform noise), the toes fitted freely.
 
 Writes <out>/<name>.json (settings, per seed the means and the per-image metrics) and <out>/<name>.pt (the fitted
-parameters per seed). --synthetic <file.pt> evaluates on a synthetic validation set (scripts/make_hmr_valid.py)
-instead of EHF. --images none runs without the images and meshes (sizes 1600 x 1200, no metrics): a smoke test.
+parameters per seed). --valid <file.pt> (alias --synthetic) evaluates on a validation set instead of EHF: synthetic
+(scripts/make_hmr_valid.py) or 3DPW (scripts/make_hmr_valid_3dpw.py: per-image boxes, no bend rule, joint metrics). --images none runs without the images and meshes (sizes 1600 x 1200, no metrics): a smoke test.
 """
 import argparse
 import json
@@ -27,7 +27,7 @@ from pathlib import Path
 import torch
 
 from hp.hmr.body import SMPLX
-from hp.hmr.ehf import initial, load_ehf, load_synthetic, metrics
+from hp.hmr.ehf import initial, load_ehf, load_valid, score
 from hp.hmr.fit import DFlowFitter, DFlowSettings, Fitter, FitSettings
 from hp.hmr.priors import DPoserPrior, NoPrior, RSGMPrior
 from hp.models.dflow import FlowPrior, ScorePrior
@@ -77,7 +77,8 @@ def main():
     parser.add_argument("--keypoints", default=KEYPOINTS)
     parser.add_argument("--source", choices=["vitpose", "openpose"], default="vitpose",
                         help="ViTPose (PoseD-Flow's files, default) or the OpenPose detections of EHF")
-    parser.add_argument("--synthetic", help="a synthetic validation set (scripts/make_hmr_valid.py) instead of EHF")
+    parser.add_argument("--valid", "--synthetic", dest="valid",
+                        help="a validation set (synthetic or 3DPW) instead of EHF")
     parser.add_argument("--images", default=IMAGES, help="EHF folder (images, meshes); 'none' for a smoke test")
     parser.add_argument("--limit", type=int, help="first n images (smoke tests only)")
     parser.add_argument("--camera-iters", type=int, default=100)
@@ -92,8 +93,8 @@ def main():
     args = parser.parse_args()
 
     images = None if args.images == "none" else args.images
-    ehf = load_synthetic(args.synthetic) if args.synthetic else load_ehf(args.keypoints, images, args.source)
-    rotation = [0.0, 0.0, 0.0] if args.synthetic else None
+    ehf = load_valid(args.valid) if args.valid else load_ehf(args.keypoints, images, args.source)
+    rotation = [0.0, 0.0, 0.0] if args.valid else None
     if images is None:
         ehf.height.fill_(1200.0), ehf.width.fill_(1600.0)
     if args.limit:
@@ -106,14 +107,14 @@ def main():
     settings = FitSettings(lr=args.lr or (0.1 if dflow else 1e-2), camera_iters=args.camera_iters,
                            body_iters=args.body_iters or 100, flip=flip)
     dflow_settings = DFlowSettings(iters=args.body_iters or 400) if dflow else None
-    start = initial(ehf, body, args.protocol, MEAN_PARAMS, BEND_POSE)
+    start = initial(ehf, body, args.protocol, MEAN_PARAMS, None if ehf.boxes is not None else BEND_POSE)
     keypoints = ehf.keypoints.to(args.device)
     fitter = Fitter(body, prior, settings)
 
     out = Path(args.out).expanduser()
     out.mkdir(parents=True, exist_ok=True)
     record = {"name": args.name, "prior": args.prior, "model": args.model, "weights": weights,
-              "protocol": args.protocol, "source": args.source, "synthetic": args.synthetic, "times": args.times, "scale": args.scale, "denoise_steps": args.denoise_steps, "settings": asdict(settings),
+              "protocol": args.protocol, "source": args.source, "synthetic": args.valid, "times": args.times, "scale": args.scale, "denoise_steps": args.denoise_steps, "settings": asdict(settings),
               "dflow": asdict(dflow_settings) if dflow else None, "ode_steps": args.ode_steps if dflow else None,
               "images": len(ehf), "seeds": {}}
     fits = {}
@@ -128,8 +129,8 @@ def main():
         fits[seed] = {k: v.cpu() for k, v in fitted.items()}
         entry = {"minutes": round(minutes, 2), "flipped": int(fitted["flipped"].sum()),
                  "reprojection": float(fitted["reprojection"].mean())}
-        if ehf.vertices is not None:
-            m = metrics(body, fitted, ehf.vertices, **({"rotation": rotation} if rotation else {}))
+        if ehf.vertices is not None or ehf.joints is not None:
+            m = score(body, fitted, ehf, **({"rotation": rotation} if rotation else {}))
             entry["mean"] = {k: float(v.mean()) for k, v in m.items()}
             entry["per_image"] = {k: [round(float(x), 3) for x in v] for k, v in m.items()}
         record["seeds"][str(seed)] = entry
