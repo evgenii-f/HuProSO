@@ -23,6 +23,9 @@ import torch
 
 from hp.hmr.body import IGNORED, L_SHOULDER, R_SHOULDER, SMPLX, TORSO
 from hp.hmr.camera import project
+from hp.models.dflow import SO3Adam
+from hp.models.posedflow import KEEP, projx
+from hp.models.rsgm import exp_frame
 
 ANGLE_COORDS = [52, 55, 9, 12]  # body-pose coordinates of their angle prior: elbows about y, knees about x
 ANGLE_SIGNS = [1.0, -1.0, -1.0, -1.0]
@@ -133,3 +136,74 @@ class Fitter:
             reprojection = self.reprojection(joints, transl, k2d, conf, focal, center)
         return {"root": root.detach(), "body_pose": body_pose.detach(), "betas": betas.detach(),
                 "transl": transl.detach(), "reprojection": reprojection}
+
+
+@dataclass
+class DFlowSettings:
+    """The body stage of PoseD-Flow's HMR (their experiment/smplify.py, SMPLify.optimize_body): one stage of `iters`
+    steps, weights not squared."""
+    iters: int = 400
+    angle_weight: float = 50.0
+    shape_weight: float = 50.0
+    running_weight: float = 50.0
+
+
+class DFlowFitter(Fitter):
+    """SMPLify with D-Flow as PoseD-Flow runs it on EHF. Stage 1 is Fitter's (theirs is the same code, with lr 0.1).
+    Stage 2, the camera frozen: the latent x_0 of the flow (start projx(sqrt(w) F(y_0) + sqrt(1 - w) noise), y_0 the
+    initial body pose, w = prior.guess_weight, theirs 3/4), the root orientation and the shape, for `iters` steps:
+        mean over the batch of  sum_j c_j^2 sum_xy gmof(proj(J_j) - k_j, sigma)
+                                + angle_w E_a(x_1) + shape_w |beta|^2 + running_w mean_t sum_joints (3 - tr x_t)
+    with x_1 = F(x_0) the end of the ODE (the gradients through all its steps); their RiemannianAdam (SO3Adam) on x_0
+    and Adam on root and shape, both with lr. As theirs, the body pose returned is the x_1 of the last forward pass
+    (before the last step), the root and the shape those after it. The prior noise is drawn after
+    torch.manual_seed(seed) (theirs: the index of the batch of 16).
+
+    A prior of our 19 joints (ScorePrior of RSGM) leaves out the toes (SMPL joints 10, 11): they are free axis-angle
+    parameters with the root and the shape (Adam, lr), fitted by the keypoints alone, as in the SDS rows."""
+
+    def __init__(self, body: SMPLX, prior, settings: FitSettings = FitSettings(lr=0.1),
+                 dflow: DFlowSettings = DFlowSettings(), seed: int = 0):
+        super().__init__(body, prior, settings)
+        self.dflow, self.seed = dflow, seed
+
+    def _body_stage(self, k2d, conf, root, body_pose, betas, transl, focal, center) -> dict:
+        s, d, prior = self.settings, self.dflow, self.prior
+        dtype = prior.model.dtype
+        root = root.detach().clone().requires_grad_(True)
+        betas = betas.detach().clone().requires_grad_(True)
+        own = list(range(21)) if prior.joints == 21 else list(KEEP)  # the joints of the prior
+        rest = [j for j in range(21) if j not in own]  # the toes for a 19-joint prior
+        start = body_pose.detach().reshape(-1, 21, 3)
+        free = start[:, rest].clone().requires_grad_(True)
+        y0 = roma.rotvec_to_rotmat(start[:, own]).to(dtype)
+        torch.manual_seed(self.seed)
+        noise = prior.noise(len(y0))
+        w = prior.guess_weight
+        x = projx(w ** 0.5 * prior.guess(y0) + (1 - w) ** 0.5 * noise)
+        pose_optimizer = SO3Adam(x, s.lr)
+        optimizer = torch.optim.Adam([betas, root] + ([free] if rest else []), lr=s.lr, betas=(0.9, 0.999))
+        zero = torch.zeros_like(transl)
+        with torch.enable_grad():
+            for _ in range(d.iters):
+                delta = torch.zeros(*x.shape[:2], 3, device=x.device, dtype=x.dtype).requires_grad_(True)
+                x1, running = prior.generate(exp_frame(x, delta))
+                pose = torch.zeros_like(start)
+                pose[:, own] = roma.rotmat_to_rotvec(x1).to(root.dtype)
+                pose[:, rest] = free
+                pose = pose.reshape(len(x1), -1)
+                _, _, joints = self.body(root, pose, betas, zero)
+                data = self.reprojection(joints, transl, k2d, conf, focal, center).mean()
+                loss = (data + d.angle_weight * angle_prior(pose).mean()
+                        + d.shape_weight * betas.pow(2).sum(-1).mean() + d.running_weight * running)
+                optimizer.zero_grad()
+                loss.backward()
+                optimizer.step()
+                x = pose_optimizer.step(x, delta.grad)
+        body_pose = pose.detach()
+        with torch.no_grad():
+            _, _, joints = self.body(root, body_pose, betas, zero)
+            reprojection = self.reprojection(joints, transl, k2d, conf, focal, center)
+        return {"root": root.detach(), "body_pose": body_pose, "betas": betas.detach(), "transl": transl.detach(),
+                "reprojection": reprojection}
+

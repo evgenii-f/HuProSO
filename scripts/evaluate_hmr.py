@@ -4,7 +4,15 @@ weights (docs/hmr_plan.md). EHF is the test: run a row once; nothing here is cho
     python scripts/evaluate_hmr.py --name no_prior --prior none
     python scripts/evaluate_hmr.py --name dposer_x --prior dposer --model ~/data/pretrained/dposer/dposer_x_body
     python scripts/evaluate_hmr.py --name rsgm_1536_s10 --prior rsgm --model ~/data/experiments/rsgm_posedflow_s10/run_0001
+    python scripts/evaluate_hmr.py --name posedflow --prior posedflow
     python scripts/evaluate_hmr.py --name smoke --prior none --images none --limit 4 --camera-iters 5 --body-iters 5
+
+--prior posedflow is PoseD-Flow's own method with their settings (human_mesh_recovery.py, experiment/smplify.py): their
+checkpoint (EMA weights, as their vecfield.eval()), lr 0.1 in both stages, one body stage of 400 D-Flow steps through
+100 Euler steps of the flow, the start sqrt(3/4) F(y_0) + sqrt(1/4) noise, weights 50 (not squared) on the angle and
+shape priors and the running cost. --body-iters sets its 400 steps, --ode-steps its 100.
+--prior rsgm-dflow runs an RSGM model (--model) in exactly that procedure: D-Flow through its probability flow ODE
+(hp.models.dflow.ScorePrior: 100 geodesic Euler steps from t = 1 to eps, uniform noise), the toes fitted freely.
 
 Writes <out>/<name>.json (settings, per seed the means and the per-image metrics) and <out>/<name>.pt (the fitted
 parameters per seed). --images none runs without the images and meshes (sizes 1600 x 1200, no metrics): a smoke test.
@@ -19,8 +27,10 @@ import torch
 
 from hp.hmr.body import SMPLX
 from hp.hmr.ehf import initial, load_ehf, metrics
-from hp.hmr.fit import Fitter, FitSettings
+from hp.hmr.fit import DFlowFitter, DFlowSettings, Fitter, FitSettings
 from hp.hmr.priors import DPoserPrior, NoPrior, RSGMPrior
+from hp.models.dflow import FlowPrior, ScorePrior
+from hp.models.posedflow import PoseDFlowPretrained
 from hp.models.io import load_model
 
 KEYPOINTS = "~/data/ehf/posedflow_zip/data/ehf/EHF_keypoints/vitpose_keypoints/predictions"
@@ -28,11 +38,19 @@ IMAGES = "~/data/ehf/EHF"
 MEAN_PARAMS = "~/data/ehf/dposer_data/smpl_mean_params.npz"
 BEND_POSE = "~/data/ehf/dposer_data/bend_pose.npz"
 DPOSER_NORMALIZER = "~/data/pretrained/dposer/github/data/body_data/body_normalizer/axis_normalize2.pt"
+POSEDFLOW = "~/data/posedflow_ckpt/checkpoints/epoch-009_step-0_loss-0.0000.ckpt"
 
 
-def make_prior(kind: str, model_dir, device, denoise_steps: int = 1):
+def make_prior(kind: str, model_dir, device, denoise_steps: int = 1, ode_steps: int = 100):
     if kind == "none":
         return NoPrior(), None
+    if kind == "posedflow":
+        model = PoseDFlowPretrained(model_dir or POSEDFLOW, weights="ema").to(device)
+        return FlowPrior(model, ode_steps, guess_weight=0.75), "ema"
+    if kind == "rsgm-dflow":
+        path = Path(model_dir).expanduser()
+        weights = "weights_ema" if (path / "weights_ema.pt").is_file() else "weights"
+        return ScorePrior(load_model(path, device=device, weights=weights), ode_steps, guess_weight=0.75), weights
     path = Path(model_dir).expanduser()
     weights = "weights_ema" if (path / "weights_ema.pt").is_file() else "weights"
     model = load_model(path, device=device, weights=weights)
@@ -47,7 +65,7 @@ def make_prior(kind: str, model_dir, device, denoise_steps: int = 1):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--name", required=True)
-    parser.add_argument("--prior", choices=["none", "dposer", "rsgm"], required=True)
+    parser.add_argument("--prior", choices=["none", "dposer", "rsgm", "posedflow", "rsgm-dflow"], required=True)
     parser.add_argument("--model", help="model folder (model.json); runs use weights_ema.pt when it exists")
     parser.add_argument("--denoise-steps", type=int, default=1,
                         help="DPoser: 10 = the multi-step denoising of their first version (diagnostic)")
@@ -60,7 +78,8 @@ def main():
     parser.add_argument("--images", default=IMAGES, help="EHF folder (images, meshes); 'none' for a smoke test")
     parser.add_argument("--limit", type=int, help="first n images (smoke tests only)")
     parser.add_argument("--camera-iters", type=int, default=100)
-    parser.add_argument("--body-iters", type=int, default=100)
+    parser.add_argument("--body-iters", type=int, help="default: 100 per stage (SDS), 400 (posedflow)")
+    parser.add_argument("--ode-steps", type=int, default=100, help="posedflow: Euler steps of the flow")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--out", default="~/data/experiments/hmr")
     args = parser.parse_args()
@@ -72,9 +91,12 @@ def main():
     if args.limit:
         ehf = ehf.take(args.limit)
     body = SMPLX(device=args.device)
-    prior, weights = make_prior(args.prior, args.model, args.device, args.denoise_steps)
+    prior, weights = make_prior(args.prior, args.model, args.device, args.denoise_steps, args.ode_steps)
     flip = args.flip or ("batch" if args.protocol == "theirs" else "image")
-    settings = FitSettings(camera_iters=args.camera_iters, body_iters=args.body_iters, flip=flip)
+    dflow = args.prior in ("posedflow", "rsgm-dflow")
+    settings = FitSettings(lr=0.1 if dflow else 1e-2, camera_iters=args.camera_iters,
+                           body_iters=args.body_iters or 100, flip=flip)
+    dflow_settings = DFlowSettings(iters=args.body_iters or 400) if dflow else None
     start = initial(ehf, body, args.protocol, MEAN_PARAMS, BEND_POSE)
     keypoints = ehf.keypoints.to(args.device)
     fitter = Fitter(body, prior, settings)
@@ -82,10 +104,14 @@ def main():
     out = Path(args.out).expanduser()
     out.mkdir(parents=True, exist_ok=True)
     record = {"name": args.name, "prior": args.prior, "model": args.model, "weights": weights,
-              "protocol": args.protocol, "source": args.source, "denoise_steps": args.denoise_steps, "settings": asdict(settings), "images": len(ehf), "seeds": {}}
+              "protocol": args.protocol, "source": args.source, "denoise_steps": args.denoise_steps, "settings": asdict(settings),
+              "dflow": asdict(dflow_settings) if dflow else None, "ode_steps": args.ode_steps if dflow else None,
+              "images": len(ehf), "seeds": {}}
     fits = {}
     for seed in args.seeds:
         torch.manual_seed(seed)
+        if dflow:
+            fitter = DFlowFitter(body, prior, settings, dflow_settings, seed)
         tic = time.time()
         fitted = fitter.fit(keypoints, start["root"], start["body_pose"], start["betas"], start["transl"],
                             start["focal"], start["center"])
