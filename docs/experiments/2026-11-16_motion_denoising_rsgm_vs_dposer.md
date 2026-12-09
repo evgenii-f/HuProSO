@@ -14,6 +14,10 @@ using the prior works for it: their D-Flow or DPoser's optimization (score disti
   without it the tuned settings are worse than before (validation). Guided reverse sampling instead of SDS and the noise-expert
   cascade kx123 bring nothing (negative), and tuning the noise window again with the weights gains at most
   0.04 mm (negative). See the section "2026-12-06".
+- **2026-12-09: the 0.71 mm at 100 mm is probably in part DPoser's filter: not a claim.** DPoser's study chose too
+  narrow a filter at 100 mm. With the filter that validation picks for each prior, the validation lead of RSGM there
+  falls from 1.14 to 0.38 mm of MPJPE [0.25, 0.52]; the test was not run again. Robust and adaptive filters bring
+  nothing beyond the width of the Gaussian, except 0.09 mm for DPoser at 100 mm. See "Other filters over the frames".
 - **Tuned alike, RSGM matches DPoser in MPJPE with half the steps, and beats it at the same steps.** DPoser was
   tuned afterwards by the same procedure as RSGM (section "2026-11-20: DPoser tuned the same way") and chose about
   twice RSGM's steps (399 against 201 at 40 mm, 801 against 399 at 100 mm). Against it, "ours" (RSGM 1536x6 c10 with
@@ -463,6 +467,56 @@ move to a lower, wider window (t_max 0.025-0.036 instead of 0.051) with a larger
 surface is flat. Every leader keeps the filter at sigma 2. The settings of SDS for this model are exhausted; further
 gains need a change of the method or of the model.
 
+### Other filters over the frames (2026-12-09, validation)
+
+Most of the gain of this phase needs the filter, and before the filter the errors are heavy-tailed. Does a nonlinear
+or adaptive filter do better than the Gaussian? `explore/evaluation/denoising_weights/robust_filter.py` applies 31
+filters to the same unfiltered predictions of the best trials (200 validation chunks, nothing optimized again), all on
+the axis-angle vectors with a window of at most ±3 frames: the Gaussian (sigma 1-3), a running median or a Hampel
+outlier filter followed by the Gaussian, the Gaussian re-weighted by Huber weights, and a Gaussian whose width
+generalized cross-validation (GCV) picks per chunk or per joint. The rule, in the script before the run: the best filter replaces the
+study's Gaussian only if it gains more than 0.3 mm of MPJPE. Best of each family, MPJPE / MPVPE, mm:
+
+| filter | RSGM 40 mm | RSGM 100 mm | DPoser 40 mm | DPoser 100 mm |
+|---|---|---|---|---|
+| the study's Gaussian (RSGM sigma 2, DPoser 1.5) | 15.49 / 31.19 | 27.67 / 48.17 | 15.71 / 33.27 | 28.81 / 50.46 |
+| Gaussian, best sigma | 15.49 / 31.19 (2) | 27.54 / 48.21 (3) | 15.71 / 33.42 (2) | 28.14 / 50.31 (3) |
+| Huber | 15.49 / 31.19 | 27.54 / 48.21 | 15.71 / 33.42 | **28.05** / 50.21 |
+| Hampel + Gaussian | 15.64 / 31.37 | 27.75 / 48.37 | 15.88 / 33.66 | 28.33 / 50.35 |
+| median + Gaussian | 17.03 / 32.75 | 28.05 / 48.59 | 16.72 / 34.28 | 28.67 / 50.62 |
+| GCV per chunk | 15.59 / 31.25 | 27.86 / 48.31 | 15.84 / 33.49 | 28.35 / 50.39 |
+
+- **The nonlinear filters do not help.** Median, Hampel and GCV are worse than the best Gaussian everywhere. Huber
+  equals it, except for DPoser at 100 mm, where it gains 0.09 mm.
+- **DPoser was under-filtered at 100 mm.** Its study chose sigma 1.5, although at the same weights sigma 2, also in the
+  study's grid, is 0.51 mm better and sigma 3, outside it, 0.67 mm. By the rule DPoser gets Huber (c 1.5, sigma 3,
+  −0.76 mm) at 100 mm; RSGM keeps sigma 2 (−0.13 mm is below the threshold), and nothing changes at 40 mm.
+
+RSGM − DPoser on validation at 100 mm (paired, mean, 95% bootstrap interval, share of chunks where RSGM is better):
+
+| filters | MPJPE | MPVPE |
+|---|---|---|
+| of the studies | −1.14 [−1.33, −0.95], 80% | −2.30 [−2.95, −1.66], 71% |
+| by the rule above | −0.38 [−0.52, −0.25], 66% | −2.05 [−2.66, −1.45], 68% |
+
+Two thirds of the validation lead in MPJPE came from DPoser's filter, so the test lead of 0.71 mm is probably too
+large as well. **The test was not run again** (the user's decision): the cached test predictions are already filtered,
+so it needs a new run of both rows, and its result would not change what we do next. It has to be run before
+"RSGM is better than DPoser at 100 mm" is claimed anywhere; the filters for it are fixed in `test_filter.py`.
+
+### Where the remaining error is (2026-12-08, validation, RSGM tuned weights)
+
+`explore/evaluation/denoising_weights/error_sources.py`, cheap edits of the cached predictions, 200 chunks:
+
+- **Head and hands hold about 80% of the vertex error** (6464 of the 10475 vertices). The rotations of the head and
+  the wrists move none of the 22 observed joints, so only the prior determines them. With the ground truth there,
+  MPVPE falls from 31.19 to 25.24 mm at 40 mm and from 48.17 to 43.87 mm at 100 mm; MPJPE does not change. This is a
+  ceiling, not an expected gain.
+- **The ends of a chunk** cost at most 0.39 / 0.59 mm of MPJPE (if the three frames at each end were as good as the
+  middle). The filter itself, applied to the ground truth, has an error of 5.0 mm.
+- **Averaging seeds gains nothing:** 3 seeds at 100 mm give 29.38 instead of 29.44 mm (`seed_spread.py`, the first 20
+  chunks).
+
 ### Two negative side lines
 
 - **Reverse process instead of SDS** (`explore/evaluation/denoising_weights/reverse_probe.py`, validation, the first
@@ -538,6 +592,9 @@ gains need a change of the method or of the model.
   become the denoising settings we report: "RSGM fact_RDW s10, tuned weights" against "DPoser, tuned weights". With
   them RSGM is level at 40 mm and 0.7 mm better at 100 mm in MPJPE; MPVPE is level or slightly better. The
   reverse-process line and the noise-expert cascade are closed for denoising.
+- 2026-12-09: the search for filters is closed. The lead at 100 mm is not claimed until the test is repeated with the
+  filters chosen on validation; until then the two priors count as about equal in MPJPE. If the line continues, the
+  largest room found is in the unobserved rotations of the head and the wrists, which show in MPVPE only.
 
 ## What it does not show
 
@@ -559,6 +616,9 @@ gains need a change of the method or of the model.
   RSGM 100 mm and DPoser 40 mm); RSGM's sds_weight at 100 mm is at the edge of its range. The objective was MPJPE.
   The filter is post-processing of the poses, not a property of the prior: most of the gain over "ours" is shared by
   any prior. The settings were tuned on fact_RDW s10 and DPoser only, not on 1536x6.
+- **2026-12-09, the filters.** Validation only. The filters were compared at fixed weights; the weights were not tuned
+  again with the wider filter, which might move either prior. The best of 31 filters was chosen and measured on the
+  same 200 chunks, so DPoser's gain of 0.76 mm is slightly optimistic.
 
 ## Where things are
 
@@ -602,6 +662,11 @@ gains need a change of the method or of the model.
   - Scripts: `explore/evaluation/denoising_weights/diagnostic.py` (out `denoising/weights_diagnostic/`),
     `smooth_edge.py` (`denoising/smooth_edge/`), `reverse_probe.py` (`denoising/reverse_probe{,2}/`), `prox_probe.py` (`denoising/prox_probe/`),
     `confirm_top.py` (`denoising/window_confirm/`), `test_compare.py` (the test tables of the section).
+  - The filters and the error sources (Mac): `robust_filter.py` (`denoising/robust_filter/rsgm.json`, `dposer.json` for
+    40 mm, `dposer_100mm.json`), `test_filter.py` (the paired differences, `denoising/robust_filter/valid_100mm.json`;
+    its `--split test` has not been run), `error_sources.py` (`denoising/error_sources/`), `seed_spread.py`
+    (`denoising/seed_spread/`). Unfiltered validation predictions: `denoising/smooth_edge/` (RSGM),
+    `denoising/smooth_edge_dposer/` (DPoser, run on the Mac).
   - Test rows: `~/data/experiments/denoising/tuned_weights_test/<row>/test_{40,100}mm.pt`; s10 "ours" and kx123:
     `~/data/experiments/noise_expert/denoising_ws2/`.
   - Logs (Mac, `~/data/experiments/denoising/`): `weights_gpu1.log`, `weights_100mm.log`,
