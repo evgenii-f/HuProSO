@@ -21,6 +21,15 @@ s10's front on V4 (the points of config/noise_expert/v4_front.json), then S agai
     python scripts/expert_grid.py front --device cuda:0                           # s10 at the front points
     python scripts/expert_grid.py summary-v4                                       # on the Mac
 
+After the grid (docs/noise_expert_plan.md, "After the grid"): three more composites on V4 (width 2048, depth 3 at
+width 2048, and kx123 with E3 used up to 0.1), and five grid composites on the test at t14 to check V4's ranking:
+
+    python scripts/train_rsgm_posedflow.py --config $(python scripts/expert_grid.py extra-configs) \
+        --seeds 10 --run-root ~/data/experiments/noise_expert/grid
+    python scripts/train_rsgm_posedflow.py --config kx_e3w --seeds 10 --run-root ~/data/experiments/noise_expert
+    python scripts/expert_grid.py extra --device cuda:0                            # join, V4 at t91r5 and t14
+    python scripts/expert_grid.py test --only g3_1024x2_d01_s11 --device cuda:0  # test rows, t14, 5000 poses
+
 The experts of a composite train and are joined on one host: a shard holds whole composites, the 512x5 ones on
 shard 0, the rest spread so that both shards train about as many experts. A composite is skipped when its result is there; one that lacks an expert is reported and skipped.
 """
@@ -250,6 +259,60 @@ def cmd_front(args):
         evaluate_v4(f"s10 V4 {p['tag']}", S10, ["--set", *sets], args.device)
 
 
+NOISE_EXPERT = Path("~/data/experiments/noise_expert").expanduser()
+# the five grid composites put on the test (V4 ranks 1-3 at t14, and ranks 8, 9 drawn from 4-10 with seed 0)
+TEST_CHECK = ["g3_1024x2_d01_s11", "g7_1024x2_d01_s10", "g3_1024x2_d01_s10", "g5_512x5_d01_s10", "g3_512x2_d01_s10"]
+
+
+def extra():
+    """name -> (expert runs, lowest first; their upper edges) of the composites after the grid."""
+    out = {f"g3_{size}_d01_s10": ([expert_run(3, i, size, "d01", 10) for i in (1, 2, 3)], log_bands(3)[0])
+           for size in ("2048x2", "2048x3")}
+    out["kx123w"] = ([NOISE_EXPERT / f"rsgm_posedflow_kx_e{e}_s10/run_0001" for e in ("1", "2", "3w")],
+                     [0.006, 0.02, 0.1])
+    return out
+
+
+def cmd_extra_configs(args):
+    print(" ".join(f"g3_{i}_{size}_d01" for size in ("2048x2", "2048x3") for i in (1, 2, 3)))
+
+
+def cmd_extra(args):
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from make_band_model import make_multi
+    from hp.models.io import save_model
+
+    for name, (runs, edges) in extra().items():
+        if args.only and name not in args.only:
+            continue
+        missing = [r for r in runs if not finished(r)]
+        if missing:
+            print(f"{name}: skipped, missing {', '.join(str(m) for m in missing)}", flush=True)
+            continue
+        folder = GRID / "composites" / name
+        if not (folder / "weights.pt").exists():
+            model = make_multi(S10, runs, edges)
+            for w in ("weights", "weights_ema"):
+                save_model(model, folder, weights=w)
+        for s in args.settings:
+            evaluate_v4(f"{name} V4 {s}", folder, SETTINGS[s], args.device)
+
+
+def cmd_test(args):
+    for name in args.only or TEST_CHECK:
+        folder = GRID / "composites" / name
+        label = f"{name} T {args.setting}"
+        if all((CACHE / label.replace(" ", "_") / f"{o}_metrics.pt").exists() for o in OCCS):
+            print(f"{label}: there", flush=True)
+            continue
+        if not (folder / "weights.pt").exists():
+            print(f"{name}: no composite on this host, skipped", flush=True)
+            continue
+        subprocess.run([sys.executable, "-u", str(ROOT / "scripts/evaluate.py"), "completion",
+                        "--run", f"{label}={folder}", "--like", POINT, *SETTINGS[args.setting], "--split", "test",
+                        "--together", "--batch", "250", "--device", args.device], check=True, cwd=ROOT)
+
+
 def cmd_summary_v4(args):
     sys.path.insert(0, str(ROOT / "explore/noise_expert"))
     from front_gap import at, front, per_pose
@@ -281,13 +344,14 @@ def cmd_summary_v4(args):
     print("\nRule B check on the rows with known test results (V4 S against the test; information on the rule):\n")
     print("| row | V4 Δ mean | V4 Δ best10 | V4 Δ APD | V4 S [95%] | test Δ mean | test Δ best10 | test Δ APD |")
     print("|---|---|---|---|---|---|---|---|")
-    known = {}
-    for r, s in KNOWN:
-        if r == "s10" or not complete(f"{r} V4 {s}"):
+    known, test_pose = {}, {}
+    for r, s in KNOWN + [(n, "t14") for n in TEST_CHECK]:
+        if r == "s10" or not complete(f"{r} V4 {s}") or not (CACHE / f"{r}_T_{s}").exists():
             continue
         x = score(f"{r} V4 {s}", s)
-        t = [a.mean() - b.mean() for a, b in zip(per_pose(f"{r}_T_{s}"), per_pose(f"s10_T_{s}"))]
-        known[r, s] = (x["s"], (t[0] + t[1]) / 2)
+        tp = [a - b for a, b in zip(per_pose(f"{r}_T_{s}"), per_pose(f"s10_T_{s}"))]
+        t = [v.mean() for v in tp]
+        known[r, s], test_pose[r, s] = (x["s"], (t[0] + t[1]) / 2), (tp[0] + tp[1]) / 2
         print(f"| {r} {s} | {x['dm']:+.2f} | {x['db']:+.2f} | {x['da']:+.3f} | {x['s']:+.2f} [{x['lo']:+.2f}, "
               f"{x['hi']:+.2f}] | {t[0]:+.2f} | {t[1]:+.2f} | {t[2]:+.3f} |")
     if len(known) > 2:
@@ -295,9 +359,21 @@ def cmd_summary_v4(args):
         ks = list(known)
         print(f"Kendall tau, V4 S against the test's (Δ mean + Δ best10) / 2: "
               f"{kendalltau([known[k][0] for k in ks], [known[k][1] for k in ks])[0]:+.2f} ({len(ks)} rows)")
+        agree = total = 0
+        for i, a in enumerate(ks):  # pairs at one setting whose test difference has a 95% interval without 0
+            for b in ks[i + 1:]:
+                if a[1] != b[1]:
+                    continue
+                d = test_pose[a] - test_pose[b]
+                boot = [d[rng.integers(0, len(d), len(d))].mean() for _ in range(1000)]
+                lo, hi = np.quantile(boot, [0.025, 0.975])
+                if lo > 0 or hi < 0:
+                    total += 1
+                    agree += np.sign(known[a][0] - known[b][0]) == np.sign(d.mean())
+        print(f"Pairs at one setting that the test separates (95%): V4 S orders {agree} of {total} the same way")
     for s in ("t14", "t91r5"):
         out = []
-        for name, k, size, d, seed in composites():
+        for name in [c[0] for c in composites()] + list(extra()):
             row = f"{name} V4 {s}"
             if complete(row):
                 out.append(dict(name=name, **score(row, s)))
@@ -332,9 +408,19 @@ def main():
     f = sub.add_parser("front", help="s10 on V4 at the front points of config/noise_expert/v4_front.json")
     f.add_argument("--device", default="cuda:0")
     sub.add_parser("summary-v4", help="S on V4: the check on the known rows and the grid")
+    sub.add_parser("extra-configs", help="the expert configs of the width and depth composites")
+    e = sub.add_parser("extra", help="join the composites after the grid and evaluate them on V4")
+    e.add_argument("--settings", nargs="+", choices=list(SETTINGS), default=list(SETTINGS))
+    e.add_argument("--only", nargs="*", default=None, help="these composites only")
+    e.add_argument("--device", default="cuda:0")
+    t = sub.add_parser("test", help="grid composites on the test (5000 poses), to check V4's ranking")
+    t.add_argument("--only", nargs="*", default=None, help="these composites only (default: all of TEST_CHECK)")
+    t.add_argument("--setting", choices=list(SETTINGS), default="t14")
+    t.add_argument("--device", default="cuda:0")
     args = p.parse_args()
     {"configs": cmd_configs, "plan": cmd_plan, "run": cmd_run, "summary": cmd_summary, "v4": cmd_v4,
-     "front": cmd_front, "summary-v4": cmd_summary_v4}[args.cmd](args)
+     "front": cmd_front, "summary-v4": cmd_summary_v4, "extra-configs": cmd_extra_configs, "extra": cmd_extra,
+     "test": cmd_test}[args.cmd](args)
 
 
 if __name__ == "__main__":

@@ -300,7 +300,7 @@ CONFIGS["ft_full"] = CONFIGS["fact_RDW"] + FINE_TUNE
 # k experts on log-spaced bands, fine-tuned as expert_ft: half decades with an overlap of x1.5 on each side (used on
 # [0, 0.006), [0.006, 0.02), [0.02, 0.06), [0.06, 0.2)), and kx_p, expert_ft with dropout 0.3 (a t-dependent dropout).
 for _name, (_lo, _hi) in {"kx_e1": (0.002, 0.009), "kx_e2": (0.004, 0.03), "kx_e3": (0.013, 0.09),
-                          "kx_e4": (0.04, 0.3)}.items():
+                          "kx_e4": (0.04, 0.3), "kx_e3w": (0.013, 0.15)}.items():  # e3w: E3 used up to 0.1
     CONFIGS[_name] = CONFIGS["fact_RDW"] + [f"model.args.loss_t_min={_lo}", f"model.args.loss_t_max={_hi}"] + FINE_TUNE
 CONFIGS["kx_p"] = CONFIGS["expert_ft"] + ["model.args.dropout=0.3"]
 # The expert grid (docs/noise_expert_plan.md, "The expert grid"): experts of three sizes, each fine-tuned (10k steps,
@@ -309,7 +309,12 @@ CONFIGS["kx_p"] = CONFIGS["expert_ft"] + ["model.args.dropout=0.3"]
 # lists them, joins them with s10 and evaluates the composites. --run-root ~/data/experiments/noise_expert/grid
 GRID_SIZES = {"512x2": ("fact_RD", "~/data/experiments/factorial/rsgm_posedflow_fact_RD_s10/run_0001"),
               "512x5": ("fact_d5_RD", "~/data/experiments/factorial_depth/rsgm_posedflow_fact_d5_RD_s10/run_0001"),
-              "1024x2": ("fact_RDW", "~/data/experiments/factorial/rsgm_posedflow_fact_RDW_s10/run_0001")}
+              "1024x2": ("fact_RDW", "~/data/experiments/factorial/rsgm_posedflow_fact_RDW_s10/run_0001"),
+              # width and depth at the grid's best setting (k = 3, dropout 0.1; both inits trained on workstation2)
+              "2048x2": ("fact_RDW_w2048",
+                         "~/data/experiments/factorial/rsgm_posedflow_fact_RDW_w2048_s10/run_0001"),
+              "2048x3": ("fact_b3_RDW",
+                         "~/data/experiments/factorial_wide/rsgm_posedflow_fact_b3_RDW_s10/run_0001")}
 GRID_K, GRID_DROPOUT = (2, 3, 5, 7), {"d0": 0.0, "d01": 0.1}
 for _k in GRID_K:
     for _i, (_lo, _hi) in enumerate(log_bands(_k)[1], 1):
