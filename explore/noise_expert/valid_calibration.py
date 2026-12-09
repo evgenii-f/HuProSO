@@ -26,6 +26,7 @@ from scipy.stats import kendalltau
 sys.path.insert(0, str(Path(__file__).parent))
 from front_gap import CACHE, per_pose  # noqa: E402
 from heldout_valid import heldout_labels  # noqa: E402
+from v4_valid import v4_labels  # noqa: E402
 
 ROWS = [(r, "t91r5") for r in ["s10", "ft_t0.03", "kx12", "kx123", "kx123b", "kx1234", "kxp"]]
 ROWS += [(r, "t14") for r in ["s10", "ft_t0.03", "kx123"]]
@@ -100,6 +101,17 @@ def main():
         a, b = (r, "t14"), (r, "t91r5")
         cells = [f"{v[a] - v[b]:+.2f}" if a in v and b in v else "–" for v in detail.values()]
         print(f"  {r}: test {test[a] - test[b]:+.2f} | " + " | ".join(f"{n} {c}" for n, c in zip(detail, cells)))
+    lab = np.array(v4_labels())
+    dss = ["HumanEva", "HDM05", "SFU", "MoSh"]
+    print("\nV4 per dataset, Δ mean against s10 at the same setting (mm; 250 poses each):\n")
+    print("| row | test | " + " | ".join(dss) + " | V4 |")
+    print("|---|---|" + "---|" * (len(dss) + 1))
+    for k in ROWS:
+        if k[0] == "s10" or not (CACHE / f"valid/{k[0]}_V4_{k[1]}").exists():
+            continue
+        d = per_pose(f"valid/{k[0]}_V4_{k[1]}")[0] - per_pose(f"valid/s10_V4_{k[1]}")[0]
+        cells = [f"{d[lab == ds].mean():+.2f}" for ds in dss]
+        print(f"| {k[0]} {k[1]} | {test[k] - test[('s10', k[1])]:+.2f} | " + " | ".join(cells) + f" | {d.mean():+.2f} |")
 
 
 if __name__ == "__main__":
