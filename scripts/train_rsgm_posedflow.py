@@ -323,6 +323,12 @@ for _k in GRID_K:
                 CONFIGS[f"g{_k}_{_i}_{_size}_{_d}"] = CONFIGS[_cell] + [
                     f"model.args.loss_t_min={_lo}", f"model.args.loss_t_max={_hi}", f"model.args.dropout={_p}",
                     f"train.init_weights={_init}", "train.max_iterations=10000", "train.lr=5e-4"]
+# The body-weighted loss (docs/kinematic_loss_plan.md, hp.models.body_metric): the experts of g3_1024x2_d01 and the
+# fine-tuning on all t (ft_full), each with loss_body_weight 1 and nothing else changed. scripts/body_loss.py trains
+# them with their controls and evaluates both. --run-root ~/data/experiments/body_loss
+BODY = ["model.args.loss_body_weight=1.0"]
+for _name in ("g3_1_1024x2_d01", "g3_2_1024x2_d01", "g3_3_1024x2_d01", "ft_full"):
+    CONFIGS[f"{_name}_body"] = CONFIGS[_name] + BODY
 STD_FLOOR = 0.1  # the smallest std of a descriptor (ace_statistics): |z| <= 20 at any noise
 # ----------------------------------------------------------------------------------------
 
