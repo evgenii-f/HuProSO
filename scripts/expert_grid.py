@@ -213,8 +213,12 @@ def v4_row(label):
     return f"valid/{label.replace(' ', '_')}"
 
 
+def complete(label):
+    return all((CACHE / v4_row(label) / f"{o}_metrics.pt").exists() for o in OCCS)
+
+
 def evaluate_v4(label, run, extra, device):
-    if all((CACHE / v4_row(label) / f"{o}_metrics.pt").exists() for o in OCCS):
+    if complete(label):
         print(f"{label}: there", flush=True)
         return
     subprocess.run([sys.executable, "-u", str(ROOT / "scripts/evaluate.py"), "completion", "--run", f"{label}={run}",
@@ -255,7 +259,7 @@ def cmd_summary_v4(args):
 
     rows = {"fw14": "s10 V4 t14", "fb91": "s10 V4 t91r5"}
     rows |= {p["tag"]: f"s10 V4 {p['tag']}" for p in front_points() if p["tag"] not in rows}
-    pts = [tuple(x.mean() for x in pp(r)) for r in rows.values() if (CACHE / v4_row(r)).exists()]
+    pts = [tuple(x.mean() for x in pp(r)) for r in rows.values() if complete(r)]
     print(f"s10's front on V4: {len(pts)} of {len(rows)} points")
     F, G = front(pts, 0), front(pts, 2)
     rng = np.random.default_rng(0)
@@ -279,7 +283,7 @@ def cmd_summary_v4(args):
     print("|---|---|---|---|---|---|---|---|")
     known = {}
     for r, s in KNOWN:
-        if r == "s10" or not (CACHE / v4_row(f"{r} V4 {s}")).exists():
+        if r == "s10" or not complete(f"{r} V4 {s}"):
             continue
         x = score(f"{r} V4 {s}", s)
         t = [a.mean() - b.mean() for a, b in zip(per_pose(f"{r}_T_{s}"), per_pose(f"s10_T_{s}"))]
@@ -295,7 +299,7 @@ def cmd_summary_v4(args):
         out = []
         for name, k, size, d, seed in composites():
             row = f"{name} V4 {s}"
-            if (CACHE / v4_row(row)).exists():
+            if complete(row):
                 out.append(dict(name=name, **score(row, s)))
         if not out:
             continue
