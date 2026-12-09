@@ -315,6 +315,7 @@ class RSGM(PoseModel):
         joint_cov: Optional[Sequence[float]] = None,  # [J * 9]: the noise of each joint shaped by it (aniso_x, module doc)
         loss_t_max: float = 1.0,  # the largest time of the training loss (< 1: an expert for small noise, BandRSGM)
         loss_input_noise: float = 0.0,  # gamma of the input perturbation in training (DDPM-IP; loss() doc)
+        loss_body_weight: float = 0.0,  # lambda of the body-weighted term in training (loss() doc, hp.models.body_metric)
     ):
         if representation != "matrix":
             raise ValueError("RSGM works on rotation matrices directly; use representation='matrix'.")
@@ -324,6 +325,11 @@ class RSGM(PoseModel):
             raise ValueError("loss_t_max < 1 is made for weighting='std' (t uniform on [loss_t_min, loss_t_max]).")
         if loss_input_noise < 0 or (loss_input_noise and joint_cov is not None):
             raise ValueError("loss_input_noise must be >= 0, and is not made for joint_cov.")
+        if loss_body_weight < 0:
+            raise ValueError("loss_body_weight must be >= 0.")
+        if loss_body_weight and (num_joints != len(PARENTS19) or joint_cov is not None or joint_scale is not None):
+            raise ValueError(f"loss_body_weight needs the {len(PARENTS19)} joints of AmassJoints4Learning and the same "
+                             "noise for every joint (no joint_scale or joint_cov).")
         if net not in ("mlp", "timeres", "mace"):
             raise ValueError(f"Unknown net '{net}'. Use 'mlp', 'timeres' or 'mace'.")
         if net == "mace" and (num_joints != len(PARENTS19) or inputs != "local" or cond_dim or condition):
@@ -358,6 +364,8 @@ class RSGM(PoseModel):
             raise ValueError(f"loss_log_s_std must be > 0, got {loss_log_s_std}.")
         self.weighting = weighting
         self.loss_t_max, self.loss_input_noise = float(loss_t_max), float(loss_input_noise)
+        self.loss_body_weight = float(loss_body_weight)
+        self._body_metric = None  # read from the body model at the first training loss that needs it; not saved
         self.loss_log_s_mean, self.loss_log_s_std = float(loss_log_s_mean), float(loss_log_s_std)
         self.sampler, self.schedule, self.schedule_rho = sampler, schedule, schedule_rho
         self.check_sampler()
@@ -602,7 +610,13 @@ class RSGM(PoseModel):
         loss_input_noise = gamma > 0 (training only): the network sees x_t exp(gamma sqrt(s_j) xi), xi standard normal
         in each joint's tangent space, with the target of the unperturbed x_t (input perturbation, Ning et al. 2023,
         "Input perturbation reduces exposure bias in diffusion models"). The target is not transported to the frame
-        of the perturbed point: an error of order gamma sqrt(s). The validation loss is the plain one."""
+        of the perturbed point: an error of order gamma sqrt(s). The validation loss is the plain one.
+
+        loss_body_weight = lambda > 0 (training only): for the error e = std(t) (score - target) the loss is
+        (e^T e + lambda e^T M(x_t) e) / (1 + lambda), M the body metric (hp.models.body_metric) with a mean diagonal of
+        1: an error counts also by how far it moves the skin. The division keeps the size of the plain loss, so that the
+        gradient clipping acts alike. M depends on x_t only and I + lambda M is positive definite, so the minimizer is
+        the same score. The validation loss is the plain one."""
         generator = None if self.training else torch.Generator().manual_seed(0)
         batch, joints = pose.shape[0], self.num_joints
         cond = conditioning.of_poses(pose, cond, self.condition)
@@ -634,7 +648,15 @@ class RSGM(PoseModel):
         scaled = self.score(xt, t, self.cond_features(cond, batch)) * std[..., None]
         if self.joint_axes is not None:
             scaled = self.shape_apply(scaled, s, 0.5)
-        return ((scaled - target) ** 2).sum(dim=(1, 2)).mean()
+        loss = ((scaled - target) ** 2).sum(dim=(1, 2)).mean()
+        if self.loss_body_weight and self.training:
+            if self._body_metric is None:
+                from hp.models.body_metric import BodyMetric  # it imports the joint tree from here
+
+                self._body_metric = BodyMetric()
+            weight = self.loss_body_weight
+            loss = (loss + weight * self._body_metric.energy(xt, scaled - target).mean()) / (1 + weight)
+        return loss
 
     # ---- sampling: the time reversal, by geodesic Euler-Maruyama or the probability flow ODE ----
 
