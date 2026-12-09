@@ -405,6 +405,50 @@ old rule ranked by S on PoseD-Flow's validation behind a log-likelihood gate, bo
 4. The winner must be below kx123's S on V4 at t14 by more than the noise floor; otherwise kx123 stays.
 5. Log-likelihood (PoseD-Flow's validation) is reported, not used.
 
+**Result of the grid on V4 (2026-12-09; validation, 1000 V4 poses; `summary-v4`).**
+
+- **The check of item 2 passes.** S on V4 puts the cascades ahead of ft_t0.03 (−2.90 to −3.47 against −2.27 at
+  t91r5) and kxp level with s10 (−0.02 [−0.22, +0.17]). Kendall τ against the test on the 8 rows is +0.64 (the swaps
+  are among kx123, kx123b and kx1234, which the test also barely separates); of the 14 pairs the test separates, V4
+  orders 13 the same way.
+- **At t14 s10's V4 front is flat** (t14 is its leftmost point), so S there is close to the raw
+  (Δ mean + Δ best of 10) / 2; at t91r5 the front is steep and the APD counts fully.
+- **Rule B keeps kx123.** Noise floor at t14: |S(s10) − S(s11)| of g3_1024x2_d01 = 0.087 (at t91r5: 0.011). The
+  lowest S at t14 is g3_1024x2_d01_s11, −3.432 against kx123's −3.357: 0.075 lower, under the floor (paired 95%
+  interval of the gap [−0.24, +0.09]). g3_1024x2_d01_s10, the grid's near copy of kx123, is +0.012 [−0.03, +0.06].
+- **What the grid shows** (S on V4 at t14): 1024x2 d01 −3.29 to −3.43; 512x2 and 512x5 d01 −2.61 to −2.89; d0
+  worse than s10 at every size (+1.3 to +4.0). Dropout 0.1 is needed, the 1024x2 experts fine-tuned from s10 beat the
+  smaller ones by about 0.5 mm (size and initialization are confounded), and k = 2 to 7 differ by 0.1-0.15.
+
+## After the grid (plan, 2026-12-09, agreed with the user; written before any of its runs)
+
+**1. The test checks V4's ranking (not a selection).** Five grid composites on the 5000 test poses at t14
+(`expert_grid.py test`, `--together --batch 250`, as the kx123 test row): V4 ranks 1-3 at t14
+(g3_1024x2_d01_s11, g7_1024x2_d01_s10, g3_1024x2_d01_s10) and two drawn with seed 0 from ranks 4-10 (ranks 8 and 9:
+g5_512x5_d01_s10, g3_512x2_d01_s10). With s10, ft_t0.03 and kx123, already on the test at t14, that makes 8 rows.
+
+- Reported (`summary-v4`): V4 S against the test's (Δ mean + Δ best of 10) / 2, Kendall τ, and how many of the
+  pairs the test separates (95%) V4 orders the same way.
+- Expected before the run: the 1024x2 rows ahead of the 512 rows on the test (V4 gap about 0.5 mm); inside the top
+  three V4 claims nothing (gaps under the noise floor).
+- These test numbers choose nothing: kx123 stays whatever they show. If V4 orders wrongly a pair that the test
+  separates, we discuss V4 before it is used again.
+- Each row is run once. Cost: about 44 min per occlusion, 3 h per row; workstation2, two GPUs, about 9 h.
+
+**2. Width and depth of the experts** (three composites, each one setting, not a search). The grid's best setting
+(k = 3, dropout 0.1, 10k steps at lr 5e-4) with experts fine-tuned from the existing 2048-wide factorial runs:
+`fact_RDW_w2048` s10 (2048 × 2 blocks) and `fact_b3_RDW` s10 (2048 × 3 blocks), s10 above 0.06 as before. Against
+g3_1024x2_d01 this changes the width, then the depth at width 2048.
+
+**3. The upper edge 0.1.** kx123 with E3 used on [0.02, 0.1) instead of [0.02, 0.06): a new E3 (`kx_e3w`, trained on
+[0.013, 0.15], the ×1.5 overlap), E1 and E2 of kx123. kx1234 (an E4 up to 0.2) gained nothing on V4 (−3.36 against
+−3.44 at t91r5) nor on the test, so a gain here is not expected; the run closes the question.
+
+**Rule for 2 and 3** (rule B, items 3-4): S on V4 at t14 against kx123, with the noise floor 0.087; t91r5 reported.
+A composite below kx123 by more than the floor becomes the candidate and gets its own test once (t14 and t91r5);
+otherwise kx123 stays. Cost: 7 experts (minutes each), then V4 at t91r5 and t14, about 1 h per composite on a free
+GPU; one GPU of workstation1, which has kx123's E1 and E2 (the two 2048 bases are copied there from workstation2).
+
 ## Why
 
 **Completion is decided at small noise.** The coarse pose is fixed for t between 0.02 and 0.1; below, the sampler
