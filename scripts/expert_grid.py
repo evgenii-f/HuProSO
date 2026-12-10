@@ -30,6 +30,12 @@ width 2048, and kx123 with E3 used up to 0.1), and five grid composites on the t
     python scripts/expert_grid.py extra --device cuda:0                            # join, V4 at t91r5 and t14
     python scripts/expert_grid.py test --only g3_1024x2_d01_s11 --device cuda:0  # test rows, t14, 5000 poses
 
+The edges of kx123 (docs/noise_expert_plan.md, "The edges of kx123"): one edge moved at a time inside the experts'
+training ranges, so nothing is trained; six composites made from band/kx123, on V4 at t91r5:
+
+    python scripts/expert_grid.py edges --device cuda:0
+    python scripts/expert_grid.py summary-edges                                    # on the Mac: the table and the rule
+
 The experts of a composite train and are joined on one host: a shard holds whole composites, the 512x5 ones on
 shard 0, the rest spread so that both shards train about as many experts. A composite is skipped when its result is there; one that lacks an expert is reported and skipped.
 """
@@ -313,18 +319,90 @@ def cmd_test(args):
                         "--together", "--batch", "250", "--device", args.device], check=True, cwd=ROOT)
 
 
-def cmd_summary_v4(args):
+KX_EDGES = {"t1": 0.006, "t2": 0.02, "t3": 0.06}  # kx123; its experts were trained on [0.002, 0.009], [0.004, 0.03]
+EDGE_MOVES = {"t1": (0.004, 0.009), "t2": (0.013, 0.03), "t3": (0.04, 0.09)}  # and [0.013, 0.09]
+
+
+def edge_grid():
+    """name -> the three edges: kx123 with one edge moved to an end of what its experts were trained for."""
+    return {f"kx123_{k}_{v}": list((KX_EDGES | {k: v}).values()) for k, vs in EDGE_MOVES.items() for v in vs}
+
+
+def with_edges(source: Path, edges, folder: Path):
+    """The composite of `source` with other edges (the same networks), written into `folder`."""
+    from hp.models.io import save_model
+    from hp.models.registry import build_model
+
+    build_args = json.loads((source / "model.json").read_text())["build_args"] | {"edges": edges}
+    for w in ("weights_ema", "weights"):  # weights last: its file marks the composite as written
+        model = build_model(**build_args)
+        model.load_state_dict(torch.load(source / f"{w}.pt", map_location="cpu", weights_only=True))
+        save_model(model, folder, weights=w)
+
+
+def cmd_edges(args):
+    for name, edges in edge_grid().items():
+        if args.only and name not in args.only:
+            continue
+        folder = GRID / "composites" / name
+        if not (folder / "weights.pt").exists():
+            with_edges(NOISE_EXPERT / "band/kx123", edges, folder)
+        evaluate_v4(f"{name} V4 t91r5", folder, SETTINGS["t91r5"], args.device)
+
+
+def v4_fronts():
+    """s10's fronts on V4: (mean, APD) and (best of 10, APD)."""
     sys.path.insert(0, str(ROOT / "explore/noise_expert"))
-    from front_gap import at, front, per_pose
+    from front_gap import front, per_pose
+
+    rows = {"fw14": "s10 V4 t14", "fb91": "s10 V4 t91r5"}
+    rows |= {p["tag"]: f"s10 V4 {p['tag']}" for p in front_points() if p["tag"] not in rows}
+    pts = [tuple(x.mean() for x in per_pose(v4_row(r))) for r in rows.values() if complete(r)]
+    print(f"s10's front on V4: {len(pts)} of {len(rows)} points")
+    return front(pts, 0), front(pts, 2)
+
+
+def cmd_summary_edges(args):
+    F, G = v4_fronts()
+    from front_gap import at, per_pose
+
+    base, kx = per_pose(v4_row("s10 V4 t91r5")), per_pose(v4_row("kx123 V4 t91r5"))
+    a0, n, level = base[2].mean(), len(base[0]), 1 - 0.05 / len(edge_grid())
+    draws = np.random.default_rng(0).integers(0, n, (20000, n))
+
+    def s_of(row):
+        """S on all poses, and on every bootstrap draw (the same draws for every row)."""
+        d = [v - b for v, b in zip(row, base)]
+
+        def s(dm, db, da):
+            return ((dm - (at(F, a0 + da) - at(F, a0))) + (db - (at(G, a0 + da) - at(G, a0)))) / 2
+
+        return s(*(x.mean() for x in d)), s(*(x[draws].mean(1) for x in d))
+
+    ref, ref_draws = s_of(kx)
+    print(f"\nEdges of kx123 on V4 at t91r5 (1000 poses; differences against kx123, S {ref:+.3f}; mm, cm; paired "
+          f"{100 * level:.1f}% intervals, 5% over the {len(edge_grid())} rows)\n")
+    print("| composite | edges | Δ mean | Δ best10 | Δ APD | S − kx123 [interval] | better |")
+    print("|---|---|---|---|---|---|---|")
+    for name, edges in edge_grid().items():
+        if not complete(f"{name} V4 t91r5"):
+            print(f"| {name} | {edges} | missing | | | | |")
+            continue
+        row = per_pose(v4_row(f"{name} V4 t91r5"))
+        value, boot = s_of(row)
+        lo, hi = np.quantile(boot - ref_draws, [(1 - level) / 2, (1 + level) / 2])
+        dm, db, da = ((x - y).mean() for x, y in zip(row, kx))
+        print(f"| {name} | {edges} | {dm:+.2f} | {db:+.2f} | {da:+.3f} | {value - ref:+.3f} [{lo:+.3f}, {hi:+.3f}] | "
+              f"{'yes' if hi < 0 else 'no'} |")
+
+
+def cmd_summary_v4(args):
+    F, G = v4_fronts()
+    from front_gap import at, per_pose
 
     def pp(row):
         return per_pose(v4_row(row))
 
-    rows = {"fw14": "s10 V4 t14", "fb91": "s10 V4 t91r5"}
-    rows |= {p["tag"]: f"s10 V4 {p['tag']}" for p in front_points() if p["tag"] not in rows}
-    pts = [tuple(x.mean() for x in pp(r)) for r in rows.values() if complete(r)]
-    print(f"s10's front on V4: {len(pts)} of {len(rows)} points")
-    F, G = front(pts, 0), front(pts, 2)
     rng = np.random.default_rng(0)
 
     def score(row, s):
@@ -418,10 +496,14 @@ def main():
     t.add_argument("--only", nargs="*", default=None, help="these composites only (default: all of TEST_CHECK)")
     t.add_argument("--setting", choices=list(SETTINGS), default="t14")
     t.add_argument("--device", default="cuda:0")
+    g = sub.add_parser("edges", help="kx123 with one edge moved at a time, on V4 at t91r5 (six composites)")
+    g.add_argument("--only", nargs="*", default=None, help="these composites only")
+    g.add_argument("--device", default="cuda:0")
+    sub.add_parser("summary-edges", help="S of the moved edges against kx123, and the rule")
     args = p.parse_args()
     {"configs": cmd_configs, "plan": cmd_plan, "run": cmd_run, "summary": cmd_summary, "v4": cmd_v4,
      "front": cmd_front, "summary-v4": cmd_summary_v4, "extra-configs": cmd_extra_configs, "extra": cmd_extra,
-     "test": cmd_test}[args.cmd](args)
+     "test": cmd_test, "edges": cmd_edges, "summary-edges": cmd_summary_edges}[args.cmd](args)
 
 
 if __name__ == "__main__":
