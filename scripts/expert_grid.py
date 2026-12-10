@@ -346,7 +346,8 @@ def cmd_summary_v4(args):
     print("|---|---|---|---|---|---|---|---|")
     known, test_pose = {}, {}
     for r, s in KNOWN + [(n, "t14") for n in TEST_CHECK]:
-        if r == "s10" or not complete(f"{r} V4 {s}") or not (CACHE / f"{r}_T_{s}").exists():
+        on_test = all((CACHE / f"{r}_T_{s}" / f"{o}_metrics.pt").exists() for o in OCCS)
+        if r == "s10" or not complete(f"{r} V4 {s}") or not on_test:
             continue
         x = score(f"{r} V4 {s}", s)
         tp = [a - b for a, b in zip(per_pose(f"{r}_T_{s}"), per_pose(f"s10_T_{s}"))]
