@@ -84,3 +84,35 @@ class SMPLX:
         """The 22 body joints [B, 22, 3] regressed from vertices [B, 10475, 3] (J_regressor rows 0 ... 21), as the
         evaluation on EHF does for the ground truth and the prediction alike."""
         return torch.einsum("jv,bvc->bjc", self.j_regressor.to(vertices.dtype), vertices)
+
+
+class KeypointBody:
+    """The OpenPose joints of SMPLX alone, from rotations: the same linear blend skinning on the skeleton and the 11
+    vertices the keypoints need instead of all 10475 (a fitting that never looks at the mesh)."""
+
+    def __init__(self, body: SMPLX):
+        from human_body_prior.body_model.lbs import blend_shapes, vertices2joints
+
+        m, v = body.model, torch.as_tensor(VERTEX_JOINTS, device=body.device)
+        template, shapes = m.init_v_template, m.shapedirs[..., :10]
+        self.template, self.shapes = template[:, v], shapes[v]
+        self.posedirs = m.posedirs.reshape(len(m.posedirs), -1, 3)[:, v].reshape(len(m.posedirs), -1)
+        self.weights = m.weights[v]
+        self.parents, self.regressor = m.kintree_table[0].long(), m.J_regressor
+        self.joints0 = vertices2joints(m.J_regressor, template)  # [1, 55, 3]
+        unit = blend_shapes(torch.eye(10, device=body.device, dtype=template.dtype), shapes)
+        self.joint_shapes = vertices2joints(m.J_regressor, unit)  # [10, 55, 3]
+        self.hands = roma.rotvec_to_rotmat(body.hands.reshape(30, 3))
+        self.device = body.device
+
+    def __call__(self, root: torch.Tensor, body: torch.Tensor, betas: torch.Tensor) -> torch.Tensor:
+        """OpenPose joints [B, 25, 3] without translation, of root [B, 3, 3], body [B, 21, 3, 3], betas [B, 10]."""
+        from human_body_prior.body_model.lbs import lbs
+
+        n = len(root)
+        face = torch.eye(3, device=root.device, dtype=root.dtype).expand(n, 3, 3, 3)  # jaw and eyes at rest
+        pose = torch.cat([root[:, None], body, face, self.hands.expand(n, -1, -1, -1)], 1)
+        joints = self.joints0 + torch.einsum("bk,kjc->bjc", betas, self.joint_shapes)
+        vertices, joints = lbs(betas, pose, self.template, self.shapes, self.posedirs, self.regressor,
+                               self.parents, self.weights, joints=joints, pose2rot=False, dtype=root.dtype)
+        return torch.cat([joints, vertices], 1)[:, OPENPOSE_FROM_SMPLX]

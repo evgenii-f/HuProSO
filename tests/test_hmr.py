@@ -130,3 +130,31 @@ def test_best_of_keeps_lowest_reprojection():
     assert out["metrics"]["pa_mpjpe"].tolist() == [[30.0, 50.0], [1.0, 2.0]]
     mean, std, n = out["summary"]["pa_mpjpe"]
     assert (mean, n) == ((40.0 + 1.5) / 2, 2)
+
+
+def test_solve_translation_recovers_the_camera():
+    from hp.hmr.camera import project
+    from hp.hmr.posterior import solve_translation
+
+    torch.manual_seed(0)
+    joints = torch.randn(4, 25, 3, dtype=torch.float64) * 0.4
+    tau = torch.tensor([[0.2, -0.1, 4.0], [0.0, 0.3, 6.0], [-1.0, 0.2, 9.0], [0.5, 0.5, 3.0]], dtype=torch.float64)
+    focal, center = torch.full((4,), 2000.0, dtype=torch.float64), torch.tensor([[800.0, 600.0]]).double().expand(4, 2)
+    pixels = project(joints + tau[:, None], focal, center)
+    assert torch.allclose(solve_translation(joints, pixels, torch.ones(4, 25).double(), focal, center), tau, atol=1e-3)
+
+
+def test_keypoint_body_equals_the_mesh_model():
+    import roma
+    from pathlib import Path
+
+    from hp.hmr.body import SMPLX, KeypointBody
+
+    if not (Path("~/data/body_models").expanduser() / "smplx" / "SMPLX_NEUTRAL.npz").is_file():
+        pytest.skip("no SMPL-X model")
+    body = SMPLX()
+    torch.manual_seed(0)
+    root, pose, betas = torch.randn(3, 3), torch.randn(3, 63) * 0.5, torch.randn(3, 10)
+    _, _, joints = body(root, pose, betas, torch.zeros(3, 3))
+    light = KeypointBody(body)(roma.rotvec_to_rotmat(root), roma.rotvec_to_rotmat(pose.reshape(3, 21, 3)), betas)
+    assert torch.allclose(light, joints, atol=1e-5)
