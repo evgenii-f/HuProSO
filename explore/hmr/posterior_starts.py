@@ -12,6 +12,8 @@ Several values of --guidance are a grid, run one after the other, each into its 
 
     python explore/hmr/posterior_starts.py --sigma-y 0.1 0.3 1.0 --out ~/data/experiments/hmr/valid3dpw/posterior_sub66.pt
 
+--rest takes the other images instead (those not on the every-n grid), for the check of a setting chosen there.
+
 Per row: the mean over the draws, best of K by the final reprojection, the oracle (lowest true error, a ceiling and
 not a method), the share of fits over 150 mm, MPJPE. Validation only: EHF is not read.
 """
@@ -53,6 +55,7 @@ def line(name, error, reprojection, mpjpe):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--every", type=int, default=5)
+    parser.add_argument("--rest", action="store_true", help="the images not on the every-n grid")
     parser.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     parser.add_argument("--steps", type=int, default=PosteriorSettings.steps)
     parser.add_argument("--resample", type=int, default=PosteriorSettings.resample)
@@ -70,7 +73,8 @@ def main():
     out.parent.mkdir(parents=True, exist_ok=True)
 
     full = load_valid(VALID)
-    keep = list(range(0, len(full), args.every))
+    grid = set(range(0, len(full), args.every))
+    keep = [i for i in range(len(full)) if (i in grid) != args.rest]
     data = EHF([full.names[i] for i in keep], full.keypoints[keep], full.height[keep], full.width[keep],
                joints=full.joints[keep], boxes=full.boxes[keep])
     body = SMPLX(device=args.device)
