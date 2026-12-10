@@ -8,6 +8,10 @@ Several values of --guidance are a grid, run one after the other, each into its 
 
     python explore/hmr/posterior_starts.py --guidance 0.2 0.4 0.8 1.6 3.2 --out ~/data/experiments/hmr/valid3dpw/posterior_sub66.pt
 
+--sigma-y instead of --guidance: the guidance that follows the noise (hp.hmr.posterior), files <out>_y<value>.pt:
+
+    python explore/hmr/posterior_starts.py --sigma-y 0.1 0.3 1.0 --out ~/data/experiments/hmr/valid3dpw/posterior_sub66.pt
+
 Per row: the mean over the draws, best of K by the final reprojection, the oracle (lowest true error, a ceiling and
 not a method), the share of fits over 150 mm, MPJPE. Validation only: EHF is not read.
 """
@@ -53,12 +57,14 @@ def main():
     parser.add_argument("--steps", type=int, default=PosteriorSettings.steps)
     parser.add_argument("--resample", type=int, default=PosteriorSettings.resample)
     parser.add_argument("--guidance", type=float, nargs="+", default=[PosteriorSettings.guidance])
+    parser.add_argument("--sigma-y", type=float, nargs="+", default=None)
     parser.add_argument("--camera", choices=["stage", "solve"], default=PosteriorSettings.camera)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
     out = Path(args.out).expanduser()
-    files = [out] if len(args.guidance) == 1 else [out.with_name(f"{out.stem}_g{g:g}.pt") for g in args.guidance]
+    key, tag, values = ("guidance", "g", args.guidance) if args.sigma_y is None else ("sigma_y", "y", args.sigma_y)
+    files = [out] if len(values) == 1 else [out.with_name(f"{out.stem}_{tag}{v:g}.pt") for v in values]
     if any(f.exists() for f in files):
         raise SystemExit(f"exists: {[str(f) for f in files if f.exists()]}")
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -74,9 +80,9 @@ def main():
                                                                      "center")]
     settings = FitSettings(camera_lr=0.1)
     scorer = Fitter(body, prior, settings)
-    for guidance, file in zip(args.guidance, files):
-        posterior = PosteriorSettings(steps=args.steps, resample=args.resample, guidance=guidance,
-                                      camera=args.camera)
+    for value, file in zip(values, files):
+        posterior = PosteriorSettings(steps=args.steps, resample=args.resample, camera=args.camera,
+                                      **{key: value})
         print(posterior, f"{len(data)} images", flush=True)
         rows = {"posterior sample, raw": [], "posterior sample + SDS": [], "control: its camera, mean pose": []}
         for seed in args.seeds:

@@ -158,3 +158,31 @@ def test_keypoint_body_equals_the_mesh_model():
     _, _, joints = body(root, pose, betas, torch.zeros(3, 3))
     light = KeypointBody(body)(roma.rotvec_to_rotmat(root), roma.rotvec_to_rotmat(pose.reshape(3, 21, 3)), betas)
     assert torch.allclose(light, joints, atol=1e-5)
+
+
+def test_posterior_guidance_that_follows_the_noise():
+    from hp.hmr.camera import project
+    from hp.hmr.posterior import PosteriorSettings, sample_posterior
+    from hp.models.rsgm import RSGM
+
+    torch.manual_seed(0)
+    n, model = 8, RSGM(19, hidden=(32, 32)).eval()
+
+    def body(root, pose, betas):  # 25 points, each turned by one joint
+        points = torch.cat([pose[..., 0], pose[:, :4, :, 1]], 1) * 0.5
+        return points @ root.transpose(-1, -2)
+
+    root, rest, tau = torch.zeros(n, 3), torch.zeros(n, 63), torch.tensor([[0.0, 0.0, 5.0]]).expand(n, 3)
+    focal, center = torch.full((n,), 1000.0), torch.full((n, 2), 500.0)
+    truth = roma.rotvec_to_rotmat(0.5 * torch.randn(n, 21, 3))
+    pixels = project(body(torch.eye(3).expand(n, 3, 3), truth, None) + tau[:, None], focal, center)
+    keypoints = torch.cat([pixels, torch.ones(n, 25, 1)], -1)
+
+    def loss(sigma_y):
+        torch.manual_seed(1)
+        return sample_posterior(model, body, keypoints, root, rest, torch.zeros(n, 10), tau, focal, center,
+                                PosteriorSettings(steps=50, resample=1, sigma_y=sigma_y))["loss"].mean()
+
+    assert loss(0.1) < 0.5 * loss(1e3)  # 1e3: no guidance
+    with pytest.raises(ValueError):
+        loss(0.0)

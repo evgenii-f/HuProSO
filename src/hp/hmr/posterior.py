@@ -6,6 +6,12 @@ DPS guidance through the network, RePaint repeats) with the loss
     L = sum_j c_j^2 gmof(proj(J_j(x0_hat)) - k_j, sigma) (tau_z / f)^2 / UNIT^2,
 the robust reprojection error of the fitting turned from pixels to lengths at the depth of the body, in units of a
 limb bone, so that it is of the order of the squared angles of the completion loss and its guidance weight carries over.
+Two sizes of the guidance step per reverse step:
+    guidance (default): -guidance grad L / sqrt(L), as in the completion. It does not shrink with the noise: on 3DPW it
+         is lost in the noise at t = 1 and shakes the finished pose at the end (the loss rises again below t = 0.03);
+    sigma_y: -beta dt grad L / (2 (sigma_y^2 + r_t^2)), the drift of the likelihood N(0, sigma_y^2 + r_t^2) of the
+         residuals, r_t^2 = s / (1 + s / sigma_data^2) the variance of x0 given x_t for data of spread sigma_data
+         (as in PiGDM, Song et al. 2023). It follows the noise as the drift of the prior does.
 The camera is not known, and it cannot be fitted to the first x0_hat, which are far from any answer:
     tau  is fixed before the sampling: that of the camera stage ("stage") or the least squares solution for the start
          pose ("solve"). Solved anew at every step it collapses: the linear equations f (X + tau_x) = u (Z + tau_z)
@@ -18,6 +24,7 @@ Guided diffusion for mesh recovery is known (ScoreHMR, CVPR 2024, with an image-
 regression; ZeDO, WACV 2024); here the prior is unconditional, on SO(3)^J, and starts from pure noise.
 """
 from dataclasses import dataclass
+from typing import Optional
 
 import roma
 import torch
@@ -40,6 +47,8 @@ class PosteriorSettings:
     schedule: str = "edm"
     guidance: float = 0.09515197497012039
     resample: int = 5
+    sigma_y: Optional[float] = None  # noise of the keypoints in units of UNIT; given: used instead of guidance
+    sigma_data: float = 0.5  # rad, the spread of the joint angles, for r_t of sigma_y
     camera: str = "stage"  # stage | solve
     root_lr: float = 0.01
     root_below: float = 0.5  # rad: sqrt(s(t)) below which the root moves, about the spread of the joint angles
@@ -75,6 +84,8 @@ def sample_posterior(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, r
     s = settings
     if s.camera not in ("stage", "solve"):
         raise ValueError(f"camera must be stage or solve, got {s.camera}.")
+    if s.sigma_y is not None and s.sigma_y <= 0:
+        raise ValueError(f"sigma_y must be > 0, got {s.sigma_y}.")
     n, own, dtype = len(keypoints), joints_of(model), model.dtype
     k2d, conf = keypoints[..., :2].to(dtype), keypoints[..., 2].to(dtype).clone()
     conf[:, IGNORED] = 0.0
@@ -103,6 +114,7 @@ def sample_posterior(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, r
         s_t, s_next = model.joint_s(t64.reshape(1))[0], model.joint_s(t_next64.reshape(1))[0]
         if model.joint_scale is None:
             s_t, s_next = s_t[0], s_next[0]
+        spread = float(model.s(t64)) / (1 + float(model.s(t64)) / s.sigma_data ** 2)  # r_t^2
         for r in range(s.resample):
             delta = torch.zeros(n, len(own), 3, device=x.device, dtype=dtype, requires_grad=True)
             spin = torch.zeros(n, 3, device=x.device, dtype=dtype, requires_grad=True)
@@ -112,9 +124,12 @@ def sample_posterior(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, r
                 x0 = exp_frame(moved, model.joint_s(t)[..., None] * score)
                 loss = loss_of(x0, turn @ roma.rotvec_to_rotmat(spin))
                 grad, grad_root = torch.autograd.grad(loss.sum(), (delta, spin))
-            grad = grad / loss.detach().sqrt().clamp_min(1e-12)[:, None, None]
+            if s.sigma_y is None:
+                kick = s.guidance * grad / loss.detach().sqrt().clamp_min(1e-12)[:, None, None]
+            else:
+                kick = beta * dt * grad / (2 * (s.sigma_y ** 2 + spread))
             step = beta * score.detach() * dt + torch.sqrt(beta * dt) * torch.randn_like(x[..., 0])
-            x = exp_frame(x, step - s.guidance * grad)
+            x = exp_frame(x, step - kick)
             if float(model.s(t64)) ** 0.5 < s.root_below:
                 turns += 1
                 moments[0] = 0.9 * moments[0] + 0.1 * grad_root
