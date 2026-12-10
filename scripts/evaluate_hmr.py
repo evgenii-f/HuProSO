@@ -13,6 +13,10 @@ checkpoint (EMA weights, as their vecfield.eval()), lr 0.1 in both stages, one b
 shape priors and the running cost. --body-iters sets its 400 steps, --ode-steps its 100.
 --prior rsgm-dflow runs an RSGM model (--model) in exactly that procedure: D-Flow through its probability flow ODE
 (hp.models.dflow.ScorePrior: 100 geodesic Euler steps from t = 1 to eps, uniform noise), the toes fitted freely.
+--prior rsgm-posterior is rsgm-dflow started at a posterior sample of the same model given the keypoints
+(hp.hmr.posterior.PosteriorDFlowFitter, --sigma-y; chosen on 3DPW, explore/hmr/posterior_dflow.py):
+
+    python scripts/evaluate_hmr.py --name rsgm_rdw_s10_posterior --prior rsgm-posterior --sigma-y 0.1 --seeds 0 1 2 3 4 5 6 7 8 --model ~/data/experiments/factorial/rsgm_posedflow_fact_RDW_s10/run_0001
 
 Writes <out>/<name>.json (settings, per seed the means and the per-image metrics) and <out>/<name>.pt (the fitted
 parameters per seed). --valid <file.pt> (alias --synthetic) evaluates on a validation set instead of EHF: synthetic
@@ -29,6 +33,7 @@ import torch
 from hp.hmr.body import SMPLX
 from hp.hmr.ehf import initial, load_ehf, load_valid, score
 from hp.hmr.fit import DFlowFitter, DFlowSettings, Fitter, FitSettings
+from hp.hmr.posterior import PosteriorDFlowFitter, PosteriorSettings
 from hp.hmr.priors import DPoserPrior, NoPrior, RSGMPrior
 from hp.models.dflow import FlowPrior, ScorePrior
 from hp.models.posedflow import PoseDFlowPretrained
@@ -49,10 +54,11 @@ def make_prior(kind: str, model_dir, device, denoise_steps: int = 1, ode_steps: 
     if kind == "posedflow":
         model = PoseDFlowPretrained(model_dir or POSEDFLOW, weights="ema").to(device)
         return FlowPrior(model, ode_steps, guess_weight=0.75), "ema"
-    if kind == "rsgm-dflow":
+    if kind in ("rsgm-dflow", "rsgm-posterior"):
         path = Path(model_dir).expanduser()
         weights = "weights_ema" if (path / "weights_ema.pt").is_file() else "weights"
-        return ScorePrior(load_model(path, device=device, weights=weights), ode_steps, guess_weight=0.75), weights
+        options = dict(guess_weight=0.75) if kind == "rsgm-dflow" else dict(invert=True, guess_weight=1.0)
+        return ScorePrior(load_model(path, device=device, weights=weights), ode_steps, **options), weights
     path = Path(model_dir).expanduser()
     weights = "weights_ema" if (path / "weights_ema.pt").is_file() else "weights"
     model = load_model(path, device=device, weights=weights)
@@ -67,7 +73,8 @@ def make_prior(kind: str, model_dir, device, denoise_steps: int = 1, ode_steps: 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--name", required=True)
-    parser.add_argument("--prior", choices=["none", "dposer", "rsgm", "posedflow", "rsgm-dflow"], required=True)
+    parser.add_argument("--prior", choices=["none", "dposer", "rsgm", "posedflow", "rsgm-dflow",
+                                                  "rsgm-posterior"], required=True)
     parser.add_argument("--model", help="model folder (model.json); runs use weights_ema.pt when it exists")
     parser.add_argument("--denoise-steps", type=int, default=1,
                         help="DPoser: 10 = the multi-step denoising of their first version (diagnostic)")
@@ -89,6 +96,7 @@ def main():
     parser.add_argument("--lr", type=float, help="Adam lr (default: 0.01 for SDS, 0.1 for D-Flow)")
     parser.add_argument("--camera-lr", type=float, help="Adam lr of the camera stage (default: --lr)")
     parser.add_argument("--ode-steps", type=int, default=100, help="posedflow: Euler steps of the flow")
+    parser.add_argument("--sigma-y", type=float, help="rsgm-posterior: noise of the keypoints of the sampler")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--out", default="~/data/experiments/hmr")
     args = parser.parse_args()
@@ -104,7 +112,10 @@ def main():
     prior, weights = make_prior(args.prior, args.model, args.device, args.denoise_steps, args.ode_steps, args.times,
                                 args.scale)
     flip = args.flip or ("batch" if args.protocol == "theirs" else "image")
-    dflow = args.prior in ("posedflow", "rsgm-dflow")
+    dflow = args.prior in ("posedflow", "rsgm-dflow", "rsgm-posterior")
+    if (args.prior == "rsgm-posterior") != (args.sigma_y is not None):
+        parser.error("--sigma-y goes with --prior rsgm-posterior, and it needs it.")
+    posterior = PosteriorSettings(sigma_y=args.sigma_y) if args.sigma_y is not None else None
     settings = FitSettings(lr=args.lr or (0.1 if dflow else 1e-2), camera_lr=args.camera_lr,
                            camera_iters=args.camera_iters,
                            body_iters=args.body_iters or 100, flip=flip)
@@ -118,11 +129,14 @@ def main():
     record = {"name": args.name, "prior": args.prior, "model": args.model, "weights": weights,
               "protocol": args.protocol, "source": args.source, "synthetic": args.valid, "times": args.times, "scale": args.scale, "denoise_steps": args.denoise_steps, "settings": asdict(settings),
               "dflow": asdict(dflow_settings) if dflow else None, "ode_steps": args.ode_steps if dflow else None,
+              "posterior": asdict(posterior) if posterior else None,
               "images": len(ehf), "seeds": {}}
     fits = {}
     for seed in args.seeds:
         torch.manual_seed(seed)
-        if dflow:
+        if posterior:
+            fitter = PosteriorDFlowFitter(body, prior, settings, dflow_settings, seed, posterior)
+        elif dflow:
             fitter = DFlowFitter(body, prior, settings, dflow_settings, seed)
         tic = time.time()
         fitted = fitter.fit(keypoints, start["root"], start["body_pose"], start["betas"], start["transl"],

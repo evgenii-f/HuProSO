@@ -31,7 +31,7 @@ import torch
 
 from hp.hmr.body import IGNORED, KeypointBody
 from hp.hmr.camera import project
-from hp.hmr.fit import Fitter, gmof
+from hp.hmr.fit import DFlowFitter, Fitter, gmof
 from hp.hmr.priors import joints_of
 from hp.models.inpainting import _noise
 from hp.models.rsgm import RSGM, exp_frame
@@ -168,3 +168,24 @@ class PosteriorFitter(Fitter):
         self.samples = {**sample, "betas": betas}
         pose = sample["body_pose"] if self.start_pose else body_pose
         return super()._body_stage(k2d, conf, sample["root"], pose, betas, sample["transl"], focal, center)
+
+
+class PosteriorDFlowFitter(DFlowFitter):
+    """DFlowFitter whose body stage starts at a posterior sample: its root orientation and translation, and as the
+    latent the sample's own (prior: a ScorePrior with invert=True, guess_weight=1, so no noise is mixed in; the ODE
+    from eps to 1 and back returns the sample to 0.7 deg per joint on 3DPW). Chosen on the 3DPW validation set
+    (explore/hmr/posterior_dflow.py, sigma_y 0.1). The samples are kept in `self.samples`."""
+
+    def __init__(self, body, prior, settings, dflow, seed: int, posterior: PosteriorSettings):
+        if not (prior.invert and prior.guess_weight == 1.0):
+            raise ValueError("the prior must be a ScorePrior with invert=True and guess_weight=1.")
+        super().__init__(body, prior, settings, dflow, seed)
+        self.posterior, self.keypoint_body, self.samples = posterior, KeypointBody(body), None
+
+    def _body_stage(self, k2d, conf, root, body_pose, betas, transl, focal, center) -> dict:
+        keypoints = torch.cat([k2d, conf[..., None]], -1)  # the confidences of IGNORED are zeroed by both
+        sample = sample_posterior(self.prior.model, self.keypoint_body, keypoints, root, body_pose, betas, transl,
+                                  focal, center, self.posterior)
+        self.samples = {**sample, "betas": betas}
+        return super()._body_stage(k2d, conf, sample["root"], sample["body_pose"], betas, sample["transl"], focal,
+                                   center)
