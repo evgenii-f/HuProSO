@@ -112,3 +112,21 @@ def test_fit_reduces_the_reprojection_of_synthetic_keypoints():
         before = fitter.reprojection(start_joints, transl, keypoints[..., :2], conf, focal, center)
     fitted = fitter.fit(keypoints, root, body_pose, betas, transl + torch.tensor([0.05, -0.05, 0.3]), focal, center)
     assert (fitted["reprojection"] < 0.2 * before).all()
+
+
+def test_best_of_keeps_lowest_reprojection():
+    import numpy as np
+    import torch
+
+    from hp.hmr.results import Row, best_of
+
+    error = np.array([[10.0, 50.0], [20.0, 40.0], [30.0, 60.0], [1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
+    reprojection = np.array([[3.0, 1.0], [2.0, 2.0], [1.0, 3.0], [1.0, 1.0], [2.0, 2.0], [3.0, 3.0]])
+    row = Row("r", [], ["a", "b"], list(range(6)), {"pa_mpjpe": error}, reprojection,
+              {"root": torch.zeros(6, 2, 3), "body_pose": torch.zeros(6, 2, 63)})
+    out = best_of(row, 3)
+    assert out["groups"] == [[0, 1, 2], [3, 4, 5]]
+    assert out["pick"].tolist() == [[2, 0], [3, 3]]
+    assert out["metrics"]["pa_mpjpe"].tolist() == [[30.0, 50.0], [1.0, 2.0]]
+    mean, std, n = out["summary"]["pa_mpjpe"]
+    assert (mean, n) == ((40.0 + 1.5) / 2, 2)

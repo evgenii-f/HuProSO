@@ -17,6 +17,7 @@ fires; "image" decides per image; "none" never flips. Their second run also star
 behind (in-place tensors); here both runs start from the state after stage 1.
 """
 from dataclasses import dataclass
+from typing import Optional
 
 import roma
 import torch
@@ -34,6 +35,7 @@ ANGLE_SIGNS = [1.0, -1.0, -1.0, -1.0]
 @dataclass
 class FitSettings:
     lr: float = 1e-2
+    camera_lr: Optional[float] = None  # lr of stage 1; None: lr (theirs)
     camera_iters: int = 100
     body_iters: int = 100  # per stage
     pose_weights: tuple = (50.0, 20.0, 10.0, 5.0, 2.0)
@@ -80,7 +82,7 @@ class Fitter:
         root, transl = root.detach().clone().requires_grad_(True), transl.detach().clone()
         transl0 = transl.clone()
         transl.requires_grad_(True)
-        optimizer = torch.optim.Adam([root, transl], lr=s.lr, betas=(0.9, 0.999))
+        optimizer = torch.optim.Adam([root, transl], lr=s.camera_lr or s.lr, betas=(0.9, 0.999))
         torso = torch.zeros_like(conf)
         torso[:, TORSO] = conf[:, TORSO]
         for _ in range(s.camera_iters):

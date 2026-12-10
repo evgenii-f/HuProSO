@@ -87,6 +87,7 @@ def main():
                         help="rsgm: our own time schedule (a setting chosen by scripts/tune_hmr.py)")
     parser.add_argument("--scale", type=float, default=1.0, help="rsgm: factor of the prior energy")
     parser.add_argument("--lr", type=float, help="Adam lr (default: 0.01 for SDS, 0.1 for D-Flow)")
+    parser.add_argument("--camera-lr", type=float, help="Adam lr of the camera stage (default: --lr)")
     parser.add_argument("--ode-steps", type=int, default=100, help="posedflow: Euler steps of the flow")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--out", default="~/data/experiments/hmr")
@@ -104,7 +105,8 @@ def main():
                                 args.scale)
     flip = args.flip or ("batch" if args.protocol == "theirs" else "image")
     dflow = args.prior in ("posedflow", "rsgm-dflow")
-    settings = FitSettings(lr=args.lr or (0.1 if dflow else 1e-2), camera_iters=args.camera_iters,
+    settings = FitSettings(lr=args.lr or (0.1 if dflow else 1e-2), camera_lr=args.camera_lr,
+                           camera_iters=args.camera_iters,
                            body_iters=args.body_iters or 100, flip=flip)
     dflow_settings = DFlowSettings(iters=args.body_iters or 400) if dflow else None
     start = initial(ehf, body, args.protocol, MEAN_PARAMS, None if ehf.boxes is not None else BEND_POSE)

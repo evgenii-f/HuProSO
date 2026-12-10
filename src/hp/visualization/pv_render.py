@@ -119,3 +119,39 @@ def render_overlay(
             image = (image * (1 - alpha) + rgb * alpha).astype(np.uint8)
         images.append(image)
     return np.stack(images)
+
+
+def render_camera(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    width: int,
+    height: int,
+    focal: float,
+    center=None,
+    color=BODY_COLOR,
+    colors=None,
+) -> np.ndarray:
+    """Render a mesh through a pinhole camera at the origin looking along +z, image y down (the camera frame of mesh
+    recovery: pixels = focal (x / z, y / z) + center). center must be the image centre (VTK keeps the principal point
+    there). vertices [V, 3] in meters; colors: per-vertex RGB [V, 3] in [0, 1] (None: `color`).
+    Returns RGBA uint8 [height, width, 4], alpha 0 where no body is seen, to lay over the photograph."""
+    vertices = np.asarray(vertices, dtype=np.float64)
+    if center is not None and not np.allclose(center, (width / 2, height / 2), atol=1.0):
+        raise ValueError(f"the principal point {tuple(center)} is not the image centre {(width / 2, height / 2)}.")
+    pv_faces = np.hstack([np.full((len(faces), 1), 3), np.asarray(faces)]).ravel()
+    mesh = pv.PolyData(vertices, pv_faces)
+    pl = pv.Plotter(off_screen=True, window_size=(int(width), int(height)))
+    if colors is None:
+        pl.add_mesh(mesh, color=color, smooth_shading=True)
+    else:
+        mesh.point_data["rgb"] = (np.asarray(colors) * 255).astype(np.uint8)
+        pl.add_mesh(mesh, scalars="rgb", rgb=True, smooth_shading=True)
+    pl.camera.position = (0.0, 0.0, 0.0)
+    pl.camera.focal_point = (0.0, 0.0, 1.0)
+    pl.camera.up = (0.0, -1.0, 0.0)
+    pl.camera.view_angle = float(np.degrees(2 * np.arctan(height / 2 / focal)))
+    depth = vertices[:, 2]
+    pl.camera.clipping_range = (max(depth.min() * 0.5, 1e-3), depth.max() * 2)
+    image = pl.screenshot(transparent_background=True, return_img=True)
+    pl.close()
+    return image
