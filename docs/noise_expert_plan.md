@@ -475,6 +475,11 @@ has it level with kx123 (+0.03 [−0.08, +0.13] at t91r5), so rule B gave it no 
 between the edges 0.06 (kx123) and 0.2 (kx1234, level with kx123 on the test). Expected: level. It chooses nothing;
 in particular it must not enter a later choice of the edges, which would be made on validation only. Run once.
 
+**Result of 5 (2026-12-10; test, 5000 poses, t91r5; seen after the rule of the edges was pushed).** kx123w: 82.15 /
+43.64 / 6.35 (mean / best of 10 / APD). Against kx123 (0.06): (Δ mean + Δ best of 10) / 2 = +0.05 [+0.00, +0.09] mm,
+mean +0.09 [+0.04, +0.13], best of 10 +0.01 [−0.06, +0.06]. The upper edge on the test, same measure against kx123:
+0.02 (kx12) +0.76, 0.06 (kx123) 0, 0.1 (kx123w) +0.05, 0.2 (kx1234) +0.02. Above 0.06 the experts add nothing.
+
 ## The edges of kx123 (plan, 2026-12-10, agreed with the user; written before any of its runs)
 
 **Question.** Do the positions of the three edges matter? Step 1 moves them without training.
@@ -504,6 +509,19 @@ S is lower with both seeds. No test belongs to this plan.
 
 **What it cannot give.** V4 was itself chosen by its agreement with the test, so edges chosen on it are not chosen on
 an independent validation.
+
+**Result of step 1 (2026-12-11; validation, V4, 1000 poses, t91r5; workstation2; `summary-edges`).** No setting is
+better: the rule keeps 0.006 / 0.02 / 0.06 and closes the question. S minus kx123's S [99.2%]:
+
+| edge moved | lower | higher |
+|---|---|---|
+| t1 (0.006) | 0.004: −0.037 [−0.088, +0.016] | 0.009: +0.134 [+0.061, +0.207] |
+| t2 (0.02) | 0.013: −0.022 [−0.143, +0.100] | 0.03: +0.134 [+0.013, +0.259] |
+| t3 (0.06) | 0.04: +0.013 [−0.100, +0.127] | 0.09: +0.118 [+0.009, +0.231] |
+
+Moving an edge down changes nothing within ±0.04 mm; moving it up costs 0.12-0.13 mm, outside the interval for all
+three. So the lower expert is at least as good as the next one at the times where both were trained, and kx123's
+edges sit at or just above the best place. Step 2 is not run.
 
 ## Why
 
