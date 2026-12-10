@@ -449,6 +449,62 @@ A composite below kx123 by more than the floor becomes the candidate and gets it
 otherwise kx123 stays. Cost: 7 experts (minutes each), then V4 at t91r5 and t14, about 1 h per composite on a free
 GPU; one GPU of workstation1, which has kx123's E1 and E2 (the two 2048 bases are copied there from workstation2).
 
+**Result of 2 and 3 (2026-12-09; validation, V4, t14; S minus kx123's S, paired 95%).** kx123 stays: g3_2048x2
+−0.043 [−0.60, +0.50], kx123w (edge 0.1) −0.035 [−0.17, +0.10], g3_2048x3 +0.539 [−0.05, +1.15]. g3_2048x2 has a lower
+mean (−1.00 mm) with a higher best of 10 (+0.92 mm) and a lower APD (−0.39 cm).
+
+**Result of 1 (2026-12-10; test, 5000 poses, t14).** Of the 21 pairs of the 7 rows without s10, all separated by the
+test, V4 orders 19 the same way, and all 14 pairs whose V4 gap is above the floor 0.087. Both misses are inside the
+top four: kx123 against g3_1024x2_s10 (test 0.04 mm) and g7_1024x2 against g3_1024x2_s10 (test 0.20 mm). The 1024x2
+rows are 1.6-2.9 mm ahead of the 512 rows, as expected. A tie on V4 is not a tie on the test: g5_512x5 and g3_512x2
+differ by 0.004 mm on V4 and by 0.89 mm [0.70, 1.08] on the test. Agreed with the user (2026-12-10): V4 decides
+clear gaps (about 0.5 mm or more in S); closer rows count as not distinguishable.
+
+**4. g3_2048x2 on the test at t14, outside the rule (user, 2026-12-10; written before the run).** Rule B gave it no
+test. The run asks one thing: is width worth more work, given that V4's interval is ±0.5 mm and V4's best of 10 has
+missed a test gap before (512x2 against 1024x2). It chooses nothing: the leader stays whatever it shows, and the
+report says that this row was not selected on validation. Run once.
+
+**Result of 4 (2026-12-10; test, 5000 poses, t14).** g3_2048x2: mean 76.07, best of 10 44.27 mm, APD 5.23 cm. Against
+kx123 (74.41 / 41.89 / 5.46) it is worse by 2.02 mm [1.78, 2.25] in (Δ mean + Δ best of 10) / 2: mean +1.66
+[+1.39, +1.91], best of 10 +2.38 [+2.14, +2.63]. V4 had them level (−0.04) and its mean had the opposite sign
+(−1.00 [−1.60, −0.41]). Width 2048 is not continued (one seed).
+
+**5. kx123w (upper edge 0.1) on the test at t91r5, outside the rule (user, 2026-12-10; written before the run).** V4
+has it level with kx123 (+0.03 [−0.08, +0.13] at t91r5), so rule B gave it no test. The run fills the missing cell
+between the edges 0.06 (kx123) and 0.2 (kx1234, level with kx123 on the test). Expected: level. It chooses nothing;
+in particular it must not enter a later choice of the edges, which would be made on validation only. Run once.
+
+## The edges of kx123 (plan, 2026-12-10, agreed with the user; written before any of its runs)
+
+**Question.** Do the positions of the three edges matter? Step 1 moves them without training.
+
+**Step 1: a grid of 6 settings on V4** (`expert_grid.py edges`; validation, 1000 poses, t91r5). kx123 with one edge
+moved at a time to the ends of what its experts were trained for, the other two as they are:
+
+| edge | kx123 | lower | higher | sampler steps below the edge (kx123 / lower / higher) |
+|---|---|---|---|---|
+| t1 | 0.006 | 0.004 | 0.009 | 2 / 1 / 3 |
+| t2 | 0.02 | 0.013 | 0.03 | 7 / 5 / 11 |
+| t3 | 0.06 | 0.04 | 0.09 | 23 / 15 / 35 |
+
+The last column counts the 400 uniform steps of the sampler (t from 1 to 0.0002, each resampled). Moving t1 changes
+the network of one step, so little is expected from t1.
+
+**Rule.** S on V4 at t91r5 minus kx123's S, paired bootstrap over poses, with intervals of 99.2% (5% over 6 settings).
+A setting is better when its whole interval is below 0.
+
+- None is better: the edges do not matter within these ranges as far as V4 can tell; 0.006 / 0.02 / 0.06 stay and the
+  question is closed.
+- One or more are better: the one with the lowest S goes to step 2.
+
+**Step 2, only after a better setting.** Experts trained for the new bands (×1.5 on each side, 1024x2, dropout 0.1,
+10k steps) with seeds 10 and 11, on V4 at t14 against g3_1024x2_d01 of the same seed. The new edges are taken only if
+S is lower with both seeds. No test belongs to this plan.
+
+**What it cannot give.** V4 was itself chosen by its agreement with the test, so edges chosen on it are not chosen on
+an independent validation.
+
 ## Why
 
 **Completion is decided at small noise.** The coarse pose is fixed for t between 0.02 and 0.1; below, the sampler
