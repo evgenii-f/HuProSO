@@ -546,6 +546,74 @@ entirely below 0. g3_1024x2_d01_s11 should go the same way (reported). The compa
 the APD are reported and choose nothing. The result goes into the report whatever it is, and no setting is changed
 after it.
 
+## A continuum of experts (plan, 2026-12-11; the idea agreed with the user, the grid and the rule not yet; written before any of its runs)
+
+**Question.** kx123 gives the score network three sets of parameters on three bands of t, and the number of bands
+saturated (k = 3, 5 and 7 within 0.06 of S on V4; on the test 7 bands are 0.2 mm worse than 3). Does one network
+whose parameters are a smooth function of log t do as well, and on what scale must they vary for the gain? The idea
+is the limit of infinitely many experts, as a Gaussian process is the limit of infinitely many basis functions.
+
+**Diagnostics before the plan** (on the Mac, 3000 poses of each set, the same noise for every model; scratch scripts,
+to be kept in `explore/noise_expert/` if they go into the report):
+
+- *DSM loss, kx123 − s10, per t.* On training poses −3.7, −5.4, −6.3, −5.9, −5.0, −3.1, −2.0 at t = 0.002 to 0.052
+  (8 log-spaced times); on validation poses +0.7, +0.5, +0.3, +1.3, +0.5, +0.7, +0.4. The experts fit the training
+  poses closer and held-out poses worse at every t: the gain in completion does not come from a better estimate of
+  the score on held-out poses, and it comes with memorisation at small noise. (The training logs of the experts show
+  the same: validation loss up from 54.34 to 54.94 while the training loss falls.)
+- *Weight space.* Each expert lies 47-56% of |θ_s10| away from s10. The cosine between the offsets θ_E − θ_s10 of
+  neighbours is 0.65 (E1-E2 and E2-E3) and 0.32 (E1-E3). The loss along the straight line between neighbouring
+  experts is monotone, with no barrier. So the offsets change smoothly with log t, on a scale of about 1 in log t
+  (one band); one seed and one order of the data for all three experts may add to that correlation.
+
+**Model** (`hp.models.continuum`, registered as `rsgm_continuum`):
+
+    θ(t) = θ_s10 + e(t) Σ_j w_j(t) A_j,    w_j(t) = softmax_j( −(log t − c_j)² / (2 l²) )
+
+M centres c_j evenly in log t on [0.002, 0.09], offsets A_j of every linear layer, θ_s10 frozen, the envelope e = 1 up
+to 0.06 and falling linearly in log t to 0 at 0.09 (from 0.09 on the model is s10). l → 0 gives M hard bands, l → ∞
+one offset for all t (one expert), and for fixed l and growing M a continuum, so l replaces k. A batch with one t (the
+samplers) runs one network with mixed parameters, at the cost of s10.
+
+**Training** (configs `ct*` of `scripts/train_rsgm_posedflow.py`, run root `noise_expert/continuum`): from s10 with
+the offsets at zero, on the times of kx123's three experts (a band with equal probability, then t uniform in it),
+dropout 0.1, lr 5e-4, 10k steps of batch 12288: as many samples as the three experts together and as many optimizer
+steps as each of them.
+
+**Step 1: a grid of 4 settings**, one training and one V4 row each (seed 10, t14, 1000 poses):
+
+| row | M | l (log t) |
+|---|---|---|
+| ct1 | 1 | ∞ (one expert on the cascade's times) |
+| ct16_l0.25 | 16 | 0.25 (about the spacing of the centres; near 16 hard bands) |
+| ct16_l0.5 | 16 | 0.5 |
+| ct16_l1.0 | 16 | 1.0 (about the correlation length of kx123's offsets) |
+
+**Step 2** (only if the chosen row has a finite l and is not worse than kx123): ct32 at the chosen l.
+
+**Rule.**
+
+1. The chosen row is the one with the lowest S on V4 at t14 among step 1.
+2. Against kx123: better if S − S(kx123) < −0.087 (rule B's floor), worse if > +0.087, level otherwise.
+3. If it is level or better, it runs once on the test at t14 (5000 poses); if worse, no test and no step 2.
+4. Step 2: |S(ct32) − S(ct16)| ≤ 0.087 means the limit in M is reached at M = 16.
+5. Reported whatever they are: S against l (the curve from 16 near-hard bands to one expert), Δ mean, Δ best10 and
+   APD against kx123, and the DSM loss on training and validation poses of every row (memorisation).
+
+**Expectations** (written now, not part of the rule): ct16 at l = 0.25-0.5 level with kx123; ct1 worse; if the gain
+needs capacity that is local in t (the memorisation above), S rises with l.
+
+**What it cannot show.** One seed per row. The settings of t14 are tuned for s10. The budget matches the cascade's
+in samples and optimizer steps, but AdamW's weight decay pulls the offsets towards s10, not the weights towards 0,
+and the envelope fades over [0.06, 0.09] instead of switching at 0.06 (moving kx123's upper edge from 0.06 to 0.1
+changed nothing on the test). A level result says that sharing parameters across t smoothly does not hurt, not that
+the continuum is needed.
+
+**Checks done** (on the Mac): 11 tests in `tests/test_continuum.py` and the model contract; built from kx123's experts
+with l = 1e-3 and centres whose midpoints are 0.006 and 0.02, the continuum gives kx123's score below 0.06 (largest
+difference 4.6e-4 at scores up to 767, float32); the one-t path (mixed parameters kept per time in eval mode) costs s10 plus 9% in a completion run (20 poses, t14, MPS: 347 s against 317 s; without keeping them 762 s, as resampling repeats each time 15 times); a training step at M = 16
+costs 12 times s10's (MPS); a 30-step training runs end to end (the base stays s10, the model loads).
+
 ## Why
 
 **Completion is decided at small noise.** The coarse pose is fixed for t between 0.02 and 0.1; below, the sampler
