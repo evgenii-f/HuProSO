@@ -11,6 +11,7 @@ The sequence files are Python pickles. They are read by an unpickler that allows
     PYTHONPATH=src python explore/noise_expert/fresh_3dpw.py            # build
     PYTHONPATH=src python explore/noise_expert/fresh_3dpw.py --check    # distance to the training poses
     PYTHONPATH=src python explore/noise_expert/fresh_3dpw.py --summary  # the rows (cache_3dpw) and the rule
+    PYTHONPATH=src python explore/noise_expert/fresh_3dpw.py --detail   # kx123 - s10 per occlusion, pose, sequence
 
 The rows are evaluated into their own cache, ~/data/experiments/completion/cache_3dpw (commands in the plan).
 """
@@ -141,9 +142,34 @@ def summary():
               f"{'confirmed' if hi < 0 else 'not confirmed'}")
 
 
+def detail():
+    """kx123 against s10 on 3DPW: per occlusion (with DPoser), per pose, per sequence."""
+    rows = {name: ROWS[name] for name in ("s10", "kx123", "DPoser full, authors' settings")}
+    print("Mean / best of 10 per occlusion (mm)\n")
+    print("| occlusion | " + " | ".join(rows) + " |")
+    print("|---" * (len(rows) + 1) + "|")
+    for o in OCC:
+        cells = []
+        for row in rows.values():
+            e = torch.load(CACHE / row / f"{o}_metrics.pt", weights_only=True)["plain"]["mpvpe"].double()
+            e = e * 1000 if e.mean() < 10 else e
+            cells.append(f"{e.mean(1).mean():.1f} / {e.min(1).values.mean():.1f}")
+        print(f"| {o} | " + " | ".join(cells) + " |")
+    s, k = per_pose(ROWS["s10"]), per_pose(ROWS["kx123"])
+    d = (k[0] + k[1] - s[0] - s[1]) / 2  # [poses], averaged over the occlusions
+    print(f"\nkx123 - s10, (d mean + d best10) / 2 per pose: worse in {(d > 0).mean():.1%} of {len(d)} poses, "
+          f"median {np.median(d):+.2f} mm")
+    labels = np.array([x.split("/")[0] for x in json.loads((OUT / "labels.json").read_text())[::10][:len(d)]])
+    per_seq = {q: d[labels == q].mean() for q in dict.fromkeys(labels)}
+    worse = sum(v > 0 for v in per_seq.values())
+    print(f"per sequence: worse in {worse} of {len(per_seq)}, from {min(per_seq.values()):+.1f} to "
+          f"{max(per_seq.values()):+.1f} mm")
+
+
 if __name__ == "__main__":
     a = argparse.ArgumentParser()
     a.add_argument("--check", action="store_true")
     a.add_argument("--summary", action="store_true")
+    a.add_argument("--detail", action="store_true")
     args = a.parse_args()
-    check() if args.check else summary() if args.summary else build()
+    check() if args.check else summary() if args.summary else detail() if args.detail else build()
