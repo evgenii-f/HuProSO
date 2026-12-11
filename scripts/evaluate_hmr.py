@@ -13,6 +13,8 @@ checkpoint (EMA weights, as their vecfield.eval()), lr 0.1 in both stages, one b
 shape priors and the running cost. --body-iters sets its 400 steps, --ode-steps its 100.
 --prior rsgm-dflow runs an RSGM model (--model) in exactly that procedure: D-Flow through its probability flow ODE
 (hp.models.dflow.ScorePrior: 100 geodesic Euler steps from t = 1 to eps, uniform noise), the toes fitted freely.
+--prior rsgm-dflow takes the settings of a D-Flow study (scripts/tune_hmr.py --procedure dflow) by --lr, --camera-lr,
+--running-weight, --guess-weight, --ode-sampler, --ode-schedule and --ode-steps; the defaults are PoseD-Flow's.
 --prior rsgm-posterior is rsgm-dflow started at a posterior sample of the same model given the keypoints
 (hp.hmr.posterior.PosteriorDFlowFitter, --sigma-y; chosen on 3DPW, explore/hmr/posterior_dflow.py):
 
@@ -48,7 +50,7 @@ POSEDFLOW = "~/data/posedflow_ckpt/checkpoints/epoch-009_step-0_loss-0.0000.ckpt
 
 
 def make_prior(kind: str, model_dir, device, denoise_steps: int = 1, ode_steps: int = 100, times=None,
-               scale: float = 1.0):
+               scale: float = 1.0, guess_weight: float = 0.75, ode_sampler: str = "euler", ode_schedule: str = "uniform"):
     if kind == "none":
         return NoPrior(), None
     if kind == "posedflow":
@@ -57,7 +59,8 @@ def make_prior(kind: str, model_dir, device, denoise_steps: int = 1, ode_steps: 
     if kind in ("rsgm-dflow", "rsgm-posterior"):
         path = Path(model_dir).expanduser()
         weights = "weights_ema" if (path / "weights_ema.pt").is_file() else "weights"
-        options = dict(guess_weight=0.75) if kind == "rsgm-dflow" else dict(invert=True, guess_weight=1.0)
+        options = dict(guess_weight=guess_weight) if kind == "rsgm-dflow" else dict(invert=True, guess_weight=1.0)
+        options.update(sampler=ode_sampler, schedule=ode_schedule)
         return ScorePrior(load_model(path, device=device, weights=weights), ode_steps, **options), weights
     path = Path(model_dir).expanduser()
     weights = "weights_ema" if (path / "weights_ema.pt").is_file() else "weights"
@@ -96,6 +99,10 @@ def main():
     parser.add_argument("--lr", type=float, help="Adam lr (default: 0.01 for SDS, 0.1 for D-Flow)")
     parser.add_argument("--camera-lr", type=float, help="Adam lr of the camera stage (default: --lr)")
     parser.add_argument("--ode-steps", type=int, default=100, help="posedflow: Euler steps of the flow")
+    parser.add_argument("--running-weight", type=float, default=50.0, help="D-Flow: weight of the running cost")
+    parser.add_argument("--guess-weight", type=float, default=0.75, help="rsgm-dflow: start mix w (PoseD-Flow 0.75)")
+    parser.add_argument("--ode-sampler", choices=["euler", "heun"], default="euler", help="rsgm-dflow / -posterior")
+    parser.add_argument("--ode-schedule", choices=["uniform", "edm"], default="uniform", help="rsgm-dflow / -posterior")
     parser.add_argument("--sigma-y", type=float, help="rsgm-posterior: noise of the keypoints of the sampler")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--out", default="~/data/experiments/hmr")
@@ -110,7 +117,7 @@ def main():
         ehf = ehf.take(args.limit)
     body = SMPLX(device=args.device)
     prior, weights = make_prior(args.prior, args.model, args.device, args.denoise_steps, args.ode_steps, args.times,
-                                args.scale)
+                                args.scale, args.guess_weight, args.ode_sampler, args.ode_schedule)
     flip = args.flip or ("batch" if args.protocol == "theirs" else "image")
     dflow = args.prior in ("posedflow", "rsgm-dflow", "rsgm-posterior")
     if (args.prior == "rsgm-posterior") != (args.sigma_y is not None):
@@ -119,7 +126,7 @@ def main():
     settings = FitSettings(lr=args.lr or (0.1 if dflow else 1e-2), camera_lr=args.camera_lr,
                            camera_iters=args.camera_iters,
                            body_iters=args.body_iters or 100, flip=flip)
-    dflow_settings = DFlowSettings(iters=args.body_iters or 400) if dflow else None
+    dflow_settings = DFlowSettings(iters=args.body_iters or 400, running_weight=args.running_weight) if dflow else None
     start = initial(ehf, body, args.protocol, MEAN_PARAMS, None if ehf.boxes is not None else BEND_POSE)
     keypoints = ehf.keypoints.to(args.device)
     fitter = Fitter(body, prior, settings)
@@ -129,6 +136,8 @@ def main():
     record = {"name": args.name, "prior": args.prior, "model": args.model, "weights": weights,
               "protocol": args.protocol, "source": args.source, "synthetic": args.valid, "times": args.times, "scale": args.scale, "denoise_steps": args.denoise_steps, "settings": asdict(settings),
               "dflow": asdict(dflow_settings) if dflow else None, "ode_steps": args.ode_steps if dflow else None,
+              "guess_weight": args.guess_weight if args.prior == "rsgm-dflow" else None,
+              "ode_sampler": args.ode_sampler if dflow else None, "ode_schedule": args.ode_schedule if dflow else None,
               "posterior": asdict(posterior) if posterior else None,
               "images": len(ehf), "seeds": {}}
     fits = {}
