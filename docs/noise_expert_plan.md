@@ -523,6 +523,29 @@ Moving an edge down changes nothing within ±0.04 mm; moving it up costs 0.12-0.
 three. So the lower expert is at least as good as the next one at the times where both were trained, and kx123's
 edges sit at or just above the best place. Step 2 is not run.
 
+## Check on 3DPW (plan, 2026-12-11, agreed with the user; written before any of its runs)
+
+**Why.** The cascade was found with the AMASS test: the first validation rejected it, the test brought it back, and
+V4 was chosen by its agreement with the test. So no number of this line comes from a selection on an independent
+validation. This check runs the frozen models once on poses that no part of the line has seen.
+
+**Data.** The body poses of 3DPW's test split (24 sequences, every person and frame with a valid camera pose,
+`explore/noise_expert/fresh_3dpw.py`, `~/data/AMASS_rotations_3dpw`), under PoseD-Flow's protocol unchanged: every
+10th pose, whole batches of 500, so 3500 poses. SMPL joints 1-21 are those of SMPL+H. Their median angle to the
+nearest training pose is 13.3° (quartiles 11.1-15.8°), against 9.7° (7.9-13.1°) for the AMASS test: farther from
+training. BMLmovi, the second set proposed, is left for later (user, 2026-12-11).
+
+**Rows** (each once, 4 occlusions, 10 hypotheses, `--together --batch 250`, cache `completion/cache_3dpw`):
+
+- s10, kx123 and g3_1024x2_d01_s11 (the cascade's seed control) at t14, the setting chosen for s10 on validation;
+- DPoser full with the authors' settings, and its point t3 (tuned, labelled as such);
+- PoseD-Flow, the authors' checkpoint and settings.
+
+**Rule.** kx123 is confirmed on 3DPW if (Δ mean + Δ best of 10) / 2 against s10 has its paired 95% interval
+entirely below 0. g3_1024x2_d01_s11 should go the same way (reported). The comparison with DPoser and PoseD-Flow and
+the APD are reported and choose nothing. The result goes into the report whatever it is, and no setting is changed
+after it.
+
 ## Why
 
 **Completion is decided at small noise.** The coarse pose is fixed for t between 0.02 and 0.1; below, the sampler
