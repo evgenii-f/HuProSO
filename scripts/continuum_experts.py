@@ -1,0 +1,140 @@
+"""A continuum of experts (docs/noise_expert_plan.md, "A continuum of experts"; hp.models.continuum): s10 plus M offsets
+of its parameters mixed smoothly in log t with a length l, trained on the times of kx123's experts, against kx123 on V4
+at t14 (S against s10's V4 front, rule B's floor 0.087).
+
+    # 1. train (configs ct1, ct16_l0.25, ct16_l0.5, ct16_l1.0 of scripts/train_rsgm_posedflow.py)
+    python scripts/train_rsgm_posedflow.py --config ct1 ct16_l0.25 --seeds 10 --check 0 \\
+        --run-root ~/data/experiments/noise_expert/continuum --device cuda:0
+    # 2. V4 at t14 (1000 poses) of the trained rows
+    python scripts/continuum_experts.py v4 --only ct1 ct16_l0.25 --device cuda:0
+    # 3. on the Mac, after copying the caches back: the table and the rule
+    python scripts/continuum_experts.py summary
+    # 4. the test of the chosen row (t14, 5000 poses), once, if the rule says so
+    python scripts/continuum_experts.py test --only ct16_l0.5 --device cuda:0
+"""
+import argparse
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "scripts"))
+
+from expert_grid import POINT, complete, evaluate_v4, v4_fronts, v4_row  # noqa: E402
+
+RUNS = Path("~/data/experiments/noise_expert/continuum").expanduser()
+STEP1 = ["ct1", "ct16_l0.25", "ct16_l0.5", "ct16_l1.0"]  # l infinite, then l = 0.25, 0.5, 1 in log t
+STEP2 = ["ct32_l0.25", "ct32_l0.5", "ct32_l1.0"]  # the limit check: M = 32 at the chosen length only
+FLOOR = 0.087  # rule B: |S(s10 seed) - S(s11 seed)| of the cascade recipe at t14
+
+
+def run_of(config: str) -> Path:
+    return RUNS / f"rsgm_posedflow_{config}_s10" / "run_0001"
+
+
+def label(config: str) -> str:
+    return f"{config} V4 t14"
+
+
+def length_of(config: str) -> str:
+    return "infinite (one offset)" if config == "ct1" else config.split("_l")[1]
+
+
+def cmd_v4(args):
+    for config in args.only or STEP1:
+        run = run_of(config)
+        if not (run / "weights_ema.pt").exists():
+            print(f"{config}: no finished run at {run}, skipped", flush=True)
+            continue
+        evaluate_v4(label(config), run, [], args.device)
+
+
+def cmd_test(args):
+    for config in args.only:
+        subprocess.run([sys.executable, "-u", str(ROOT / "scripts/evaluate.py"), "completion",
+                        "--run", f"{config}_T_t14={run_of(config)}", "--like", POINT, "--split", "test",
+                        "--together", "--batch", "250", "--device", args.device], check=True, cwd=ROOT)
+
+
+def cmd_summary(args):
+    F, G = v4_fronts()
+    sys.path.insert(0, str(ROOT / "explore/noise_expert"))
+    from front_gap import at, per_pose
+
+    base, kx = per_pose(v4_row("s10 V4 t14")), per_pose(v4_row("kx123 V4 t14"))
+    a0, n = base[2].mean(), len(base[0])
+    draws = np.random.default_rng(0).integers(0, n, (20000, n))
+
+    def s_of(row):
+        """S on all poses, and on every bootstrap draw (the same draws for every row)."""
+        d = [v - b for v, b in zip(row, base)]
+
+        def s(dm, db, da):
+            return ((dm - (at(F, a0 + da) - at(F, a0))) + (db - (at(G, a0 + da) - at(G, a0)))) / 2
+
+        return s(*(x.mean() for x in d)), s(*(x[draws].mean(1) for x in d))
+
+    ref, ref_draws = s_of(kx)
+    print(f"\nA continuum of experts on V4 at t14 (1000 poses; Δ against kx123, whose S is {ref:+.3f}; mm, cm; "
+          f"paired 95% intervals; rule B's floor {FLOOR})\n")
+    print("| row | M | length (log t) | Δ mean | Δ best10 | Δ APD | S | S − kx123 [95%] | against kx123 |")
+    print("|---|---|---|---|---|---|---|---|---|")
+    scores = {}
+    for config in STEP1 + STEP2:
+        if not complete(label(config)):
+            if config in STEP1:
+                print(f"| {config} | | {length_of(config)} | missing | | | | | |")
+            continue
+        row = per_pose(v4_row(label(config)))
+        value, boot = s_of(row)
+        lo, hi = np.quantile(boot - ref_draws, [0.025, 0.975])
+        dm, db, da = ((x - y).mean() for x, y in zip(row, kx))
+        gap = value - ref
+        verdict = "better" if gap < -FLOOR else "worse" if gap > FLOOR else "level"
+        scores[config] = value
+        m = 1 if config == "ct1" else int(config[2:].split("_")[0])
+        print(f"| {config} | {m} | {length_of(config)} | {dm:+.2f} | {db:+.2f} | {da:+.3f} | {value:+.3f} | "
+              f"{gap:+.3f} [{lo:+.3f}, {hi:+.3f}] | {verdict} |")
+    first = {c: s for c, s in scores.items() if c in STEP1}
+    if len(first) < len(STEP1):
+        print(f"\nRule: waits for all of step 1 ({len(first)} of {len(STEP1)} rows there).")
+        return
+    chosen = min(first, key=first.get)
+    gap = first[chosen] - ref
+    print(f"\nRule, step 1: the chosen row is {chosen} (S {first[chosen]:+.3f}); against kx123 {gap:+.3f}: "
+          f"{'better' if gap < -FLOOR else 'worse' if gap > FLOOR else 'level'}.")
+    if gap > FLOOR:
+        print("Worse than kx123: no step 2 and no test.")
+        return
+    print(f"Test: {chosen} once on the test at t14 (5000 poses).")
+    if chosen == "ct1":
+        print("Step 2: none (one offset has no M).")
+        return
+    twin = chosen.replace("ct16", "ct32")
+    if twin in scores:
+        d = scores[twin] - first[chosen]
+        print(f"Step 2: {twin} − {chosen} = {d:+.3f}: the limit in M is "
+              f"{'reached at M = 16' if abs(d) <= FLOOR else 'not reached at M = 16'}.")
+    else:
+        print(f"Step 2: train and evaluate {twin}.")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    v = sub.add_parser("v4", help="V4 at t14 of the trained rows")
+    v.add_argument("--only", nargs="+", default=None, choices=STEP1 + STEP2)
+    v.add_argument("--device", default="cuda:0")
+    sub.add_parser("summary", help="the table and the rule (on the Mac)")
+    t = sub.add_parser("test", help="the test row of the chosen setting (t14, 5000 poses)")
+    t.add_argument("--only", nargs=1, required=True, choices=STEP1 + STEP2)
+    t.add_argument("--device", default="cuda:0")
+    args = p.parse_args()
+    {"v4": cmd_v4, "summary": cmd_summary, "test": cmd_test}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()

@@ -323,6 +323,22 @@ for _k in GRID_K:
                 CONFIGS[f"g{_k}_{_i}_{_size}_{_d}"] = CONFIGS[_cell] + [
                     f"model.args.loss_t_min={_lo}", f"model.args.loss_t_max={_hi}", f"model.args.dropout={_p}",
                     f"train.init_weights={_init}", "train.max_iterations=10000", "train.lr=5e-4"]
+# A continuum of experts (docs/noise_expert_plan.md, "A continuum of experts"; hp.models.continuum): the parameters of
+# s10 plus M offsets mixed smoothly in log t (length l), trained from s10 with the offsets at zero (s10 frozen) on the
+# times of kx123's three experts (a band with equal probability, then t uniform in it), dropout 0.1, 10k steps of batch
+# 12288 at lr 5e-4: as many samples as the three experts together (3 x 10k x 4096) and 10k optimizer steps, as each of
+# them. ct{M}_l{l}; ct1: one offset for all t (l infinite, one expert on the same times).
+# --run-root ~/data/experiments/noise_expert/continuum
+CONTINUUM = CONFIGS["fact_RDW"] + [
+    "model.name=rsgm_continuum", "model.args.loss_t_max=0.09", "model.args.dropout=0.1",
+    "model.args.bands=[[0.002,0.009],[0.004,0.03],[0.013,0.09]]",
+    "model.args.t_low=0.002", "model.args.t_full=0.06", "model.args.t_off=0.09",
+    "train.init_weights=~/data/experiments/factorial/rsgm_posedflow_fact_RDW_s10/run_0001",
+    "train.max_iterations=10000", "train.lr=5e-4", "train.batch_size=12288",
+    "train.checkpoint_every=0"]  # the final checkpoint only: a run of M = 16 holds 71M parameters
+CONFIGS["ct1"] = CONTINUUM + ["model.args.centres=1", "model.args.length=null"]
+for _m, _l in ((16, "0.25"), (16, "0.5"), (16, "1.0"), (32, "0.25"), (32, "0.5"), (32, "1.0")):
+    CONFIGS[f"ct{_m}_l{_l}"] = CONTINUUM + [f"model.args.centres={_m}", f"model.args.length={_l}"]
 STD_FLOOR = 0.1  # the smallest std of a descriptor (ace_statistics): |z| <= 20 at any noise
 # ----------------------------------------------------------------------------------------
 
