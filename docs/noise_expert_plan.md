@@ -546,6 +546,13 @@ entirely below 0. g3_1024x2_d01_s11 should go the same way (reported). The compa
 the APD are reported and choose nothing. The result goes into the report whatever it is, and no setting is changed
 after it.
 
+**Result (2026-12-11; test, 3500 poses, workstation2; `fresh_3dpw.py --summary`).** Not confirmed: kx123 against
+s10, (Δ mean + Δ best of 10) / 2 = +20.20 [+19.58, +20.81] mm; g3_1024x2_d01_s11 +21.20 [+20.57, +21.85]. s10
+138.54 / 88.26 / 7.65 (mean / best of 10 / APD), kx123 162.38 / 104.82 / 8.95; DPoser (authors' settings) +2.06
+[+1.26, +2.88], DPoser t3 +11.46, PoseD-Flow +5.68 against s10. The cascade is not adopted. Diagnostics (denoising
+loss per t, where completions land, a retrieval baseline, the energy score) are in the
+[report](experiments/2026-12-02_small_noise_expert.md).
+
 ## A continuum of experts (plan, 2026-12-11; the idea agreed with the user, the grid and the rule not yet; written before any of its runs)
 
 **Question.** kx123 gives the score network three sets of parameters on three bands of t, and the number of bands
