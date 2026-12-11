@@ -18,6 +18,8 @@ SMALL = {  # arguments that make the model small enough for a test
     "rsgm_multiband": {"hidden": [32, 32], "sample_steps": 5, "likelihood_steps": 5, "edges": [0.1, 0.3], "blend": 1.2,
                        "experts": [{"hidden": [16, 16], "loss_t_max": 0.15},
                                    {"hidden": [16, 16], "loss_t_min": 0.08, "loss_t_max": 0.4}]},
+    "rsgm_continuum": {"hidden": [32, 32], "sample_steps": 5, "likelihood_steps": 5, "centres": 3, "length": 0.5,
+                       "t_low": 0.01, "t_full": 0.2, "t_off": 0.4, "bands": [[0.01, 0.1], [0.05, 0.4]]},
     "poserfm": {"hidden": [32, 32], "sample_steps": 5, "likelihood_steps": 5},
     "posedflow": {"d_model": 32, "num_layers": 3, "sample_steps": 5, "likelihood_steps": 5},
     "dposer": {"hidden": 32, "embed": 16, "blocks": 1, "sample_steps": 5},

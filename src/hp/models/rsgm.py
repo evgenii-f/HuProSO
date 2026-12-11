@@ -574,13 +574,18 @@ class RSGM(PoseModel):
             if self.net_kind == "mace":
                 return self._unscale(self.net(x, global_rotations(x), level), t, x.dtype)
             features = torch.cat(inputs + ([] if f is None else [f]), dim=1)
-            return self._unscale(self.net(features, level), t, x.dtype)
+            return self._unscale(self._net(t, features, level), t, x.dtype)
         inputs.append(t_col)
         if self.time_features:  # frequencies pi, 2 pi, 4 pi, ...: periods from 2 down to 2^(2 - K) in t
             angles = t_col * (math.pi * 2.0 ** torch.arange(self.time_features, device=x.device, dtype=x.dtype))
             inputs += [torch.sin(angles), torch.cos(angles)]
         features = torch.cat(inputs + ([] if f is None else [f]), dim=1)
-        return self._unscale(self.net(features), t, x.dtype)
+        return self._unscale(self._net(t, features), t, x.dtype)
+
+    def _net(self, t: torch.Tensor, *inputs: torch.Tensor) -> torch.Tensor:
+        """The score network on its inputs; t [B] are the times (unused here: hp.models.continuum mixes the parameters
+        of the network by t)."""
+        return self.net(*inputs)
 
     def _unscale(self, out: torch.Tensor, t: torch.Tensor, dtype) -> torch.Tensor:
         """The output [B, 3J] of the network divided by std (per joint with joint_scale), as [B, J, 3]; with joint_cov
