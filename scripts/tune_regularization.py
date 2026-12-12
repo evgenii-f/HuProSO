@@ -82,9 +82,10 @@ BATCH = 250                                       # completion batch with --toge
 STEPS = 30_000                                    # the network's steps at batch 4096: 123M poses
 EDGES = (0.006, 0.02, 0.06)                       # kx123: E1 below 0.006, E2 to 0.02, E3 to 0.06, s10 above
 KEYS = ("mean", "best", "w", "den100")            # the four numbers of the objective
-LEADERS = dict(mean=None, best=None,  # completion on V4: --leaders reads them from REFS
-               w=14.389,              # DPoser, their full, 1000 steps (PoseD-Flow, midpoint 100: 14.903)
-               den100=31.73)          # PoseD-Flow, their checkpoint (DPoser, authors' settings: 32.23)
+LEADERS = dict(mean=85.149, best=51.661,  # completion on V4 (--leaders): DPoser, their full, authors' settings
+               # (PoseD-Flow, their checkpoint: 91.009 / 58.693 mm)
+               w=14.389,                 # DPoser, their full, 1000 steps (PoseD-Flow, midpoint 100: 14.903)
+               den100=31.73)             # PoseD-Flow, their checkpoint (DPoser, authors' settings: 32.23)
 NORM = dict(mean=80.0, best=45.0, w=14.389, den100=31.73)  # the normalizers of the J that Optuna stores: fixed for
 # the whole study (any positive constants give the same order of the trials)
 REFS = "~/data/experiments/completion/cache_v4refs"  # the leaders' completion on V4 (scripts/evaluate.py --models)
@@ -275,12 +276,6 @@ def evaluate_model(label: str, folder: Path, device: str, out: Path, split: str 
     name, argv = commands["completion"]
     numbers.update(completion_numbers(evaluate(argv)[name][1]))
     gc.collect()
-    try:
-        import torch
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-    except ImportError:
-        pass
     return numbers
 
 
@@ -344,8 +339,11 @@ def create_study(args, worker: int = 0):
 
 
 def ranked_trials(args) -> tuple:
-    """(complete trials by J, best first; the others)."""
+    """(complete trials by J, best first; the others); a study without a database is not created here."""
     import optuna
+    if not (args.study_dir / "optuna.db").is_file():
+        print(f"no database {args.study_dir / 'optuna.db'}", file=sys.stderr)
+        return [], []
     trials = create_study(args).get_trials(deepcopy=False)
     done = [t for t in trials if t.state == optuna.trial.TrialState.COMPLETE]
     return sorted(done, key=lambda t: t.value), [t for t in trials if t.state != optuna.trial.TrialState.COMPLETE]
@@ -492,6 +490,9 @@ def main() -> int:
     args.study_dir = Path(STUDY_DIR).expanduser() / args.study / ("smoke" if args.smoke else "")
     args.n_trials = 1 if args.smoke else args.n_trials or STUDIES[args.study]["n_trials"]
     args.leaders = None if None in LEADERS.values() else dict(LEADERS)
+    if args.device.startswith("cuda") and not (args.dry_run or args.summary):
+        import torch
+        torch.cuda.set_device(torch.device(args.device))  # a call that names no GPU lands here, not on GPU 0
     if args.dry_run:
         dry_run(args)
         return 0
