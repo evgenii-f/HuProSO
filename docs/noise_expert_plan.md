@@ -621,6 +621,62 @@ with l = 1e-3 and centres whose midpoints are 0.006 and 0.02, the continuum give
 difference 4.6e-4 at scores up to 767, float32); the one-t path (mixed parameters kept per time in eval mode) costs s10 plus 9% in a completion run (20 poses, t14, MPS: 347 s against 317 s; without keeping them 762 s, as resampling repeats each time 15 times); a training step at M = 16
 costs 12 times s10's (MPS); a 30-step training runs end to end (the base stays s10, the model loads).
 
+**Result of step 1** (2026-12-12, workstation1 GPU0; V4 at t14, 1000 poses; `scripts/continuum_experts.py summary`;
+Δ against kx123, S against s10's V4 front, paired 95% intervals):
+
+| row | l (log t) | Δ mean | Δ best10 | Δ APD | S | S − kx123 [95%] | against kx123 |
+|---|---|---|---|---|---|---|---|
+| kx123 | (3 hard bands) | 0 | 0 | 0 | −3.357 | 0 | |
+| ct16_l0.25 | 0.25 | +0.77 | −0.41 | +0.256 | −3.177 | +0.180 [−0.095, +0.455] | worse |
+| ct16_l0.5 | 0.5 | +1.07 | −0.09 | +0.252 | −2.866 | +0.491 [+0.194, +0.786] | worse |
+| ct16_l1.0 | 1.0 | +1.16 | +0.09 | +0.244 | −2.731 | +0.626 [+0.291, +0.963] | worse |
+| ct1 | ∞ (one offset) | +0.96 | +0.72 | +0.070 | −2.517 | +0.840 [+0.459, +1.225] | worse |
+
+By the rule the chosen row is ct16_l0.25, worse than kx123 by 0.180 (above the floor 0.087, though its interval
+holds 0): no step 2 and no test. Every row is better than s10 (S < 0), and S rises steadily with l, from the most local
+offsets (near 16 hard bands) to one offset for all t. On V4 the gain needs parameters that differ on short ranges of
+log t; sharing them smoothly across t gives part of it back. This fits the diagnostics above: what V4 rewards here is
+a closer fit to training-like poses at small noise, and smoothing in t limits it. The continuum rows also have an APD
+higher by 0.25 cm than kx123. Read with the 3DPW check, where kx123 is 20 mm worse than s10: V4 cannot say whether
+smoothing would help on poses far from training, and that was not tested (the user kept the V4 rule, 2026-12-12).
+
+Run note: the log looks like a second start of the chain on GPU0 while the first still ran. The second start
+truncated the log (the training lines are lost; `history.json` of each run keeps the losses), and both seem to have
+computed the V4 row of ct16_l1.0, with the same numbers.
+
+**Check on 3DPW validation (plan, 2026-12-12, asked by the user; written before its completion runs).** How the
+continuum behaves on poses far from training. It is descriptive: it chooses nothing, and the V4 decision above stands.
+Data: the 12 validation sequences of 3DPW (`explore/noise_expert/fresh_3dpw.py --split validation`,
+`~/data/AMASS_rotations_3dpw_valid`; 10413 poses, 1000 under PoseD-Flow's protocol). Their median angle to the
+nearest training pose is 14.9° (quartiles 12.4-18.2°), against 9.7° for the AMASS test. The 3DPW test split is not
+used.
+
+First, the denoising loss per band (Mac, `explore/noise_expert/dsm_bands.py`): the row minus s10, paired on the same
+noise, the mean of 4 log-spaced t per band, 95% bootstrap intervals over the poses, % of s10's loss. 3DPW
+validation, 1000 poses:
+
+| row | [0.002, 0.006) | [0.006, 0.02) | [0.02, 0.06) |
+|---|---|---|---|
+| s10 (loss) | 71.89 | 75.78 | 62.48 |
+| kx123 | +1.51 [+0.53, +2.99] (+2.1%) | +7.98 [+7.33, +8.60] (+10.5%) | +5.35 [+4.93, +5.72] (+8.6%) |
+| ct16_l0.25 | +10.66 [+2.42, +26.11] (+14.8%) | +10.33 [+7.53, +15.57] (+13.6%) | +7.13 [+6.68, +7.54] (+11.4%) |
+| ct16_l0.5 | +7.83 [+1.02, +20.89] (+10.9%) | +8.86 [+7.66, +10.75] (+11.7%) | +6.89 [+6.45, +7.30] (+11.0%) |
+| ct16_l1.0 | +8.43 [+1.16, +22.72] (+11.7%) | +7.82 [+7.18, +8.46] (+10.3%) | +5.32 [+4.87, +5.72] (+8.5%) |
+| ct1 | +2.53 [+2.08, +2.96] (+3.5%) | +1.47 [+0.76, +2.14] (+1.9%) | −0.81 [−1.29, −0.40] (−1.3%) |
+
+On 3000 training poses every row fits closer than s10, by 8-15% of its loss; the ct16 rows fit closer than kx123 in
+the two upper bands (−14 to −15% against −13.6% and −11.4%). On the AMASS test (2000) and V4 (1000) all differences
+stay within ±1.6%. On 3DPW the ct16 rows are worse than kx123, and their band 1 is heavy-tailed: a few poses get very
+large losses, hence the wide intervals. ct1, one offset shared by all t, fits training poses almost as closely
+(−8.4 / −14.1 / −9.6%) yet is only +3.5 / +1.9 / −1.3% from s10 on 3DPW. Among the ct16 rows a longer length helps
+a little (band 2: +13.6% at 0.25, +10.3% at 1.0). ct1 is far from all of them, and this grid cannot tell whether
+that comes from the infinite length or from having one offset the size of the network instead of 16.
+
+Then completion, once per row: s10, kx123, ct1, ct16_l0.25, ct16_l0.5 and ct16_l1.0 at t14, 4 occlusions, 10
+hypotheses, `--split test --together --batch 250 --rotations ~/data/AMASS_rotations_3dpw_valid`, cache
+`completion/cache_3dpw_valid`, workstation1; table with `fresh_3dpw.py --split validation --summary`. Expected from
+the loss above: ct1 close to s10, the ct16 rows at or beyond kx123's +20 mm (kx123 on the 3DPW test).
+
 ## Why
 
 **Completion is decided at small noise.** The coarse pose is fixed for t between 0.02 and 0.1; below, the sampler
