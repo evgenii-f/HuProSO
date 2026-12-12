@@ -198,3 +198,45 @@ class ContinuumRSGM(RSGM):
                                    f"{result.unexpected_keys}")
             return result
         return super().load_state_dict(state_dict, strict=strict, assign=assign)
+
+
+def cascade_centres(edges: Sequence[float]) -> list:
+    """Times of k centres whose midpoints in log t are the k - 1 inner edges of a cascade (edges[:-1]): the middle
+    centres at the geometric means of neighbouring inner edges, the outer two mirrored. For k = 3 (two inner edges)
+    the midpoints are the edges exactly; for more experts only when the inner edges are evenly spaced in log t."""
+    inner = [float(e) for e in edges[:-1]]
+    if len(inner) < 2:
+        raise ValueError(f"needs at least 3 experts (2 inner edges) to place the centres, got edges {list(edges)}.")
+    middle = [math.sqrt(a * b) for a, b in zip(inner[:-1], inner[1:])]
+    return [inner[0] ** 2 / middle[0]] + middle + [inner[-1] ** 2 / middle[-1]]
+
+
+def from_cascade(cascade: RSGM, length: float, centres: Optional[Sequence[float]] = None,
+                 t_low: float = 0.002) -> "ContinuumRSGM":
+    """A continuum built from the trained experts of a cascade (an `rsgm_multiband`), with no training: its base, and
+    the offsets A_j = theta_expert_j - theta_base, one centre per expert (cascade_centres by default). The envelope is
+    a step at the cascade's last edge (t_full = t_off = edges[-1]), as the cascade hands over to its base there, so
+    the two differ only in how the experts share t: a short length gives the cascade back, a longer one mixes the
+    weights of neighbouring experts smoothly in log t."""
+    if cascade.build_args.get("name") != "rsgm_multiband":
+        raise ValueError(f"made for an rsgm_multiband, got {cascade.build_args.get('name')}.")
+    edges = list(cascade.edges)
+    centres = cascade_centres(edges) if centres is None else [float(c) for c in centres]
+    if len(centres) != len(cascade.experts):
+        raise ValueError(f"one centre per expert: {len(centres)} centres, {len(cascade.experts)} experts.")
+    from hp.models.registry import build_model
+    args = {k: v for k, v in cascade.build_args.items() if k not in ("name", "num_joints", "experts", "edges", "blend")}
+    model = build_model("rsgm_continuum", cascade.num_joints, centres=centres, length=length, t_low=t_low,
+                        t_full=edges[-1], t_off=edges[-1], **args)
+    base = {k: v for k, v in cascade.state_dict().items() if not k.startswith("experts.")}
+    model.load_state_dict(base)
+    model = model.to(next(cascade.parameters()).dtype)
+    with torch.no_grad():
+        for key, name in model._linears.items():
+            b = model.net.get_submodule(name)
+            for j, expert in enumerate(cascade.experts):
+                e = expert.net.get_submodule(name)
+                model.offsets[key + "_w"][j] = e.weight - b.weight
+                if b.bias is not None:
+                    model.offsets[key + "_b"][j] = e.bias - b.bias
+    return model.eval()

@@ -188,3 +188,31 @@ def test_the_kept_parameters_follow_the_offsets():
         y = x.clone().requires_grad_(True)
         (grad,) = torch.autograd.grad(model.score(y, t).sum(), y)
     assert torch.isfinite(grad).all()
+
+
+def test_from_cascade_gives_the_cascade_back_and_mixes_with_a_longer_length():
+    """hp.models.continuum.from_cascade: offsets from the trained experts, the envelope a step at the last edge. A short
+    length is the hard cascade; a longer one differs from it below the last edge only, and its offsets are the
+    experts' differences from the base."""
+    from hp.models.continuum import cascade_centres, from_cascade
+    base = rsgm(0)
+    experts = [rsgm(i + 1, loss_t_min=lo, loss_t_max=hi) for i, (lo, hi) in enumerate(BANDS)]
+    args = {k: v for k, v in base.build_args.items() if k not in ("name", "num_joints")}
+    cascade = build_model("rsgm_multiband", J, experts=[e.build_args for e in experts], edges=[0.006, 0.02, 0.06],
+                          **args).double()
+    cascade.load_state_dict(base.state_dict() | {f"experts.{i}.{k}": v for i, e in enumerate(experts)
+                                                 for k, v in e.state_dict().items()})
+    cascade.eval()
+    c = cascade_centres([0.006, 0.02, 0.06])
+    assert math.isclose(math.sqrt(c[0] * c[1]), 0.006) and math.isclose(math.sqrt(c[1] * c[2]), 0.02)
+    x = poses(5)
+    sharp = from_cascade(cascade, length=1e-3)
+    for t in (0.001, 0.003, 0.0055, 0.0065, 0.015, 0.025, 0.05, 0.059, 0.06, 0.2):
+        assert torch.allclose(sharp.score(x, times(5, t)), cascade.score(x, times(5, t)), atol=1e-10), t
+    smooth = from_cascade(cascade, length=1.0)
+    assert not torch.allclose(smooth.score(x, times(5, 0.0065)), cascade.score(x, times(5, 0.0065)))
+    for t in (0.06, 0.1, 0.5):
+        assert torch.allclose(smooth.score(x, times(5, t)), base.score(x, times(5, t)), atol=1e-10), t
+    key, name = next(iter(smooth._linears.items()))
+    assert torch.allclose(smooth.offsets[key + "_w"][2], experts[2].net.get_submodule(name).weight
+                          - base.net.get_submodule(name).weight)

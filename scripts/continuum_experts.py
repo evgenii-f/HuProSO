@@ -11,6 +11,13 @@ at t14 (S against s10's V4 front, rule B's floor 0.087).
     python scripts/continuum_experts.py summary
     # 4. the test of the chosen row (t14, 5000 poses), once, if the rule says so
     python scripts/continuum_experts.py test --only ct16_l0.5 --device cuda:0
+
+Post hoc ("A continuum from the trained experts" in the plan): the same weight mixing, but with offsets taken from
+kx123's three trained experts (hp.models.continuum.from_cascade), no training; rows pc3_l0.5 and pc3_l1.0.
+
+    python scripts/continuum_experts.py build                    # writes the two model folders (CPU, a minute)
+    python scripts/continuum_experts.py v4 --only pc3_l0.5 pc3_l1.0 --device cuda:0
+    python scripts/continuum_experts.py summary                  # on the Mac: adds their table and rule
 """
 import argparse
 import subprocess
@@ -23,11 +30,13 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from expert_grid import POINT, complete, evaluate_v4, v4_fronts, v4_row  # noqa: E402
+from expert_grid import POINT, V4 as V4_DATA, complete, evaluate_v4, v4_fronts, v4_row  # noqa: E402
 
 RUNS = Path("~/data/experiments/noise_expert/continuum").expanduser()
 STEP1 = ["ct1", "ct16_l0.25", "ct16_l0.5", "ct16_l1.0"]  # l infinite, then l = 0.25, 0.5, 1 in log t
 STEP2 = ["ct32_l0.25", "ct32_l0.5", "ct32_l1.0"]  # the limit check: M = 32 at the chosen length only
+POSTHOC = ["pc3_l0.5", "pc3_l1.0"]  # kx123's experts mixed in weights with these lengths, no training
+KX123 = Path("~/data/experiments/noise_expert/band/kx123").expanduser()
 FLOOR = 0.087  # rule B: |S(s10 seed) - S(s11 seed)| of the cascade recipe at t14
 
 
@@ -50,6 +59,32 @@ def cmd_v4(args):
             print(f"{config}: no finished run at {run}, skipped", flush=True)
             continue
         evaluate_v4(label(config), run, [], args.device)
+
+
+def cmd_build(args):
+    """The post-hoc rows from kx123's experts, and a check that a short length gives kx123 back on V4 poses."""
+    import torch
+    from hp.evaluation.completion import KEEP
+    from hp.models.continuum import from_cascade
+    from hp.models.io import load_model, save_model
+    import roma
+    cascade = load_model(KX123, weights="weights_ema")
+    q = torch.load(Path(V4_DATA).expanduser() / "PoseDFlow_valid.pt", weights_only=True)[:64]
+    x = roma.unitquat_to_rotmat(q[:, 1:22].float())[:, KEEP]
+    sharp = from_cascade(cascade, length=1e-3)
+    with torch.no_grad():
+        for t0 in (0.003, 0.0065, 0.015, 0.05, 0.1):
+            t = torch.full((len(x),), t0)
+            a, b = sharp.score(x, t), cascade.score(x, t)
+            print(f"length 1e-3 against kx123 at t {t0}: max |difference| / max |score| "
+                  f"{((a - b).abs().max() / b.abs().max()).item():.1e}", flush=True)
+    for config in POSTHOC:
+        model = from_cascade(cascade, length=float(config.split("_l")[1]))
+        run = run_of(config)
+        save_model(model, run, "weights")
+        save_model(model, run, "weights_ema")
+        print(f"{config}: written to {run} (centres {[round(c, 5) for c in model.centres.exp().tolist()]})",
+              flush=True)
 
 
 def cmd_test(args):
@@ -98,6 +133,7 @@ def cmd_summary(args):
         m = 1 if config == "ct1" else int(config[2:].split("_")[0])
         print(f"| {config} | {m} | {length_of(config)} | {dm:+.2f} | {db:+.2f} | {da:+.3f} | {value:+.3f} | "
               f"{gap:+.3f} [{lo:+.3f}, {hi:+.3f}] | {verdict} |")
+    posthoc(s_of, ref, ref_draws, scores, per_pose)
     first = {c: s for c, s in scores.items() if c in STEP1}
     if len(first) < len(STEP1):
         print(f"\nRule: waits for all of step 1 ({len(first)} of {len(STEP1)} rows there).")
@@ -122,18 +158,51 @@ def cmd_summary(args):
         print(f"Step 2: train and evaluate {twin}.")
 
 
+def posthoc(s_of, ref, ref_draws, trained, per_pose):
+    """The post-hoc rows: their S against kx123 (the rule) and against ct16 at the same length (descriptive)."""
+    rows = {c: s_of(per_pose(v4_row(label(c)))) for c in POSTHOC if complete(label(c))}
+    if not rows:
+        return
+    print("\nA continuum from kx123's trained experts (no training; weights mixed in log t; S − kx123 with paired "
+          "95% intervals; ct16 at the same length for comparison)\n")
+    print("| row | length (log t) | S | S − kx123 [95%] | against kx123 | S of ct16 at that length |")
+    print("|---|---|---|---|---|---|")
+    for config, (value, boot) in rows.items():
+        lo, hi = np.quantile(boot - ref_draws, [0.025, 0.975])
+        gap = value - ref
+        verdict = "better" if gap < -FLOOR else "worse" if gap > FLOOR else "level"
+        twin = trained.get("ct16_l" + config.split("_l")[1])
+        print(f"| {config} | {config.split('_l')[1]} | {value:+.3f} | {gap:+.3f} [{lo:+.3f}, {hi:+.3f}] | {verdict} | "
+              f"{'' if twin is None else f'{twin:+.3f}'} |")
+    if len(rows) < len(POSTHOC):
+        print(f"\nRule (post hoc): waits for both rows ({len(rows)} of {len(POSTHOC)}).")
+        return
+    gaps = {c: v[0] - ref for c, v in rows.items()}
+    if any(g < -FLOOR for g in gaps.values()):
+        print("\nRule (post hoc): a row is better than kx123: a candidate for the test (t14, 5000 poses), once, after "
+              "the user's yes.")
+    elif all(abs(g) <= FLOOR for g in gaps.values()):
+        print("\nRule (post hoc): both level with kx123: mixing trained experts smoothly costs nothing at these "
+              "lengths, so ct16's loss comes from its training (joint, 16 offsets); next proposal: M = 3 trained "
+              "jointly.")
+    else:
+        print("\nRule (post hoc): worse than kx123 at some length: smoothing in t costs even with the experts "
+              "trained apart; with ct16 this closes the continuum on V4.")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     v = sub.add_parser("v4", help="V4 at t14 of the trained rows")
-    v.add_argument("--only", nargs="+", default=None, choices=STEP1 + STEP2)
+    v.add_argument("--only", nargs="+", default=None, choices=STEP1 + STEP2 + POSTHOC)
     v.add_argument("--device", default="cuda:0")
     sub.add_parser("summary", help="the table and the rule (on the Mac)")
+    sub.add_parser("build", help="the post-hoc rows from kx123's experts (CPU)")
     t = sub.add_parser("test", help="the test row of the chosen setting (t14, 5000 poses)")
     t.add_argument("--only", nargs=1, required=True, choices=STEP1 + STEP2)
     t.add_argument("--device", default="cuda:0")
     args = p.parse_args()
-    {"v4": cmd_v4, "summary": cmd_summary, "test": cmd_test}[args.cmd](args)
+    {"v4": cmd_v4, "summary": cmd_summary, "test": cmd_test, "build": cmd_build}[args.cmd](args)
 
 
 if __name__ == "__main__":

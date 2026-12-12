@@ -677,6 +677,41 @@ hypotheses, `--split test --together --batch 250 --rotations ~/data/AMASS_rotati
 `completion/cache_3dpw_valid`, workstation1; table with `fresh_3dpw.py --split validation --summary`. Expected from
 the loss above: ct1 close to s10, the ct16 rows at or beyond kx123's +20 mm (kx123 on the 3DPW test).
 
+### A continuum from the trained experts (plan, 2026-12-13; post hoc, opened by the user)
+
+**Question.** Every ct16 row is worse than kx123 on V4 (+0.18 to +0.63 in S). Does smoothing the weights in log t
+cost by itself, or does the loss come from how ct16 was trained (16 offsets of the network's size, trained jointly)?
+The two differ from kx123 in both. This step keeps kx123's trained experts and changes only the mixing: the continuum
+with M = 3 centres and offsets $A_j = \theta_{E_j} - \theta_{s10}$ from kx123's E1, E2, E3, with no training
+(`hp.models.continuum.from_cascade`). The centres are 0.00329, 0.01095 and 0.03651 (their midpoints in log t are the
+edges 0.006 and 0.02; spacing 1.21 in log t), the envelope a step at 0.06 as in kx123, so a short length is kx123
+exactly (checked on 64 V4 poses: relative score difference below 6e-7 at five times). This is a post-hoc mixture of
+experts, a line deferred until now; the user opened it for this check (2026-12-13).
+
+Before the plan, a check on the Mac (1024 V4 poses, one time per edge, denoising loss): the network with the averaged
+weights of two neighbouring experts denoises as well as the average of their scores (54.05 against 54.07 at 0.006,
+42.14 against 42.20 at 0.02, 25.13 against 24.95 at 0.06 with s10), although the experts' weights differ from s10's
+by 47-56% of its norm and the two scores differ by 27-35% of the experts' own difference. kx123b, the score blend over
+[e/1.5, e·1.5], was level with the hard switch (above).
+
+**Grid (2 settings, validation only, no training).** pc3_l0.5 and pc3_l1.0: the lengths of ct16_l0.5 and ct16_l1.0,
+so each has a trained twin. With M = 3 a length of 0.5 gives each centre 79% of the weight at its own time and mixes
+neighbours over about [e/1.9, e·1.9]; 1.0 mixes all three strongly. V4 at t14, 1000 poses, 4 occlusions, K = 10,
+`scripts/continuum_experts.py build` then `v4 --only pc3_l0.5 pc3_l1.0`; workstation2 GPU1; about 20-25 min per row
+(estimate from the ct16 rows), about 45 min in all.
+
+**Rule (written now).** S of each row against kx123 (−3.357) with rule B's floor 0.087, read by
+`continuum_experts.py summary`:
+
+- both level with kx123 (|S − S(kx123)| ≤ 0.087): smooth mixing of trained experts costs nothing at these lengths, so
+  ct16's loss comes from its training; the next proposal is M = 3 trained jointly (one training, then V4);
+- a row worse than kx123 by more than 0.087: smoothing costs even with experts trained apart; with ct16 this closes
+  the continuum on V4;
+- a row better than kx123 by more than 0.087: a candidate for the test (t14, 5000 poses), once, after the user's yes.
+
+The S of ct16 at the same length is shown beside each row for comparison; it does not enter the rule. No 3DPW and no
+test in this step.
+
 ## Why
 
 **Completion is decided at small noise.** The coarse pose is fixed for t between 0.02 and 0.1; below, the sampler
