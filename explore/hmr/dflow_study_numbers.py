@@ -35,6 +35,11 @@ def main():
         v = sorted(t.value for t in done if t.params["ode"] == ode)
         print(f"  {ode:18s} {len(v):2d} trials, best {v[0]:.2f}, median {np.median(v):.2f}, worst {v[-1]:.2f}")
     print("  importance (fANOVA):", {k: round(v, 2) for k, v in optuna.importance.get_param_importances(study).items()})
+    print("  by the running weight (all grids; read in the 2026-12-12 section, the annealed posterior fitting):")
+    for low, high in ((0, 10), (10, 35), (35, 90), (90, 1000)):
+        v = sorted(t.value for t in done if low <= t.params["running"] < high)
+        print(f"    {low:3d} to {high:4d}: {len(v):2d} trials, best {v[0]:.2f}, median {np.median(v):.2f}, "
+              f"worst {v[-1]:.2f}")
 
     print("\nCheck on seeds 1 and 2 (3DPW validation, 330 images)")
     rows = {"trial 31": ["v3_rsgm_rdw_s10_dflow_tuned_s12"], "authors' setting": ["v3_rsgm_rdw_s10_dflow_s12"],

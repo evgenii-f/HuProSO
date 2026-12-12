@@ -186,3 +186,45 @@ def test_posterior_guidance_that_follows_the_noise():
     assert loss(0.1) < 0.5 * loss(1e3)  # 1e3: no guidance
     with pytest.raises(ValueError):
         loss(0.0)
+
+
+def test_tweedie_precision_of_a_gaussian_prior_is_the_isotropic_one():
+    from hp.hmr.anneal import tweedie_precision
+
+    s, var = 0.3, 0.25  # for a Gaussian prior of variance var: H = -1 / (var + s), Cov[x0 | x_t] = r_t^2
+    precision, values = tweedie_precision((-torch.eye(6) / (var + s)).expand(2, 6, 6), s, 1e-3)
+    r2 = s / (1 + s / var)
+    assert torch.allclose(precision, torch.eye(6, dtype=torch.float64).expand(2, 6, 6) / r2)
+    assert torch.allclose(values, torch.full((2, 6), var / (var + s), dtype=torch.float64))
+
+
+def test_annealed_fit_follows_the_keypoints():
+    from hp.hmr.anneal import AnnealSettings, anneal, anneal_times
+    from hp.models.rsgm import RSGM
+
+    torch.manual_seed(0)
+    n, model = 4, RSGM(19, hidden=(32, 32)).eval()
+    times = anneal_times(model, 10, "edm", 0.5)
+    assert abs(float(model.s(times[0])) ** 0.5 - 0.5) < 1e-9 and float(times[-1]) == model.eps
+
+    def body(root, pose, betas):  # 25 points, each turned by one joint
+        points = torch.cat([pose[..., 0], pose[:, :4, :, 1]], 1) * 0.5
+        return points @ root.transpose(-1, -2)
+
+    root, rest, tau = torch.zeros(n, 3), torch.zeros(n, 63), torch.tensor([[0.0, 0.0, 5.0]]).expand(n, 3)
+    focal, center = torch.full((n,), 1000.0), torch.full((n, 2), 500.0)
+    truth = roma.rotvec_to_rotmat(0.5 * torch.randn(n, 21, 3))
+    pixels = project(body(torch.eye(3).expand(n, 3, 3), truth, None) + tau[:, None], focal, center)
+    keypoints = torch.cat([pixels, torch.ones(n, 25, 1)], -1)
+
+    def loss(data_step, sigma_y):
+        torch.manual_seed(1)
+        settings = AnnealSettings(steps=20, sigma_y=sigma_y, data_step=data_step, gn_iters=2, inner=3)
+        out = anneal(model, body, keypoints, root, rest, torch.zeros(n, 10), tau, focal, center, settings)
+        assert out["body_pose"].shape == (n, 63) and torch.isfinite(out["score"]).all()
+        return out["loss"].mean()
+
+    for data_step in ("tweedie", "isotropic", "adam"):
+        assert loss(data_step, 0.1) < 0.5 * loss(data_step, 1e3)  # 1e3: the keypoints barely count
+    with pytest.raises(ValueError):
+        loss("sds", 0.1)
