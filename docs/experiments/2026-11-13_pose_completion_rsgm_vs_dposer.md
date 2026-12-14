@@ -55,6 +55,17 @@ hypervolume over APD 4.0-8.5 cm (band mean in mm, lower is better):
   - Diagnostics: the coarse pose is fixed between t = 0.02 and 0.1 (Fisher start); the low-noise repeats help
     accuracy by mixing and cost diversity; a stronger guidance does not replace them; r saturates at 15-20.
   - The sampler is exhausted: the gap to DPoser's optimization (86.85) lies in the model.
+- **Centre and spread, a spread dial, a circulation probe (2026-12-14, section 22).**
+  - The mean of the protocol follows the spread of the hypotheses. Split into centre and spread (test rows read
+    again, nothing chosen): `fact_RDW` inpainting at r ≥ 5 has the centre of DPoser's own optimization (rms 87.9 to
+    89.9 against 87.1 to 88.9 mm) and ties its tuned t3 in the energy score (−0.06 [−0.32, +0.21] mm).
+  - RSGM's knobs of diversity (r ≤ 2, fewer steps, a high t_c) cost the centre (rms 95 to 110 mm); DPoser's knob
+    does not. A better centre comes from the model: 1536 × 6 MLP −2.75 mm, `fact_b3_RD` −1.93 mm in centre K.
+  - A dial that moves the hypotheses along geodesics through their Karcher mean, on one r 5 row, is level with
+    DPoser's own optimization on validation (band mean 89.43 against 89.24 mm). No rule and no test yet.
+  - Negative: a circulation between the hidden joints at r 2 changes nothing at alpha ≤ 1 (centre K within
+    ±0.5 mm), is worse at alpha 2 (+0.80 mm) and closes none of the 3.19 mm to r 5 (validation). Why the repeats
+    help stays a hypothesis. No further experiments with the circulation.
 
 The dated bullets below are the history that led there.
 
@@ -1405,6 +1416,380 @@ and the reverse placement (repeats only below t_c) as methods are not tried.
 - Diagnostics in `~/data/experiments/rsgm_late_repeats/` and `~/data/experiments/rsgm_guidance_schedule/`.
 - Scripts in `explore/evaluation/completion_diagnostics/`: `tc_test_report.py`, `plot_tc_fronts.py`,
   `plot_r_tc.py`, `late_repeats_control.py`, `guidance_schedule_probe.py`.
+
+## 22. 2026-12-14: Centre and spread of the hypotheses, a spread dial, a circulation probe (test read again, validation)
+
+**Questions.** The table of the protocol gives the mean error of the K hypotheses and their APD. A sampler that only
+narrows its hypotheses lowers the mean without a better answer, so the two numbers do not say whether a row moved the
+front or moved along it.
+
+1. Where does every test row stand when its error is split into the error of the centre of its hypotheses and their
+   spread?
+2. Can the spread be set after sampling, by moving the hypotheses along geodesics through their centre, and where
+   does such a dial lie against the fronts?
+3. RePaint needs r ≥ 5 repeats to keep the centre. Does a non-reversible circulation between the hidden joints in
+   the reverse step give the same at r = 2?
+
+Runs on the Mac, 2026-12-12 (centre) and 2026-12-14 (dial, circulation). No model was trained and no test row was
+run. The test numbers of 22.1 are the cached completions of the earlier sections read again with new measures;
+nothing was chosen from them. The dial and the circulation ran on the validation poses. Five sets of results: 22.1
+to 22.5.
+
+**Measures** (`explore/evaluation/completion_diagnostics/center_error.py`). On the positions of the hidden joints
+(mm), for a pose with the truth y and the hypotheses X_1 ... X_K:
+
+- *centre K*: the MPJPE of the mean of the K hypotheses. A point estimate; biased up by the spread, as the mean of K
+  draws keeps 1/K of their variance.
+- *rms centre, rms spread*: `mean_k |X_k - y|^2 - 1/2 mean_{k != l} |X_k - X_l|^2` estimates `|E X - y|^2` without
+  bias, so rms error² = rms centre² + rms spread². For hypotheses drawn from the true posterior the two are equal
+  (y is one more draw). *ratio* = rms spread / rms centre is then 1; below 1 the hypotheses are too narrow.
+- *ES*: the energy score, MPJPE mean − APD / 2 (mm). A proper score: in expectation it is lowest for hypotheses drawn
+  from the true posterior, so neither narrowing nor widening alone improves it.
+
+### 22.1 Centre and spread of the test rows (test, 5000 poses, K = 10; read again)
+
+Checks. MPJPE mean and APD recomputed from the completions are off the cached metrics by at most 0.003 mm in all
+153 rows of the test cache. The forward kinematics of the script is off the body model by 0.0002 mm. For the 17 rows
+of the vertex check the recomputed MPVPE mean is off the cache by 0.0001 mm.
+
+MPVPE mean and best of 10 (mm) and APD (cm) are those of the protocol; the other columns are on the hidden joints
+(mm). Averages over the four occlusions.
+
+| row | setting | MPVPE mean | best of 10 | APD | centre K | ES | rms centre | ratio |
+|---|---|---|---|---|---|---|---|---|
+| `fact_RDW` s10 inpainting, wide t14 | r 15 | 81.65 | 47.91 | 5.52 | 58.20 | 41.87 | 89.9 | 0.75 |
+| wide t13 | r 10 | 82.13 | 46.75 | 5.79 | 57.64 | 40.87 | 89.1 | 0.80 |
+| tc t34 | r 10, t_c 0.005 | 82.48 | 45.84 | 6.07 | 56.84 | 39.72 | 87.9 | 0.83 |
+| b0 t99 | r 5 | 84.61 | 46.31 | 6.36 | 57.81 | 40.12 | 89.8 | 0.87 |
+| tc t33 | r 10, t_c 0.02 | 87.27 | 46.44 | 6.75 | 58.72 | 40.32 | 91.5 | 0.89 |
+| b0 t40 | r 5, 100 steps | 90.14 | 49.01 | 6.66 | 62.05 | 43.28 | 98.0 | 0.84 |
+| b0 t111 | r 2 | 91.12 | 47.77 | 7.27 | 60.44 | 41.18 | 95.2 | 0.92 |
+| b0 t105 | r 2 | 96.15 | 50.56 | 7.48 | 64.67 | 44.34 | 103.3 | 0.88 |
+| tc t10 | r 15, t_c 0.2 | 98.39 | 50.89 | 8.32 | 62.67 | 42.31 | 96.1 | 1.03 |
+| b0 t65 | r 1 | 99.21 | 50.89 | 8.24 | 64.20 | 43.30 | 102.1 | 0.96 |
+| b0 t56 | r 1, 200 steps | 104.81 | 53.81 | 8.55 | 68.78 | 46.49 | 109.7 | 0.93 |
+| `fact_RDW` s10 D-Flow t52 | | 84.46 | 55.18 | 4.34 | 64.68 | 50.07 | 101.7 | 0.61 |
+| D-Flow t59 | | 93.55 | 47.64 | 7.68 | 61.03 | 41.26 | 96.9 | 0.97 |
+| `fact_RDW` s10 own SDS t28 | | 92.05 | 61.97 | 4.50 | 71.30 | 56.01 | 117.5 | 0.49 |
+| own SDS t74 | | 99.50 | 53.90 | 7.65 | 67.41 | 46.94 | 102.9 | 0.90 |
+| `fact_NA_x` own SDS t0 | | 85.67 | 57.39 | 4.17 | 66.89 | 52.24 | 108.6 | 0.47 |
+| own SDS t26 | | 95.48 | 52.68 | 7.21 | 65.21 | 45.70 | 101.2 | 0.84 |
+| own SDS t118 | | 103.42 | 53.81 | 8.79 | 65.93 | 44.71 | 100.2 | 1.01 |
+| RSGM 1536 × 6 MLP inpainting, t2 | as tc t34 | 80.86 | 44.41 | 6.30 | 54.09 | 37.24 | 82.7 | 0.92 |
+| `fact_b3_RD` inpainting | as tc t34 | 80.04 | 44.66 | 5.96 | 54.91 | 38.28 | 85.1 | 0.85 |
+| three noise-level experts, row `kx123_T_t14`, inpainting | as wide t14 | **74.41** | **41.89** | 5.46 | **51.16** | **35.84** | **81.2** | 0.82 |
+| DPoser full, own optimization, default | | 81.19 | 47.22 | 5.36 | 58.69 | 42.38 | 94.4 | 0.66 |
+| full t3 | | 79.59 | 44.95 | 5.63 | 56.00 | 39.67 | 88.3 | 0.74 |
+| full t28 | | 87.98 | 46.21 | 7.33 | 56.78 | 38.51 | 87.1 | 0.96 |
+| full t47 | | 90.74 | 47.09 | 7.77 | 57.49 | 38.75 | 87.6 | 1.00 |
+| full t112 | | 94.73 | 48.44 | 8.35 | 58.60 | 39.33 | 88.9 | 1.05 |
+| DPoser c10, own optimization, t29 | | 82.97 | 54.60 | 4.16 | 63.77 | 49.35 | 106.3 | 0.45 |
+| c10 default | | 84.99 | 51.07 | 5.38 | 61.86 | 45.32 | 99.7 | 0.61 |
+| c10 t3 | | 84.10 | 48.59 | 5.80 | 59.32 | 42.46 | 93.4 | 0.71 |
+| c10 t28 | | 89.75 | 49.46 | 6.83 | 60.44 | 42.27 | 94.7 | 0.81 |
+| c10 t68 | | 97.74 | 51.32 | 8.29 | 61.59 | 42.00 | 94.7 | 0.97 |
+| PoseD-Flow, their checkpoint and D-Flow | | 79.65 | 50.26 | 4.61 | 59.05 | 44.66 | 94.2 | 0.68 |
+
+The inpainting rows of `fact_RDW` use 400 steps unless noted, the EDM schedule and DPS guidance without replacement;
+their guidance differs from row to row (0.026 to 0.121), so r is not the only thing that changes between them.
+
+Paired differences over the poses and occlusions (mm, 95% bootstrap intervals; negative: the row is better):
+
+| row | against | centre K | ES |
+|---|---|---|---|
+| PoseD-Flow | `fact_RDW` tc t34 | +2.20 [+1.82, +2.60] | +4.94 [+4.62, +5.28] |
+| DPoser full t3 | `fact_RDW` tc t34 | −0.84 [−1.16, −0.51] | −0.06 [−0.32, +0.21] |
+| DPoser full t28 | `fact_RDW` tc t34 | −0.06 [−0.39, +0.26] | −1.21 [−1.47, −0.96] |
+| DPoser full t47 | `fact_RDW` tc t34 | +0.65 [+0.31, +0.98] | −0.97 [−1.23, −0.73] |
+| DPoser c10 t3 | `fact_RDW` tc t34 | +2.48 [+2.14, +2.81] | +2.74 [+2.46, +3.02] |
+| `fact_RDW` b0 t99 (r 5) | `fact_RDW` tc t34 | +0.97 [+0.75, +1.18] | +0.40 [+0.23, +0.56] |
+| `fact_RDW` b0 t111 (r 2) | `fact_RDW` tc t34 | +3.60 [+3.29, +3.89] | +1.45 [+1.22, +1.68] |
+| `fact_RDW` b0 t65 (r 1) | `fact_RDW` tc t34 | +7.36 [+6.94, +7.76] | +3.58 [+3.27, +3.88] |
+| RSGM 1536 × 6 t2 | `fact_RDW` tc t34 | −2.75 [−3.04, −2.47] | −2.48 [−2.71, −2.25] |
+| `fact_b3_RD` | `fact_RDW` tc t34 | −1.93 [−2.16, −1.70] | −1.44 [−1.62, −1.26] |
+| three experts `kx123` | `fact_RDW` tc t34 | −5.68 [−5.97, −5.37] | −3.88 [−4.12, −3.65] |
+| RSGM 1536 × 6 t2 | DPoser full t28 | −2.70 [−3.06, −2.35] | −1.27 [−1.56, −1.01] |
+| `fact_b3_RD` | DPoser full t28 | −1.87 [−2.18, −1.54] | −0.23 [−0.49, +0.03] |
+| `fact_RDW` b0 t65 (r 1) | DPoser full t112 | +5.60 [+5.20, +6.02] | +3.97 [+3.69, +4.29] |
+| `fact_RDW` tc t10 | DPoser full t112 | +4.07 [+3.68, +4.47] | +2.98 [+2.69, +3.27] |
+
+Per occlusion, centre K (mm) / ratio:
+
+| row | left leg | legs | arms | trunk |
+|---|---|---|---|---|
+| `fact_RDW` tc t34 (r 10) | 58.76 / 0.86 | 74.75 / 0.86 | 69.07 / 0.81 | 24.78 / 0.57 |
+| `fact_RDW` b0 t65 (r 1) | 63.76 / 1.11 | 80.59 / 1.07 | 90.22 / 0.84 | 22.22 / 0.80 |
+| RSGM 1536 × 6 t2 | 57.12 / 0.92 | 70.96 / 0.95 | 65.09 / 0.92 | 23.17 / 0.59 |
+| three experts `kx123` | 52.14 / 0.83 | 65.43 / 0.89 | 65.68 / 0.79 | 21.40 / 0.56 |
+| DPoser full t3 | 57.31 / 0.83 | 78.71 / 0.74 | 63.14 / 0.69 | 24.86 / 0.59 |
+| DPoser full t28 | 58.65 / 1.07 | 77.95 / 0.97 | 65.25 / 0.89 | 25.29 / 0.75 |
+| DPoser full t112 | 61.04 / 1.24 | 79.21 / 1.10 | 68.25 / 0.89 | 25.89 / 0.84 |
+| PoseD-Flow | 65.25 / 0.66 | 72.89 / 0.73 | 74.29 / 0.66 | 23.75 / 0.43 |
+
+Vertex check (17 rows). The MPVPE of the mean mesh of the 10 hypotheses is 1.18 to 1.19 times centre K on the joints
+in every row, so the joints give the same order as the vertices of the protocol. Mean-mesh MPVPE: three experts
+60.84 mm, RSGM 1536 × 6 t2 64.28, `fact_b3_RD` 65.16, DPoser full t3 66.21, `fact_RDW` tc t34 67.54, PoseD-Flow
+69.94, `fact_RDW` b0 t65 76.22. This is the mean a row would show with its spread set to zero.
+
+What the tables show:
+
+1. **The mean of the protocol follows the spread more than the centre.** PoseD-Flow has a lower mean than
+   `fact_RDW` tc t34 (79.65 against 82.48 mm) with a worse centre (+2.20 mm) and a worse energy score (+4.94 mm); its
+   ratio is 0.68. DPoser's default has the mean 81.19 mm with rms centre 94.4 mm.
+2. **DPoser's knob of diversity leaves the centre alone; RSGM's knobs do not.** DPoser full, own optimization: rms
+   centre 87.1 to 88.9 mm from APD 5.63 to 8.35 cm. `fact_RDW` inpainting: 87.9 to 89.9 mm for r ≥ 5 at 400 steps
+   with t_c ≤ 0.005, then 91.5 (t_c 0.02), 95.2 and 103.3 (r 2), 96.1 (t_c 0.2), 98.0 (100 steps), 102.1 (r 1) and
+   109.7 (r 1, 200 steps). On the right of the front RSGM therefore loses the centre, not the spread: t65 against
+   DPoser t112, centre +5.60 mm, ES +3.97 mm.
+3. **The model moves the centre.** At the sampler setting of tc t34, the 1536 × 6 MLP is 2.75 mm and `fact_b3_RD`
+   1.93 mm better in centre K than `fact_RDW`; the three experts (at the setting of wide t14) 5.68 mm.
+4. **Narrow rows of the optimization procedures sit at a wrong point.** D-Flow t52, own SDS t28, `fact_NA_x` t0 and
+   DPoser c10 t29 (APD 4.2 to 4.5 cm) have rms centre 101.7 to 117.5 mm, the worst of the table.
+5. **By the energy score** `fact_RDW` tc t34 ties DPoser full t3 (−0.06 [−0.32, +0.21] mm for DPoser) and is 0.97 to
+   1.21 mm behind DPoser t47 and t28. The 1536 × 6 MLP is 1.27 mm ahead of DPoser t28.
+6. **The trunk is too narrow in every row of the table per occlusion** (ratio 0.43 to 0.84). The left leg and the
+   legs reach 1.07 to 1.24 in the rows of high APD (t65, DPoser t28 and t112).
+
+### 22.2 A spread dial after sampling (validation, 1000 poses, K = 10)
+
+The centre of 22.1 is a mean of positions, not a pose. `spread_dial.py` takes the Karcher mean m of the K hypotheses
+per joint on SO(3) and moves the hypotheses along the geodesics through it, `x_k(tau) = m exp(tau log(m^-1 x_k))`:
+tau 0 puts all at the centre, 1 leaves them, above 1 widens. For comparison the same dial on the positions
+(Euclidean, no poses). Nothing is sampled: the row is the cached validation row `cache/valid/fact_RDW_s10`
+(`fact_RDW` s10, inpainting with 400 steps, EDM, guidance 0.0493, no replacement, r 5; 2000 network calls per
+hypothesis).
+
+Criterion, stated before the run: the dial works if the Karcher mean pose loses at most 1 to 2 mm of MPVPE against
+the mean mesh. Result: 72.08 against 71.15 mm, +0.93 mm [+0.81, +1.06]. Passed. Check: tau 1 is off the cached
+metrics by 0.0003 mm. The angle between a hypothesis and the Karcher mean of its joint: mean 2.4°, 99% 30.9°, largest
+108.2°.
+
+| tau | APD (cm) | MPVPE mean | best of 10 | ES | geodesic − Euclidean, MPVPE mean |
+|---|---|---|---|---|---|
+| 0 | 0.00 | 72.08 | 72.08 | 61.37 | +0.93 [+0.81, +1.06] |
+| 0.33 | 2.12 | 73.84 | 58.26 | 52.30 | +0.84 [+0.73, +0.94] |
+| 0.5 | 3.20 | 76.03 | 53.43 | 48.78 | +0.71 [+0.62, +0.80] |
+| 0.66 | 4.21 | 78.79 | 50.35 | 46.15 | +0.55 [+0.48, +0.61] |
+| 0.8 | 5.07 | 81.72 | 48.69 | 44.34 | +0.36 [+0.32, +0.39] |
+| 1 | 6.29 | 86.61 | 47.80 | 42.48 | 0 |
+| 1.2 | 7.48 | 92.19 | 48.33 | 41.38 | −0.46 [−0.51, −0.42] |
+| 1.4 | 8.63 | 98.29 | 49.82 | 40.92 | −1.05 [−1.14, −0.95] |
+
+One sampled row gives the whole range of APD. The energy score still falls at tau 1.4 (the row is too narrow, ratio
+0.80 on validation), best of 10 is lowest near tau 1.
+
+### 22.3 The dial against the validation fronts (validation)
+
+The dial is compared with the validation numbers of the test points of every front
+(`config/completion_test_points.yaml`: 1000 validation poses, K = 10), at the APD of each point; the dial is
+interpolated linearly between its eight values of tau. Band mean: 115 (65 for best of 10) minus the hypervolume over
+APD 4.0 to 8.5 cm divided by 4.5, as in section 15.
+
+| front (validation points) | dial − point, MPVPE mean (mm), by rising APD | band mean | band best of 10 |
+|---|---|---|---|
+| `fact_RDW` inpainting, 8 points | +0.51, +0.96, +1.29 (APD 5.4 to 6.0, r ≥ 10); −0.69 to −5.96 (APD 6.7 to 8.5) | 89.92 | 49.05 |
+| DPoser own optimization, 7 points | −1.77 (APD 4.2), +0.39, −0.64, +0.28, −0.67, −0.57, −1.38 (APD 8.5) | 89.24 | 49.12 |
+| DPoser inpainting, 6 points | +0.42, +0.95, −0.37, −2.28, −4.95, −6.14 | 91.10 | 49.09 |
+| `fact_RDW` D-Flow, 8 points | −4.00 to −7.22 | 94.01 | 50.87 |
+| `fact_RDW` own SDS, 9 points | −6.14 to −10.22 | 95.48 | 54.14 |
+| PoseD-Flow D-Flow, 7 points | −4.33 to −9.69 | 95.82 | 53.93 |
+| `fact_RDW` r 5 + dial, its 8 values of tau | | 89.43 | 48.40 |
+| `fact_RDW` r 5 + dial, interpolated at the 10 thresholds | | 88.05 | 48.29 |
+
+On validation the dial on one r 5 row is level with DPoser's own optimization (89.43 against 89.24 mm in the mean,
+48.40 against 49.12 in best of 10) and with the eight separately tuned inpainting points of the same model (89.92 /
+49.05). It is worse than the r ≥ 10 points by 0.5 to 1.3 mm and better than every point above APD 6.7 cm, where the
+points come from the settings that cost the centre (22.1). The 88.05 mm of the last row is not comparable: it places
+a point at every threshold of the staircase, while the fronts have 6 to 9 points.
+
+### 22.4 Circulation: does it keep the distribution without conditioning? (no split: unconditional samples)
+
+The idea, from non-reversible Langevin dynamics: the reverse step uses `beta (score + alpha A score) dt` with
+`A = B (x) I_3` and B a constant skew-symmetric matrix between the joints. With the exact score and continuous time
+the added field keeps every marginal (the left-invariant fields of different factors of SO(3)^J commute); in a
+stationary sampler such a field can only speed up the mixing. With a learned score and Euler-Maruyama steps the
+invariance has to be tested.
+
+`circulation_invariance.py`: unconditional samples of `fact_RDW` s10 (EMA weights), 5000 poses per set,
+Euler-Maruyama on the EDM grid, B a random dense skew-symmetric 19 × 19 matrix of spectral norm 1 (seed 0). Distance
+of a set to the sets with alpha 0: the unbiased energy distance on the 21 joint positions (mm per joint, rms), mean
+over five seeds of alpha 0. Floor: the same distance between two seeds of alpha 0 (10 pairs). Check: at alpha 0 the
+sampler of the script equals `RSGM.sample` with the same seed (largest difference of an entry 0).
+
+| steps | coupling | alpha: energy distance to alpha 0 (mm) | floor (min to max) |
+|---|---|---|---|
+| 400 | skew | 0.25: −0.009; 0.5: −0.012; 1: −0.019; 2: +0.006 | −0.028 to +0.042 |
+| 400 | skew | 5: +1.96; 10: +60.7 | −0.028 to +0.042 |
+| 100 | skew | 0.5: −0.010; 1: +0.015; 2: +0.66; 5: +49.4 | −0.028 to +0.029 |
+| 400 | symmetric (positive control) | 0.02: −0.012; 0.05: −0.011; 0.1: +0.015; 0.25: +0.17 | −0.028 to +0.042 |
+
+For scale: at 400 steps a set of samples with alpha 0 is 0.05 to 0.14 mm from the training poses and about 25 mm
+from the test poses. The distance on the 19 rotation matrices gives the same picture.
+
+The samples are unchanged up to alpha 2 at 400 steps and alpha 1 at 100 steps, and broken beyond (alpha² / steps
+between 0.01 and 0.04, so the steps needed grow as alpha²). The control shows the limit of the test: a symmetric
+coupling, which does change the distribution, is seen at alpha 0.25 and not at 0.1. This is a necessary condition
+only; it says nothing about inpainting.
+
+### 22.5 Circulation in inpainting at r = 2 (validation, 1000 poses, K = 10): negative
+
+`rsgm_inpaint(..., circulation=A)` (`src/hp/models/inpainting.py`): the drift of the reverse step uses
+`score + A score`; default None, the pass is then unchanged. In the probe (`circulation_inpaint.py`) A = alpha B
+with B a random dense skew-symmetric matrix between the hidden joints of the occlusion (of the model's 19 joints: 3
+for the left leg, 6 for the legs, 8 for the arms, 5 for the trunk), spectral norm 1, seed 0, constant over the
+steps, zero for the visible joints. The other settings are those of the cached validation row `fact_RDW_s10` (400
+steps, EDM, guidance 0.0493, no replacement) with r 2 instead of 5. A grid of four settings, announced before the
+run: alpha 0, 0.5, 1, 2. On the Mac (MPS), about 5 minutes a setting (from 7 s per occlusion at 100 poses).
+
+Check of the pipeline: r 5 run on the Mac against the cached row (first 200 poses): MPVPE mean 85.63 against
+85.85 mm, best of 10 47.12 against 47.21, APD 6.32 against 6.30 cm, centre K 59.55 against 59.47 mm (paired −0.08
+[−1.05, +0.88]).
+
+| setting | MPVPE mean | best of 10 | APD (cm) | centre K | ES | rms centre | rms spread |
+|---|---|---|---|---|---|---|---|
+| r 2, alpha 0 | 93.74 | 50.00 | 7.23 | 63.74 | 43.92 | 103.5 | 87.2 |
+| r 2, alpha 0.5 | 93.54 | 49.87 | 7.19 | 63.61 | 43.90 | 103.5 | 86.8 |
+| r 2, alpha 1 | 93.93 | 50.17 | 7.22 | 63.92 | 44.08 | 103.9 | 87.1 |
+| r 2, alpha 2 | 94.78 | 50.50 | 7.27 | 64.54 | 44.62 | 105.2 | 87.7 |
+| r 5 (cached row) | 86.61 | 47.80 | 6.29 | 60.54 | 42.48 | 96.6 | 76.8 |
+
+Paired against r 2 with alpha 0 (mm, 95% bootstrap over the poses and occlusions):
+
+| setting | centre K | ES | best of 10 (MPVPE) |
+|---|---|---|---|
+| alpha 0.5 | −0.13 [−0.32, +0.06] | −0.02 [−0.17, +0.14] | −0.13 [−0.50, +0.24] |
+| alpha 1 | +0.18 [−0.14, +0.49] | +0.16 [−0.10, +0.42] | +0.18 [−0.31, +0.68] |
+| alpha 2 | +0.80 [+0.35, +1.24] | +0.70 [+0.35, +1.06] | +0.50 [−0.12, +1.15] |
+| r 5 | −3.19 [−3.81, −2.61] | −1.44 [−1.93, −0.96] | −2.19 [−2.84, −1.52] |
+
+Centre K per occlusion, paired against r 2 with alpha 0 (mm; its level in the first row):
+
+| setting | left leg | legs | arms | trunk |
+|---|---|---|---|---|
+| r 2, alpha 0 (level) | 64.61 | 85.39 | 78.49 | 26.45 |
+| alpha 0.5 | −0.07 [−0.56, +0.41] | −0.41 [−0.89, +0.06] | −0.09 [−0.48, +0.32] | +0.05 [−0.05, +0.15] |
+| alpha 1 | +0.60 [−0.25, +1.44] | +0.07 [−0.73, +0.80] | +0.01 [−0.57, +0.57] | +0.04 [−0.14, +0.22] |
+| alpha 2 | +1.79 [+0.58, +2.98] | +1.15 [+0.09, +2.14] | +0.15 [−0.65, +0.99] | +0.12 [−0.18, +0.43] |
+| r 5 | −1.94 [−3.26, −0.72] | −3.99 [−5.35, −2.66] | −6.82 [−8.29, −5.42] | −0.03 [−0.42, +0.37] |
+
+### 22.6 Conclusions of this phase
+
+**Centre and spread (22.1, test read again).**
+
+1. The mean of the protocol cannot rank rows of different spread; centre K, rms centre and the energy score can.
+   They are now printed by `center_error.py` for any row of the cache.
+2. `fact_RDW` with inpainting at r ≥ 5 has the centre of DPoser's own optimization (rms 87.9 to 89.9 against 87.1 to
+   88.9 mm) and ties its tuned t3 in the energy score. What it lacks is a way to raise the diversity without losing
+   the centre.
+3. A better centre comes from the model (1536 × 6, `fact_b3_RD`, the three experts), not from the sampler. This
+   agrees with section 21: the sampler is exhausted.
+
+**Spread dial (22.2 and 22.3, validation).** The dial is such a way: on validation one r 5 row with the dial is level
+with DPoser's own optimization and with the tuned inpainting front. It reaches parity, not a lead; a lead needs a
+better centre. It is not a result of the protocol yet: tau has no rule and no test row was run.
+
+**Circulation (22.4 and 22.5, validation): negative.** Two kinds of statement, kept apart.
+
+*Established by the experiment*, for the probe as run (one coupling matrix, r 2, one model):
+
+1. At alpha 0.5 and 1 the circulation changes nothing: centre K −0.13 [−0.32, +0.06] and +0.18 [−0.14, +0.49] mm,
+   the energy score −0.02 and +0.16 mm, best of 10 within ±0.7 mm, APD 7.19 and 7.22 against 7.23 cm.
+2. At alpha 2 it is worse: centre K +0.80 [+0.35, +1.24] mm, energy score +0.70 [+0.35, +1.06] mm, although the
+   unconditional samples at alpha 2 and 400 steps were unchanged (22.4).
+3. None of the gap between r 2 and r 5 is closed. The gap is −3.19 [−3.81, −2.61] mm in centre K, −1.44 mm in the
+   energy score and −2.19 mm in best of 10; the best end of the intervals at alpha ≤ 1 is 0.32 mm of centre K, a
+   tenth of it.
+4. The gain of r 5 over r 2 is in the arms (−6.82 mm), the legs (−3.99) and the left leg (−1.94); on the trunk
+   there is none (−0.03 [−0.42, +0.37]). The circulation is zero in each of the four; alpha 2 hurts the left leg and
+   the legs (+1.79 and +1.15 mm).
+5. The result does not depend on where the added term enters. With A between the hidden joints only, the DPS term
+   is the same whether the one-step denoising uses the score or `score + A score`, as it reads the visible joints
+   only (a test in `tests/test_inpainting.py` checks that the two passes agree).
+
+*Hypothesis, not tested*: why the repeats help. A reading that fits points 1 to 4 and section 21: a repeat passes
+information between the observed and the hidden joints. Every pass of noising and denoising lets the network place
+the hidden joints again given the visible ones, and lets the DPS term pull the pose towards the observation. A
+circulation inside the hidden block moves the hidden joints among themselves and cannot do that. This is an
+interpretation, not a finding:
+
+- No experiment here changed the coupling between observed and hidden joints, so the mechanism itself was never
+  varied.
+- The pattern over the occlusions has other explanations. The trunk has a small error to begin with (centre K
+  26 mm), and four of its five hidden joints (all but the middle of the spine) have a visible neighbour in the
+  kinematic tree; in the arms only the two collars have one, in the legs none (the hips hang on the root, which is
+  not a joint of the model). The arms and the legs also differ from the trunk in the number of hidden joints and in
+  the size of their error, all at once.
+- The zero may belong to this coupling. One random dense matrix, constant over the steps, was tried; a circulation
+  that mixes well may need another B.
+- The repeats may act as a corrector of the bias of the DPS term or of the discretization, which is neither mixing
+  among the hidden joints nor a transfer between the two groups.
+
+Why alpha 2 hurts under conditioning and not without it is also open. A guess, not tested: the guided and renoised
+state lies off the marginal of the model, the score error is larger there, and the added term is only harmless for
+the exact score.
+
+**Decision of 2026-12-14.** No further experiments with the circulation. The argument `circulation` of
+`rsgm_inpaint`, the two scripts and the tests stay, so that the negative result can be reproduced.
+
+**Not shown.**
+- 22.1 is descriptive: test rows read again, nothing chosen from them, one training seed per model. Its rows differ
+  in several settings at once, so the cost of r ≤ 2 for the centre is read across rows of different guidance; the
+  comparison at equal guidance is the validation pair of 22.5. The bootstrap treats the four occlusions of a pose as
+  independent.
+- The dial: validation only, one row (`fact_RDW` s10, r 5), one sampler seed, no control rows (another model,
+  DPoser). The comparison at equal APD interpolates the dial. The band mean depends on the number of points of a
+  staircase. Validation and test have ordered models differently by several mm (section 27 of the score network
+  report), so parity within 0.2 to 0.8 mm on validation does not give the order on the test.
+- The invariance test is unconditional, with one B and a sensitivity that misses a symmetric coupling of 0.1.
+- The circulation probe: one B per occlusion, constant over the steps, r 2 only, one guidance, one model, one sampler
+  seed. Alternating operators, a coupling between the K hypotheses, RePaint's jump length and a Langevin corrector
+  were not tried; the last two are not in the repository.
+
+**Where.**
+- Scripts in `explore/evaluation/completion_diagnostics/`: `center_error.py`, `spread_dial.py`,
+  `circulation_invariance.py`, `circulation_inpaint.py` (run from the root with `PYTHONPATH=src`; each docstring
+  gives the command). Tests of the argument: `tests/test_inpainting.py` (three tests named `circulation`).
+- `~/data/experiments/completion/center_error/` (json, log and per-pose `.pt` of each):
+  - `test` (all 153 rows) and `test_vertices` (17 rows, `--vertices`), 2026-12-12;
+  - `test_key_rows` (the rows of 22.1 with the differences to tc t34 and the table per occlusion),
+    `test_against_dposer_t28`, `test_against_dposer_t112`;
+  - `spread_dial_valid_fact_RDW_s10` (22.2 and 22.3);
+  - `circulation_invariance` (400 steps, alpha 0.25 to 2), `circulation_stress_alpha` (alpha 5 and 10),
+    `circulation_stress_100steps`, `circulation_control_symmetric` (json and log).
+- `~/data/experiments/completion/circulation_probe/`: completions `r2_alpha{0,0.5,1,2}/<occlusion>.pt`,
+  `r2_valid.log`, `summary_r2_1000.json`; the check of the pipeline in `check_r5/` (`r5_200.log`).
+- The commands of the logs, from the root of the repository with `PYTHONPATH=src`:
+
+  ```bash
+  P=explore/evaluation/completion_diagnostics; D=~/data/experiments/completion/center_error
+  T34='RDW_b0_factorial_rsgm_posedflow_fact_RDW_s10,_rsgm_inpaint_mean_apd_rdw_b0_tc_t34'
+  T28='DPoser:_their_full,_DPoser_method_t28'
+  T112='DPoser_full_dposer_posedflow_s10,_dposer_full_method_mean_apd_t112'
+  KEY='rdw_b0_wide_t1[34]$|rdw_b0_tc_t(34|33|10)$|inpaint_mean_apd_rdw_b0_t(99|40|111|105|65|56)$'
+  KEY="$KEY"'|1536_c10_low_t2$|fact_b3_RD_s10$|kx123_T_t14$|dposer_full_method_mean_apd_t(3|47|112)$'
+  KEY="$KEY"'|^DPoser:_their_full,_DPoser_method(_t28)?$|^DPoser:_their_c10,_RSGM_budget,_DPoser_method(_t3|_t28)?$'
+  KEY="$KEY"'|dposer_c10_method_mean_apd_t(29|68)$|^PoseD-Flow:_their_checkpoint$|dflow_mean_apd_rdw_b0_t(52|59)$'
+  KEY="$KEY"'|sds_mean_apd_rdw_b0_t(28|74)$|sds_mean_apd_na_x_t(0|26|118)$'
+  PER='tc_t34$|b0_t65$|1536_c10_low_t2$|dposer_full_method_mean_apd_t(3|112)$|DPoser_method_t28$|^PoseD-Flow|kx123'
+  python $P/center_error.py --out $D/test.json
+  python $P/center_error.py --rows "$KEY" --against "$T34" --occlusions "$PER" --out $D/test_key_rows.json
+  python $P/center_error.py --rows 'rdw_b0_tc_t34$|1536_c10_low_t2$|fact_b3_RD_s10$|^DPoser:_their_full,_DPoser_method_t28$' \
+      --against "$T28" --out $D/test_against_dposer_t28.json
+  python $P/center_error.py --rows 'inpaint_mean_apd_rdw_b0_t65$|rdw_b0_tc_t10$|dposer_full_method_mean_apd_t112$' \
+      --against "$T112" --out $D/test_against_dposer_t112.json
+  python $P/spread_dial.py --row fact_RDW_s10 --points config/completion_test_points.yaml
+  python $P/circulation_invariance.py
+  python $P/circulation_invariance.py --alphas 5,10 --out $D/circulation_stress_alpha.json
+  python $P/circulation_invariance.py --steps 100 --alphas 0.5,1,2,5 --out $D/circulation_stress_100steps.json
+  python $P/circulation_invariance.py --coupling symmetric --alphas 0.02,0.05,0.1,0.25 \
+      --out $D/circulation_control_symmetric.json
+  python $P/circulation_inpaint.py
+  python $P/circulation_inpaint.py --resample 5 --alphas 0 --poses 200 --batch 200 \
+      --out ~/data/experiments/completion/circulation_probe/check_r5
+  ```
+
+  `test_vertices` is `center_error.py` with `--rows` and `--vertices` for the 17 rows listed in its log.
+  `circulation_inpaint.py` reads the saved completions of a setting when they exist and samples otherwise.
 
 ## What it does not show
 
