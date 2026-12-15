@@ -339,6 +339,14 @@ CONTINUUM = CONFIGS["fact_RDW"] + [
 CONFIGS["ct1"] = CONTINUUM + ["model.args.centres=1", "model.args.length=null"]
 for _m, _l in ((16, "0.25"), (16, "0.5"), (16, "1.0"), (32, "0.25"), (32, "0.5"), (32, "1.0")):
     CONFIGS[f"ct{_m}_l{_l}"] = CONTINUUM + [f"model.args.centres={_m}", f"model.args.length={_l}"]
+# Joint against separate (docs/noise_expert_plan.md, "Trained jointly or apart"): the continuum of the post-hoc rows
+# pc3 (M = 3 at kx123's centres, hp.models.continuum.cascade_centres([0.006, 0.02, 0.06]), the envelope a step at
+# 0.06) trained jointly as ct16 was. The times are those of kx123's experts; the samples above 0.06 (13% of them)
+# reach no offset, as E3's did not count there either.
+CASCADE_CENTRES = "[0.0032863,0.0109545,0.0365148]"
+for _l in ("0.5", "1.0"):
+    CONFIGS[f"ct3_l{_l}"] = CONTINUUM + [f"model.args.centres={CASCADE_CENTRES}", f"model.args.length={_l}",
+                                         "model.args.t_full=0.06", "model.args.t_off=0.06"]
 STD_FLOOR = 0.1  # the smallest std of a descriptor (ace_statistics): |z| <= 20 at any noise
 # ----------------------------------------------------------------------------------------
 

@@ -695,8 +695,8 @@ by 47-56% of its norm and the two scores differ by 27-35% of the experts' own di
 [e/1.5, e·1.5], was level with the hard switch (above).
 
 **Grid (2 settings, validation only, no training).** pc3_l0.5 and pc3_l1.0: the lengths of ct16_l0.5 and ct16_l1.0,
-so each has a trained twin. With M = 3 a length of 0.5 gives each centre 79% of the weight at its own time and mixes
-neighbours over about [e/1.9, e·1.9]; 1.0 mixes all three strongly. V4 at t14, 1000 poses, 4 occlusions, K = 10,
+so each has a trained twin. With M = 3 a length of 0.5 gives each centre 90-95% of the weight at its own time (79% in the
+first version of this plan was a slip) and mixes neighbours over about [e/1.9, e·1.9]; 1.0 mixes all three strongly. V4 at t14, 1000 poses, 4 occlusions, K = 10,
 `scripts/continuum_experts.py build` then `v4 --only pc3_l0.5 pc3_l1.0`; workstation2 GPU1; about 20-25 min per row
 (estimate from the ct16 rows), about 45 min in all.
 
@@ -711,6 +711,51 @@ neighbours over about [e/1.9, e·1.9]; 1.0 mixes all three strongly. V4 at t14, 
 
 The S of ct16 at the same length is shown beside each row for comparison; it does not enter the rule. No 3DPW and no
 test in this step.
+
+**Result** (2026-12-15; workstation2 GPU1, log `noise_expert/posthoc_ws2.log`; V4 at t14, 1000 poses; S − kx123 with
+paired 95% intervals; h = (Δ mean + Δ best of 10) / 2 against kx123, mm):
+
+| row | l | mean | best of 10 | APD | S | S − kx123 [95%] | h vs kx123 [95%] | S of ct16 at that l |
+|---|---|---|---|---|---|---|---|---|
+| kx123 | hard | 81.95 | 46.80 | 5.66 | −3.357 | 0 | 0 | |
+| pc3_l0.5 | 0.5 | 81.52 | 46.75 | 5.61 | −3.601 | −0.244 [−0.350, −0.139] | −0.24 [−0.36, −0.14] | −2.866 |
+| pc3_l1.0 | 1.0 | 80.98 | 46.64 | 5.55 | −3.922 | −0.565 [−0.803, −0.326] | −0.56 [−0.80, −0.33] | −2.731 |
+
+By the rule both rows are better than kx123: smoothing the weights in log t helps when the experts are trained apart,
+and ct16's loss came from its training (16 offsets of the network's size, trained jointly), not from the smoothing.
+S falls with l. The gain is mostly in the mean (−0.97 mm at l = 1.0), with an APD lower by 0.11 cm. Per dataset (looked
+at after the result): h of pc3_l1.0 against kx123 is −0.71 on HumanEva, −1.53 on HDM05, −0.39 on SFU and +0.38 on
+MoSh (not significant), so the gain is largest where kx123 was weakest against s10. One possible reading, not tested:
+averaging the weights of experts fine-tuned from one start (as in model soups) gives back part of each expert's fit to
+its training poses.
+
+### Trained jointly or apart (plan, 2026-12-15, agreed with the user; written before its runs)
+
+**Question (the user's).** pc3 beats ct16 at the same length (S −3.92 against −2.73 at l = 1.0), but the two differ in
+two ways: pc3's experts were trained apart, each on its band, and mixed afterwards, while ct16's offsets were trained
+jointly with the mixing inside the training; and pc3 has 3 offsets, ct16 16. Is training apart better, or was ct16's
+loss its 16 offsets?
+
+**Rows.** ct3_l0.5 and ct3_l1.0: the continuum of pc3 exactly (M = 3 at kx123's centres 0.00329, 0.01095, 0.03651;
+the envelope a step at 0.06; lengths 0.5 and 1.0), trained jointly as ct16 was (`scripts/train_rsgm_posedflow.py`,
+configs `ct3_l0.5`, `ct3_l1.0`): from s10 with the offsets at zero, on the times of kx123's experts, dropout 0.1, 10k
+steps of batch 12288 at lr 5e-4, as many samples as the three experts together. The samples above 0.06 (13%) reach no
+offset, as E3 was not used there either. At l = 0.5 a centre has 90-95% of the weight at its own time, at l = 1.0
+51-65%. Each is compared with pc3 at the same length, paired on the same V4 poses.
+
+**Grid (2 settings, validation only).** Two trainings and two V4 rows at t14 (1000 poses, 4 occlusions, K = 10),
+workstation2 GPU0: about 40 min per setting (an estimate from ct16), about 1.5 h in all. Read with
+`scripts/continuum_experts.py summary`.
+
+**Rule (written now).** ct3 − pc3 in S at each length, rule B's floor 0.087:
+
+- ct3 worse than pc3 at both lengths: training apart is better (the hypothesis holds);
+- level at both: at M = 3 the training does not matter, and ct16's loss came from its 16 offsets;
+- ct3 better at both: joint training is better at M = 3, and ct16's loss came from its 16 offsets;
+- the lengths disagree: reported per length, no conclusion.
+
+No test and no 3DPW in this step. Parked until it is answered: more lengths of pc3 (2.0 and 100), the choice of rows
+for the test (the top 3 and 2 at random of the top 10 of the line on V4), and the check on 3DPW validation.
 
 ## Why
 

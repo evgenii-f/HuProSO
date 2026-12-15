@@ -17,6 +17,13 @@ kx123's three trained experts (hp.models.continuum.from_cascade), no training; r
 
     python scripts/continuum_experts.py build                    # writes the two model folders (CPU, a minute)
     python scripts/continuum_experts.py v4 --only pc3_l0.5 pc3_l1.0 --device cuda:0
+
+Joint against separate ("Trained jointly or apart" in the plan): the continuum of pc3 (M = 3, the same centres, the
+step at 0.06) trained jointly as ct16 was, rows ct3_l0.5 and ct3_l1.0, compared with pc3 at the same length.
+
+    python scripts/train_rsgm_posedflow.py --config ct3_l0.5 ct3_l1.0 --seeds 10 --check 0 \\
+        --run-root ~/data/experiments/noise_expert/continuum --device cuda:0
+    python scripts/continuum_experts.py v4 --only ct3_l0.5 ct3_l1.0 --device cuda:0
     python scripts/continuum_experts.py summary                  # on the Mac: adds their table and rule
 """
 import argparse
@@ -36,6 +43,7 @@ RUNS = Path("~/data/experiments/noise_expert/continuum").expanduser()
 STEP1 = ["ct1", "ct16_l0.25", "ct16_l0.5", "ct16_l1.0"]  # l infinite, then l = 0.25, 0.5, 1 in log t
 STEP2 = ["ct32_l0.25", "ct32_l0.5", "ct32_l1.0"]  # the limit check: M = 32 at the chosen length only
 POSTHOC = ["pc3_l0.5", "pc3_l1.0"]  # kx123's experts mixed in weights with these lengths, no training
+JOINT3 = ["ct3_l0.5", "ct3_l1.0"]  # the same continuum (M = 3, kx123's centres, step at 0.06), trained jointly
 KX123 = Path("~/data/experiments/noise_expert/band/kx123").expanduser()
 FLOOR = 0.087  # rule B: |S(s10 seed) - S(s11 seed)| of the cascade recipe at t14
 
@@ -174,27 +182,53 @@ def posthoc(s_of, ref, ref_draws, trained, per_pose):
         twin = trained.get("ct16_l" + config.split("_l")[1])
         print(f"| {config} | {config.split('_l')[1]} | {value:+.3f} | {gap:+.3f} [{lo:+.3f}, {hi:+.3f}] | {verdict} | "
               f"{'' if twin is None else f'{twin:+.3f}'} |")
-    if len(rows) < len(POSTHOC):
-        print(f"\nRule (post hoc): waits for both rows ({len(rows)} of {len(POSTHOC)}).")
+    first = {c: v[0] - ref for c, v in rows.items() if c in POSTHOC[:2]}
+    if len(first) == 2:
+        if any(g < -FLOOR for g in first.values()):
+            verdict = "a row better than kx123: smoothing helps with experts trained apart"
+        elif all(abs(g) <= FLOOR for g in first.values()):
+            verdict = "both level with kx123: ct16's loss comes from its training"
+        else:
+            verdict = "worse than kx123: smoothing costs even with experts trained apart"
+        print(f"\nRule (post hoc, pc3_l0.5 and pc3_l1.0): {verdict}.")
+    joint = {c: s_of(per_pose(v4_row(label(c)))) for c in JOINT3 if complete(label(c))}
+    if not joint:
         return
-    gaps = {c: v[0] - ref for c, v in rows.items()}
-    if any(g < -FLOOR for g in gaps.values()):
-        print("\nRule (post hoc): a row is better than kx123: a candidate for the test (t14, 5000 poses), once, after "
-              "the user's yes.")
+    print("\nTrained jointly or apart: ct3 (M = 3, trained jointly) against pc3 (kx123's experts, mixed afterwards) at "
+          "the same length (S, paired 95% intervals)\n")
+    print("| length | S of ct3 | S of pc3 | ct3 − pc3 [95%] | against pc3 |")
+    print("|---|---|---|---|---|")
+    gaps = {}
+    for c, (value, boot) in joint.items():
+        twin = "pc3_l" + c.split("_l")[1]
+        if twin not in rows:
+            continue
+        lo, hi = np.quantile(boot - rows[twin][1], [0.025, 0.975])
+        gaps[c] = value - rows[twin][0]
+        verdict = "better" if gaps[c] < -FLOOR else "worse" if gaps[c] > FLOOR else "level"
+        print(f"| {c.split('_l')[1]} | {value:+.3f} | {rows[twin][0]:+.3f} | {gaps[c]:+.3f} [{lo:+.3f}, {hi:+.3f}] | "
+              f"{verdict} |")
+    if len(gaps) < len(JOINT3):
+        print(f"\nRule (joint or apart): waits for both lengths ({len(gaps)} of {len(JOINT3)}).")
+        return
+    if all(g > FLOOR for g in gaps.values()):
+        print("\nRule (joint or apart): ct3 worse than pc3 at both lengths: training the experts apart is better; the "
+              "user's hypothesis holds.")
     elif all(abs(g) <= FLOOR for g in gaps.values()):
-        print("\nRule (post hoc): both level with kx123: mixing trained experts smoothly costs nothing at these "
-              "lengths, so ct16's loss comes from its training (joint, 16 offsets); next proposal: M = 3 trained "
-              "jointly.")
+        print("\nRule (joint or apart): level at both lengths: how they are trained does not matter at M = 3; ct16's "
+              "loss came from its 16 offsets.")
+    elif all(g < -FLOOR for g in gaps.values()):
+        print("\nRule (joint or apart): ct3 better than pc3 at both lengths: joint training is better at M = 3; ct16's "
+              "loss came from its 16 offsets.")
     else:
-        print("\nRule (post hoc): worse than kx123 at some length: smoothing in t costs even with the experts "
-              "trained apart; with ct16 this closes the continuum on V4.")
+        print("\nRule (joint or apart): the two lengths disagree: reported per length, no conclusion.")
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     v = sub.add_parser("v4", help="V4 at t14 of the trained rows")
-    v.add_argument("--only", nargs="+", default=None, choices=STEP1 + STEP2 + POSTHOC)
+    v.add_argument("--only", nargs="+", default=None, choices=STEP1 + STEP2 + POSTHOC + JOINT3)
     v.add_argument("--device", default="cuda:0")
     sub.add_parser("summary", help="the table and the rule (on the Mac)")
     sub.add_parser("build", help="the post-hoc rows from kx123's experts (CPU)")
