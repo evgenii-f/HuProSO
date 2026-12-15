@@ -819,6 +819,66 @@ row; workstation1, both GPUs (`eval --part 0/2` and `1/2`), about 2 h.
 The earlier rows of this line (the expert grid, kx123, pc3, ct) have only completion numbers (S), no J; they are not
 in the pool. kx123's settings are in it as cascade trial 0 and as pc_c0_l1.0.
 
+**Result (validation, 2026-12-15; workstation1, both GPUs, 16 of 16 rows).** `posthoc_continuum.py summary`; J and
+ΔJ in %, completion in mm (V4 t14, 1000 poses, K = 10), APD in cm, W at --quick, den100 in mm.
+
+| row | J | mean | best of 10 | APD | W | den100 | J of the hard cascade | ΔJ |
+|---|---|---|---|---|---|---|---|---|
+| pc_c0_l1.0 | −4.09 | 81.09 | 46.57 | 5.53 | 14.67 | 30.79 | −4.01 (trial 0) | −0.07 |
+| pc_c18_l1.0 | −4.35 | 80.64 | 46.03 | 5.51 | 14.73 | 30.87 | −4.57 (trial 18) | +0.21 |
+| pc_c17_l1.0 | −4.27 | 80.73 | 46.10 | 5.51 | 14.74 | 30.87 | −4.56 | +0.29 |
+| pc_c12_l1.0 | −4.34 | 80.71 | 46.28 | 5.49 | 14.69 | 30.77 | −4.55 | +0.21 |
+| pc_c14_l1.0 | −4.42 | 80.57 | 46.33 | 5.46 | 14.66 | 30.75 | −4.51 | +0.09 |
+| pc_c15_l1.0 | −4.33 | 80.69 | 46.37 | 5.48 | 14.66 | 30.78 | −4.45 | +0.12 |
+| pc_c19_l1.0 | −4.14 | 80.97 | 46.18 | 5.53 | 14.75 | 30.85 | −4.45 | +0.30 |
+| pc_c13_l1.0 | −4.14 | 81.13 | 46.29 | 5.56 | 14.71 | 30.81 | −4.43 | +0.29 |
+| pc_c11_l1.0 | −4.24 | 80.92 | 46.35 | 5.52 | 14.68 | 30.78 | −4.42 | +0.19 |
+| pc_c16_l1.0 | −4.49 | 80.41 | 46.37 | 5.43 | 14.63 | 30.75 | −4.41 | −0.08 |
+| pc_c7_l1.0 | −4.03 | 81.17 | 46.24 | 5.55 | 14.76 | 30.86 | −4.38 | +0.34 |
+| pc_c18_l0.5 | −4.66 | 80.83 | 45.80 | 5.59 | 14.60 | 30.83 | −4.57 | −0.09 |
+| pc_c18_l2.0 | −3.21 | 81.54 | 46.71 | 5.53 | 14.93 | 31.06 | −4.57 | +1.35 |
+| pc_c18_l100 | −2.23 | 82.16 | 47.19 | 5.55 | 15.07 | 31.44 | −4.57 | +2.34 |
+| pc_g5_l1.0 | −3.95 | 81.15 | 46.69 | 5.56 | 14.71 | 30.76 | | |
+| pc_g7_l1.0 | −3.92 | 81.23 | 46.65 | 5.58 | 14.73 | 30.76 | | |
+
+- A, by the rule: ΔJ < 0 for 2 of 11 cascades (trial 0, kx123's settings, and trial 16), mean ΔJ +0.17%: smoothing at
+  length 1.0 hurts the regularized cascades by J. The effect is small and is a trade-off, not a loss everywhere. Over
+  the 11 pairs, continuum minus hard cascade: mean −0.71 mm (lower in 11 of 11), best of 10 +0.19 mm (higher in 10 of
+  11), APD −0.15 cm (lower in 11 of 11), W +0.17 (higher in 11 of 11), den100 +0.00 mm (lower in 4 of 11). In J the
+  mean gives −0.22, best of 10 +0.11, W +0.28, den100 0.00. The mixing makes the samples closer to the visible joints
+  and less diverse: the mean improves as with pc3, the spread (APD, best of 10, W) pays for it. S, the measure of pc3,
+  compared at equal APD; J does not.
+- B, length on trial 18, against pc_c18_l1.0 (−4.35%): 0.5 −0.31, 2.0 +1.14, 100 +2.12. Short lengths stay close to
+  the hard switch (0.5 is −0.09 against trial 18 itself); long ones lose on every number,
+  the mean included. The experts gain from staying apart.
+- C, more experts with kx123's settings, against pc_c0_l1.0 (−4.09%): g5 +0.14, g7 +0.17. Five or seven experts do
+  not beat three after the post-hoc mixing.
+- The pool (52 models) by J, top 10: pc_c18_l0.5 −4.66, cascade trials 18 −4.57, 17 −4.56, 12 −4.55, 14 −4.51,
+  pc_c16_l1.0 −4.49, cascade trials 15 −4.45, 19 −4.45, 13 −4.43, pc_c14_l1.0 −4.42. Test rows by the rule:
+  pc_c18_l0.5 (rank 1), trials 18 and 17 (ranks 2, 3; on the test since 2026-12-15), trials 19 and 13 (ranks 8, 9).
+  To run once on the test: pc_c18_l0.5, cascade trial 19, cascade trial 13. The first three ranks differ by 0.11% of
+  J; how much J moves with the seed is not measured, so the test reports them and does not rank them.
+
+**The test, changed before it ran (2026-12-15, with the user; written before the seed check).** Meanwhile the test of
+study cascade came back negative: all five of its rows were 0.50-0.87 mm worse in mean than kx123 on the AMASS test,
+trial 18 included (75.07 / 41.99 against 74.41 / 41.89 at t14), after gaining 0.79 / 0.89 mm on V4 at seeds 10 / 11.
+The regularization studies then added a gate before any test (`MIN_TEST_GAIN` in `scripts/tune_regularization.py`):
+the gain over trial 0 on V4, h = (Δ mean + Δ best of 10) / 2, at least 1 mm at seeds 10 and 11. Applied here:
+
+- cascade trials 19 and 13 (h −0.61 and −0.53 mm at seed 10) do not pass and are dropped; they are of the family that
+  lost on the test;
+- pc_c18_l0.5 has h −1.03 mm at seed 10. Its seed-11 check is the same continuum built from study cascade's seed
+  check of trial 18 (`seed11/trial_0018/composite`, row `pc_c18s11_l0.5`, not in the pool), against trial 0 at seed
+  11 (`cascade/seed11.json`). If h ≤ −1.0 mm there too, pc_c18_l0.5 runs once on the test with every protocol; if
+  not, nothing of this line goes to the test.
+- The chain on workstation1 GPU 0: `build`, `eval --only pc_c18s11_l0.5`, `gate`, `test --only pc_c18_l0.5` (the
+  test refuses a row whose gate fails); about 20 min to the gate, then 1-2 h for the test.
+- Reading of the test, descriptive (one row, one seed): against kx123 (74.41 / 41.89 / 5.46, W 16.33°, log-likelihood
+  146.75 nats) and trial 18 (75.07 / 41.99 / 5.53, 16.37°, 146.46 nats). Completion paired against kx123 per pose with
+  95% bootstrap intervals (`completion/cache/kx123_T_t14`, the same 5000 poses). If pc_c18_l0.5 is better than kx123
+  in mean and best of 10, the post-hoc mixing has added something the test sees; 3DPW validation would then follow
+  before any adoption, since kx123 itself lost 20 mm there.
+
 ## Why
 
 **Completion is decided at small noise.** The coarse pose is fixed for t between 0.02 and 0.1; below, the sampler

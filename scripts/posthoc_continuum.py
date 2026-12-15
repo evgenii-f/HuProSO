@@ -9,6 +9,16 @@ Plan and rule: docs/noise_expert_plan.md, "Post-hoc continua of the regularized 
     python scripts/posthoc_continuum.py summary                            # the questions, the pool by J, the test
     python scripts/posthoc_continuum.py test --device cuda:0               # the test rows (after the user's yes)
 
+The gate before the test (2026-12-15, after the test of study cascade; plan "Post-hoc continua ..."): a row goes to
+the test only if its gain in completion over cascade trial 0 (kx123's settings) on V4, h = (delta mean + delta best
+of 10) / 2, is at least GATE mm at seed 10 and at seed 11. The seed-11 row is the same continuum built from study
+cascade's seed check (pc_c18s11_l0.5 from seed11/trial_0018); it is a check, not in the pool.
+
+    python scripts/posthoc_continuum.py build                              # builds the missing rows, the check too
+    python scripts/posthoc_continuum.py eval --only pc_c18s11_l0.5 --device cuda:0
+    python scripts/posthoc_continuum.py gate                               # exit code 0 if pc_c18_l0.5 passes
+    python scripts/posthoc_continuum.py test --only pc_c18_l0.5 --device cuda:0   # once, only after the gate
+
 Rows (16), each a continuum built from an rsgm_multiband whose experts were fine-tuned from s10:
 - A, smoothing on the regularized cascades: the composites of trial 0 (kx123's settings) and of the 10 best trials by
   J of study "cascade", at length 1.0 (pc_c<trial>_l1.0);
@@ -31,6 +41,10 @@ STUDIES = Path(R.STUDY_DIR).expanduser()
 GRID = Path("~/data/experiments/noise_expert/grid/composites").expanduser()
 OUT = Path("~/data/experiments/noise_expert/posthoc").expanduser()  # models/<row>, eval/part<k>, results/<row>.json
 TOP = [18, 17, 12, 14, 15, 19, 13, 11, 16, 7]  # the 10 best trials of study cascade by J (its --summary, 2026-12-15)
+GATE = 1.0  # mm, as MIN_TEST_GAIN of scripts/tune_regularization.py (branch experimental/regularization)
+SEED11 = STUDIES / "cascade" / "seed11.json"  # study cascade's seed check: trials 0 and 18 retrained with seed 11
+CHECKS = {"pc_c18s11_l0.5": (STUDIES / "cascade" / "seed11" / "trial_0018" / "composite", 0.5)}
+GATED = {"pc_c18_l0.5": "pc_c18s11_l0.5"}  # row -> its seed-11 check
 TESTED = {"cascade trial 18", "cascade trial 17", "cascade trial 12", "cascade trial 11", "cascade trial 16"}
 # ^ the rows of study cascade's own test (rule 2 of scripts/tune_regularization.py), run on workstation2 since
 #   2026-12-15: on the test already, not run again here
@@ -43,6 +57,11 @@ def rows() -> dict:
                 for l in ("0.5", "2.0", "100")})
     out.update({f"pc_g{k}_l1.0": (GRID / f"g{k}_1024x2_d01_s10", 1.0) for k in (5, 7)})
     return out
+
+
+def every_row() -> dict:
+    """The rows and the seed checks (built and evaluated alike; only the rows enter the pool)."""
+    return {**rows(), **CHECKS}
 
 
 def label(row: str) -> str:
@@ -66,7 +85,7 @@ def cmd_build(args):
     import torch
     from hp.models.continuum import from_cascade
     from hp.models.io import load_model, save_model
-    for row, (source, length) in rows().items():
+    for row, (source, length) in every_row().items():
         folder = OUT / "models" / row
         if (folder / "weights_ema.pt").is_file():
             print(f"{row}: exists, {folder}")
@@ -95,7 +114,7 @@ def cmd_eval(args):
     if args.device.startswith("cuda"):
         torch.cuda.set_device(torch.device(args.device))
     k, n = map(int, args.part.split("/"))
-    names = [r for i, r in enumerate(rows()) if i % n == k and (not args.only or r in args.only)]
+    names = [r for i, r in enumerate(every_row()) if i % n == k and (not args.only or r in args.only)]
     (OUT / "results").mkdir(parents=True, exist_ok=True)
     for row in names:
         folder = OUT / "models" / row
@@ -192,6 +211,37 @@ def cmd_summary(args):
     print(f"to run once on the test: {todo or 'none'}")
 
 
+def gain(numbers: dict, reference: dict) -> float:
+    """h in mm: (delta mean + delta best of 10) / 2, negative = better than the reference."""
+    return (numbers["mean"] - reference["mean"] + numbers["best"] - reference["best"]) / 2
+
+
+def gate(row: str) -> tuple:
+    """(passed, why): the gain over cascade trial 0 of the same seed is at least GATE mm at seeds 10 and 11."""
+    check = GATED.get(row)
+    if check is None:
+        return False, f"{row}: no seed check, no gate"
+    everything = pool()
+    if row not in everything or "cascade trial 0" not in everything:
+        return False, f"{row}: not evaluated at seed 10"
+    if not result_file(check).is_file() or not SEED11.is_file():
+        return False, f"{row}: the seed-11 check {check} is not evaluated"
+    h10 = gain(everything[row], everything["cascade trial 0"])
+    h11 = gain(json.loads(result_file(check).read_text())["numbers"], json.loads(SEED11.read_text())["0"]["numbers"])
+    ok = h10 <= -GATE and h11 <= -GATE
+    return ok, (f"{row}: h against cascade trial 0 on V4 {h10:+.2f} mm (seed 10), {h11:+.2f} mm (seed 11, {check}); "
+                f"gate -{GATE:.1f} mm at both: {'passed' if ok else 'not passed, no test'}")
+
+
+def cmd_gate(args):
+    ok = True
+    for row in GATED:
+        passed, why = gate(row)
+        print(why)
+        ok &= passed
+    return 0 if ok else 1
+
+
 def cmd_test(args):
     import torch
     if args.device.startswith("cuda"):
@@ -201,7 +251,13 @@ def cmd_test(args):
         print("not every row is evaluated: no test", file=sys.stderr)
         return 2
     ranked = sorted(everything, key=lambda r: j(everything[r]))
-    todo = [r for r in R.test_rows(ranked) if r not in tested()]
+    todo = [r for r in (args.only or R.test_rows(ranked)) if r not in tested()]
+    if args.only:  # rows named by hand: each must pass the gate
+        for r in todo:
+            passed, why = gate(r)
+            print(why, flush=True)
+            if not passed:
+                return 1
     path = OUT / "test.json"
     out = json.loads(path.read_text()) if path.is_file() else {}
     for r in todo:
@@ -226,13 +282,16 @@ def main():
     sub.add_parser("build")
     e = sub.add_parser("eval")
     e.add_argument("--part", default="0/1", help="k/n: rows k, k + n, ... (one process per GPU)")
-    e.add_argument("--only", nargs="+", choices=list(rows()))
+    e.add_argument("--only", nargs="+", choices=list(every_row()))
     e.add_argument("--device", default="cuda:0")
     sub.add_parser("summary")
+    sub.add_parser("gate")
     t = sub.add_parser("test")
+    t.add_argument("--only", nargs="+", choices=list(GATED), help="these rows only, each after its gate")
     t.add_argument("--device", default="cuda:0")
     args = p.parse_args()
-    return {"build": cmd_build, "eval": cmd_eval, "summary": cmd_summary, "test": cmd_test}[args.cmd](args) or 0
+    return {"build": cmd_build, "eval": cmd_eval, "summary": cmd_summary, "gate": cmd_gate,
+            "test": cmd_test}[args.cmd](args) or 0
 
 
 if __name__ == "__main__":
