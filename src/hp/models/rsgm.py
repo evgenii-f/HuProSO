@@ -55,6 +55,36 @@ are not the transitions of one SDE, so the samplers (the reverse SDE and the ODE
 there is no exact likelihood (has_log_prob is False); the loss, the one-step denoising x_t exp(s_j K_j score) and
 DPoser's optimization (score distillation) are what it is for.
 
+A time per joint (`time_per_joint`; isotropic noise, net="timeres" with net_time_embed="scalar"): the process has
+one time per joint, the vector t = (t_1 ... t_J). Joint j is noised by its own Brownian motion up to s(t_j), so
+x_t | x_0 is IGSO(3) per joint as before and the target of the loss stays exact; the heat semigroups of the joints
+commute, so p_t depends on the vector t only, not on the order in which the joints were noised. The network gets
+the J times where it got the one, and its output j is the score of p_t in joint j, scaled by 1 / std(t_j). A joint at
+t_j = 0 is clean: it is an input without noise, it is left out of the loss and its score is returned as 0. With the
+joints V clean and the others at the time t, the scores of the others are those of p_t(x_H | x_V), the conditional
+of the noised hidden joints given the visible ones: pose completion by the reverse process of the hidden joints alone
+(hp.models.inpainting.rsgm_inpaint with clean=True), with no guidance term. With all times equal it is the model
+above (score(x, t) with t [B], the samplers and the likelihood). The loss draws the times of a pose as one of three
+kinds, with the probabilities `time_mix`: all joints at one time; a random part of the joints clean and the others at
+one time; every joint at its own time (loss_time_vectors).
+
+A learned noise schedule (`time_schedule` = K > 0, with time_per_joint): the process runs along a path in the times
+of the joints, tau in [0, 1] -> (s_1(tau) ... s_J(tau)), and the path is learned with the score network. log s_j is a
+monotone piecewise linear function of tau on K equal bins, from log s(loss_t_min) at tau = 0 to log s(1) at tau = 1:
+its slopes are the softmax of the K logits of the joint (schedule_logits [J, K], a table on the indicator of the joint
+and the bin of tau; zero logits: all joints together, log-uniform in s). For Brownian motion per joint,
+    -log p(x_0) <= C + 1/2 int_0^1 sum_j s_j'(tau) E |score_j(x_tau) - score of the kernel of joint j|^2 dtau,
+with C the same for all paths with these ends, so the loss is this integral (tau uniform, divided by
+(log s(1) - log s(loss_t_min)) / 2), for the network and the logits alike. With the exact scores the integral does not
+depend on the path (de Bruijn: the integrand is a total differential), and it never depends on the speed along a path:
+what the logits can learn is which joints lead, to the extent that the network is more accurate on one path than on
+another. The gradient reaches the logits through the weights s_j' and through the noised poses (the angle of IGSO(3)
+by its inverse CDF, interpolated in log s). time_mix: (all joints on the path at tau, a random part of the joints
+clean and the others at tau, every joint at its own tau). The score network is the one of time_per_joint: it gets the
+times t_j = t(s_j). sample() and the completions run along the path (schedule_times); there is no likelihood ODE on
+the path yet (has_log_prob is False). schedule_learn = False keeps the logits at zero: the same loss on the fixed
+path, the control.
+
 Inputs of the score network. The rotations of a pose are relative to the parent joints, so the orientation of a
 hand is a product along the chain root-spine-shoulder-arm-elbow-hand, which a plain MLP has to learn to multiply.
 inputs = "local+global" also gives it these products (the forward kinematics along the SMPL tree, no root rotation),
@@ -313,6 +343,11 @@ class RSGM(PoseModel):
         net_input_embed: int = 128,  # (score_nets.TimeResNet input_in, input_embed)
         joint_scale: Optional[Sequence[float]] = None,  # c [J]: the Brownian time c_j s(t) per joint (module doc)
         joint_cov: Optional[Sequence[float]] = None,  # [J * 9]: the noise of each joint shaped by it (aniso_x, module doc)
+        time_per_joint: bool = False,  # a diffusion time per joint (module doc); the network gets the J times
+        time_mix: Sequence[float] = (1.0, 1.0, 1.0),  # of its loss: the weights of the three kinds of times of a pose
+        # (all joints at one time, some joints clean, every joint at its own time), normalized to probabilities
+        time_schedule: int = 0,  # K > 0: a learned path in the times of the joints, K bins of tau (module doc)
+        schedule_learn: bool = True,  # False: the logits of the schedule stay at zero (the fixed path, a control)
     ):
         if representation != "matrix":
             raise ValueError("RSGM works on rotation matrices directly; use representation='matrix'.")
@@ -328,6 +363,15 @@ class RSGM(PoseModel):
                              "are fitted to the range of log(s) / 4).")
         if net == "timeres" and time_features:
             raise ValueError("net='timeres' embeds the noise level itself; use time_features=0.")
+        time_mix = tuple(float(w) for w in time_mix)
+        if time_per_joint:
+            if net != "timeres" or net_time_embed != "scalar" or joint_scale is not None or joint_cov is not None:
+                raise ValueError("time_per_joint needs net='timeres' with net_time_embed='scalar' and isotropic noise "
+                                 "(no joint_scale, no joint_cov).")
+            if len(time_mix) != 3 or min(time_mix) < 0 or sum(time_mix) <= 0:
+                raise ValueError(f"time_mix must be three weights >= 0, not all zero, got {time_mix}.")
+        if time_schedule and (not time_per_joint or time_schedule < 2 or condition or cond_dim):
+            raise ValueError("time_schedule needs time_per_joint, at least 2 bins and no condition.")
         if inputs not in ("local", "local+global", "local+z", "local+wigner", "local+wigner+pairs", "local+pairs",
                           "local+ace"):
             raise ValueError(f"Unknown inputs '{inputs}'. Use 'local', 'local+global', 'local+z', 'local+wigner', "
@@ -353,6 +397,12 @@ class RSGM(PoseModel):
         self.sampler, self.schedule, self.schedule_rho = sampler, schedule, schedule_rho
         self.check_sampler()
         self.inputs, self.time_features = inputs, time_features
+        self.time_per_joint, self.time_mix = bool(time_per_joint), time_mix
+        self.time_schedule = int(time_schedule)
+        self.schedule_logits = None
+        if time_schedule:
+            self.schedule_logits = nn.Parameter(torch.zeros(num_joints, time_schedule), requires_grad=bool(schedule_learn))
+            self.has_log_prob = False  # this instance: no likelihood ODE along the path yet
         self.cond_net = conditioning.make_net(cond_dim, condition, cond_hidden, cond_features)
         if inputs == "local+z":  # buffers: saved with the weights, never trained
             z_mean = torch.as_tensor(z_mean, dtype=torch.float32).reshape(-1)
@@ -390,7 +440,8 @@ class RSGM(PoseModel):
         elif net == "timeres":
             self.net = TimeResNet(rotations + (cond_features if cond_dim else 0), 3 * num_joints, net_width, net_blocks,
                                   net_embed, dropout, net_time_in, net_time_embed, net_residual, net_norm,
-                                  net_zero_init, net_input_in, net_input_embed)
+                                  net_zero_init, net_input_in, net_input_embed,
+                                  levels=num_joints if time_per_joint else 1)
         else:
             layers, width = [], rotations + 1 + 2 * time_features + (cond_features if cond_dim else 0)
             for h in hidden:
@@ -532,6 +583,64 @@ class RSGM(PoseModel):
         lo, hi = torch.log(torch.expm1(self.s(t_lo))), torch.log(torch.expm1(self.s(torch.ones_like(t_lo))))
         return self.t_of_s(torch.log1p(torch.exp(lo + u * (hi - lo))))
 
+    def noise_path(self, tau: torch.Tensor):
+        """The learned path at tau [B, J] in [0, 1] (float64): the Brownian times s [B, J] of the joints and the rate
+        (d log s_j / d tau) / (log s(1) - log s(loss_t_min)) [B, J], whose mean over tau is 1. Both carry the
+        gradient to schedule_logits."""
+        weights = torch.softmax(self.schedule_logits.to(tau.device).to(tau.dtype), dim=1)  # [J, K]: the slopes
+        bins = weights.shape[1]
+        position = tau.clamp(0, 1) * bins
+        k = position.floor().clamp(max=bins - 1).long()
+        before = torch.cat([torch.zeros_like(weights[:, :1]), torch.cumsum(weights, 1)], 1).t().gather(0, k)
+        slope = weights.t().gather(0, k)
+        lo, hi = (math.log(float(self.s(torch.tensor(t, dtype=torch.float64)))) for t in (self.loss_t_min, 1.0))
+        return torch.exp(lo + (hi - lo) * (before + slope * (position - k))), bins * slope
+
+    @torch.no_grad()
+    def schedule_times(self, steps: int, tail: float = 0.1) -> torch.Tensor:
+        """The times of the joints [steps + 1, J] (float64, CPU) of a reverse pass along the learned path: tau from 1
+        to 0 in equal steps (t from 1 to loss_t_min), then, in the last `tail` of the steps, all joints together from
+        loss_t_min to eps, log-uniform in s."""
+        last = max(1, round(tail * steps)) if self.eps < self.loss_t_min else 0
+        tau = torch.linspace(1.0, 0.0, steps - last + 1, dtype=torch.float64)[:, None].expand(-1, self.num_joints)
+        times = self.t_of_s(self.noise_path(tau)[0].cpu())
+        times[0], times[-1] = 1.0, self.loss_t_min  # exactly
+        if last:
+            ends = torch.log(self.s(torch.tensor([self.loss_t_min, self.eps], dtype=torch.float64)))
+            s = torch.exp(ends[0] + torch.linspace(0, 1, last + 1, dtype=torch.float64)[1:] * (ends[1] - ends[0]))
+            down = self.t_of_s(s)
+            down[-1] = self.eps
+            times = torch.cat([times, down[:, None].expand(-1, self.num_joints)])
+        return torch.cummin(times, 0).values  # not increasing, also after rounding
+
+    def loss_time_kinds(self, batch: int, device, generator: Optional[torch.Generator] = None):
+        """The kinds of times of `batch` poses of the loss of time_per_joint (loss_time_vectors): the kind [B] (0, 1
+        or 2, with the probabilities time_mix), the clean joints (bool [B, J]; of kind 1 only, never all of a pose)
+        and a uniform number per joint [B, J] (float64) for the own times of kind 2."""
+        joints = self.num_joints
+
+        def rand(*shape):
+            return torch.rand(*shape, dtype=torch.float64, device=device, generator=generator)
+
+        mix = torch.tensor(self.time_mix, dtype=torch.float64, device=device)
+        kind = torch.bucketize(rand(batch), torch.cumsum(mix / mix.sum(), 0)[:-1].contiguous())
+        own = rand(batch, joints)
+        clean = (rand(batch, joints) < rand(batch, 1)) & (kind == 1)[:, None]
+        keep = torch.randint(joints, (batch,), device=device, generator=generator)
+        clean[torch.arange(batch, device=device), keep] = False
+        return kind, clean, own
+
+    def loss_time_vectors(self, shared: torch.Tensor, generator: Optional[torch.Generator] = None):
+        """The times of the joints [B, J] (float64) of the loss of time_per_joint, from the shared times [B] of the
+        poses, and which joints carry noise (bool [B, J]; the others are clean, time 0). A pose is one of three kinds,
+        with the probabilities time_mix: (0) all joints at the shared time; (1) each joint clean with a probability
+        drawn uniformly on [0, 1] for the pose, the others at the shared time; (2) every joint at its own time
+        (loss_times of its own uniform number). One joint drawn at random always keeps its noise, so that a pose has
+        a term in the loss: of the J - 1 others, the number of clean joints of kind 1 is uniform on 0 ... J - 1."""
+        kind, clean, own = self.loss_time_kinds(len(shared), shared.device, generator)
+        t = torch.where((kind == 2)[:, None], self.loss_times(own), shared[:, None].expand(-1, self.num_joints))
+        return torch.where(clean, torch.zeros_like(t), t), ~clean
+
     # ---- the score ----
 
     def cond_features(self, cond: Optional[torch.Tensor], batch: int) -> torch.Tensor:
@@ -541,7 +650,13 @@ class RSGM(PoseModel):
 
     def score(self, x: torch.Tensor, t: torch.Tensor, f: Optional[torch.Tensor] = None) -> torch.Tensor:
         """Score of p_t at x [B, J, 3, 3] and times t [B], as coordinates [B, J, 3] in the frame of x; f [B, F] are
-        the features of the condition (cond_features; None or [B, 0] for an unconditional model)."""
+        the features of the condition (cond_features; None or [B, 0] for an unconditional model). With time_per_joint,
+        t can also be the times of the joints [B, J] (t [B]: all joints at that time); the score of a joint at time 0
+        (a clean joint) is returned as 0."""
+        if t.dim() != 1 and not self.time_per_joint:
+            raise ValueError(f"times of the shape {tuple(t.shape)} need a model with time_per_joint; give t [B].")
+        if self.time_per_joint and t.dim() == 1:
+            t = t[:, None].expand(-1, self.num_joints)
         b, t_col = x.shape[0], t[:, None].to(x.dtype)
         inputs = [x.reshape(b, -1)]
         if self.inputs == "local+global":
@@ -559,7 +674,8 @@ class RSGM(PoseModel):
             inputs.append((self.ace(x) - self.ace_mean.to(x.dtype)) / self.ace_std.to(x.dtype))
         if self.net_kind in ("timeres", "mace"):  # the time goes to every layer, as the noise level log(s) / 4
             if self.net_level == "log_s":  # s(t) >= beta_0 eps ~ 2e-7: fine in float32
-                level = torch.log(self.s(t.to(x.dtype).clamp_min(self.level_t_min))) / 4
+                floor = max(self.level_t_min, self.eps) if self.time_per_joint else self.level_t_min  # clean: t = 0
+                level = torch.log(self.s(t.to(x.dtype).clamp_min(floor))) / 4
             else:
                 level = t.to(x.dtype)
             if self.net_kind == "mace":
@@ -575,7 +691,10 @@ class RSGM(PoseModel):
 
     def _unscale(self, out: torch.Tensor, t: torch.Tensor, dtype) -> torch.Tensor:
         """The output [B, 3J] of the network divided by std (per joint with joint_scale), as [B, J, 3]; with joint_cov
-        it is read in whitened coordinates: K_j^(-1/2) out / std_j."""
+        it is read in whitened coordinates: K_j^(-1/2) out / std_j. time_per_joint: t [B, J], and 0 where t_j = 0."""
+        if self.time_per_joint:
+            out, std = out.reshape(out.shape[0], self.num_joints, 3), self.std(t).to(dtype)
+            return torch.where((t > 0)[..., None], out / std.clamp_min(1e-12)[..., None], torch.zeros_like(out))
         if self.joint_scale is None:
             return (out / self.std(t)[:, None].to(dtype)).reshape(out.shape[0], self.num_joints, 3)
         out = out.reshape(out.shape[0], self.num_joints, 3)
@@ -588,8 +707,12 @@ class RSGM(PoseModel):
 
         In eval mode the times and the noise are drawn from a fixed seed, so that a validation loss is the same
         number every time (and two copies of a model give the same loss). A conditional model computes the keypoints
-        of the poses if `cond` is None, and hides joints of it if cond_mask is "random"."""
+        of the poses if `cond` is None, and hides joints of it if cond_mask is "random". time_per_joint: the times of
+        the joints are loss_time_vectors of the times below (drawn from a second generator, so that with
+        time_mix = (1, 0, 0) the noise is that of the model with one time), and the clean joints have no term."""
         generator = None if self.training else torch.Generator().manual_seed(0)
+        if self.time_schedule:
+            return self._schedule_loss(pose, generator)
         batch, joints = pose.shape[0], self.num_joints
         cond = conditioning.of_poses(pose, cond, self.condition)
         self.check_cond(cond, batch)
@@ -600,14 +723,25 @@ class RSGM(PoseModel):
         on_cpu = generator is not None or self.device.type == "mps" or self.noise_on_cpu
         work = torch.device("cpu") if on_cpu else self.device
         t = self.loss_times(torch.rand(batch, dtype=torch.float64, device=work, generator=generator))
-        s = self.joint_s(t)  # [B, J], float64
-        std = self.joint_std(t)
+        noisy = None
+        if self.time_per_joint:  # t [B, J]; a clean joint: no noise (drawn at the time of the pose, then dropped)
+            shared = self.s(t)[:, None]
+            t, noisy = self.loss_time_vectors(t, None if self.training else torch.Generator().manual_seed(1))
+            std = self.std(t)
+            s = torch.where(noisy, self.s(t), shared)
+        else:
+            s = self.joint_s(t)  # [B, J], float64
+            std = self.joint_std(t)
         x0 = move(pose.detach().reshape(batch, joints, 3, 3), work, torch.float64)
         if self.joint_axes is None:
             omega = self.angles.sample(s, generator)
             axis = igso3.random_axes((batch, joints), generator, device=work)
+            if noisy is not None:
+                omega = omega * noisy
             xt = exp_frame(x0, omega[..., None] * axis)
             target = std[..., None] * igso3.d_log_density(omega, s)[..., None] * axis
+            if noisy is not None:  # std is 0 there; the density at angle 0 is not finite
+                target = torch.where(noisy[..., None], target, torch.zeros_like(target))
         else:  # whitened: std K^(1/2) (score - target), the weighting of the covariance (module doc)
             eps = self.tangent_noise(s, generator)
             xt = exp_frame(x0, eps)
@@ -618,6 +752,31 @@ class RSGM(PoseModel):
         if self.joint_axes is not None:
             scaled = self.shape_apply(scaled, s, 0.5)
         return ((scaled - target) ** 2).sum(dim=(1, 2)).mean()
+
+    def _schedule_loss(self, pose: torch.Tensor, generator: Optional[torch.Generator],
+                       per_pose: bool = False) -> torch.Tensor:
+        """The loss of time_schedule (module doc): the likelihood bound along the learned path, divided by
+        (log s(1) - log s(loss_t_min)) / 2, so that with zero logits it is the std-weighted loss at log-uniform s.
+        per_pose: the terms of the poses [B] instead of their mean."""
+        batch, joints = pose.shape[0], self.num_joints
+        on_cpu = generator is not None or self.device.type == "mps" or self.noise_on_cpu
+        work = torch.device("cpu") if on_cpu else self.device
+        tau = torch.rand(batch, dtype=torch.float64, device=work, generator=generator)
+        kind, clean, own = self.loss_time_kinds(batch, work, None if self.training else torch.Generator().manual_seed(1))
+        s, rate = self.noise_path(torch.where((kind == 2)[:, None], own, tau[:, None].expand(-1, joints)))
+        std = torch.sqrt(-torch.expm1(-s))
+        x0 = move(pose.detach().reshape(batch, joints, 3, 3), work, torch.float64)
+        omega = self.angles.sample(s, generator)  # differentiable in s: the table is interpolated in log s
+        axis = igso3.random_axes((batch, joints), generator, device=work)
+        target = std[..., None] * igso3.d_log_density(omega, s)[..., None] * axis
+        xt = torch.where(clean[..., None, None], x0, exp_frame(x0, omega[..., None] * axis))
+        t = torch.where(clean, torch.zeros_like(s), self.t_of_s(s))
+        weight = rate * s / std**2 * ~clean  # s_j' |score - kernel|^2 = rate (s / std^2) |std (score - kernel)|^2
+        dtype = self.dtype
+        xt, target, t, std, weight = (move(v, self.device, dtype) for v in (xt, target, t, std, weight))
+        scaled = self.score(xt, t) * std[..., None]
+        terms = (weight * ((scaled - target) ** 2).sum(-1)).sum(1)
+        return terms if per_pose else terms.mean()
 
     # ---- sampling: the time reversal, by geodesic Euler-Maruyama or the probability flow ODE ----
 
@@ -650,6 +809,14 @@ class RSGM(PoseModel):
         dtype = self.dtype
         f = self.cond_features(cond, n)
         x = roma.random_rotmat(n * self.num_joints, device=self.device, dtype=dtype).reshape(n, self.num_joints, 3, 3)
+        if self.time_schedule:  # the reverse SDE along the learned path, with the exact Brownian increments
+            path = self.schedule_times(self.sample_steps)
+            for now, then in zip(path[:-1], path[1:]):
+                ds = (self.s(now) - self.s(then)).to(self.device, dtype)[:, None]
+                score = self.score(x, now.to(self.device, dtype).expand(n, self.num_joints), f)
+                noise = torch.randn(n, self.num_joints, 3, device=self.device, dtype=dtype)
+                x = exp_frame(x, ds * score + torch.sqrt(ds) * noise)
+            return x
         times = self.sample_times(self.sample_steps).to(self.device, dtype)
         for t, t_next in zip(times[:-1], times[1:]):
             h = t_next - t  # negative: the ODE runs backwards in time

@@ -95,7 +95,9 @@ def rsgm_inpaint(model: RSGM, observed: torch.Tensor, visible: torch.Tensor, ste
                  schedule: str = "uniform", resample: int = 1, guidance: float = 0.0, replace: bool = True,
                  init: Optional[torch.Tensor] = None, resample_above: float = 0.0, resample_below: float = math.inf,
                  stop: Optional[float] = None, resume: Optional[float] = None, guidance_low: Optional[float] = None,
-                 guidance_below: float = 0.0, circulation: Optional[torch.Tensor] = None) -> torch.Tensor:
+                 guidance_below: float = 0.0, circulation: Optional[torch.Tensor] = None,
+                 clean: bool = False, order: Optional[str] = None, lag: int = 0,
+                 path: Optional[str] = None) -> torch.Tensor:
     """Poses [B, J, 3, 3] that keep the visible joints (bool [J]) of `observed` [B, J, 3, 3] and fill the others by
     the reverse process of RSGM (see the module doc). steps: reverse steps from t = 1 to eps, on the grid `schedule`
     ("uniform" or "edm", RSGM.sample_times); resample: r of RePaint; guidance: the step size of the DPS term (0: none);
@@ -108,6 +110,15 @@ def rsgm_inpaint(model: RSGM, observed: torch.Tensor, visible: torch.Tensor, ste
     then uses score + A score (per coordinate of the tangent frames) instead of the score. With the exact score the
     added field keeps every marginal of the process (non-reversible Langevin dynamics; the fields of different factors
     of SO(3)^J commute); the one-step denoising and the guidance use the score itself. A probe, isotropic models only.
+    clean (a model with a time per joint, RSGM's time_per_joint): the visible joints are set to the observation
+    itself, without noise, and the network gets them at time 0 and the hidden joints at t. Its scores of the hidden
+    joints are then those of p_t(hidden | visible), as trained, so the reverse process of the hidden joints is the
+    conditional one: no noised copy of the observation and no DPS term (replace=True, guidance 0).
+    order ("near" or "far", with clean): the hidden joints do not go down in noise together but one rank after the
+    other, `lag` steps apart (staggered_times; rsgm_path_inpaint): "near": the joints next to a visible one first,
+    "far": last. The network calls stay `steps` (no resampling).
+    path="learned" (with clean; a model with a learned noise schedule, RSGM's time_schedule): the hidden joints
+    follow the learned path of the model (RSGM.schedule_times of `steps`; `schedule` does not apply).
     Network calls: resample per step with resample_above < t <= resample_below, one per other step (with a backward pass each when
     guidance > 0); steps * resample by default (resample_calls)."""
     if resample < 1 or steps < 1:
@@ -118,6 +129,22 @@ def rsgm_inpaint(model: RSGM, observed: torch.Tensor, visible: torch.Tensor, ste
         raise NotImplementedError("rsgm_inpaint has no per-axis noise (joint_cov) yet.")
     if resume is not None and init is None:
         raise ValueError("resume needs init: the state at the first grid time <= resume.")
+    if clean:
+        if not getattr(model, "time_per_joint", False):
+            raise TypeError("clean=True needs a model with a time per joint (RSGM's time_per_joint).")
+        if not replace or guidance > 0 or (guidance_low or 0) > 0 or circulation is not None:
+            raise ValueError("clean=True conditions through the network: use replace=True, no guidance, no circulation.")
+    if path is not None:
+        if path != "learned" or not getattr(model, "time_schedule", 0) or not clean or order is not None or resample != 1:
+            raise ValueError("path='learned' needs a model with a time_schedule, clean=True, no order, no resampling.")
+        times = model.schedule_times(steps)
+        times[:, visible.cpu()] = 0.0
+        return rsgm_path_inpaint(model, observed, visible, times, init, exact=True)
+    if order is not None:
+        if not clean or resample != 1 or stop is not None or resume is not None:
+            raise ValueError("order needs clean=True and takes no resampling, stop or resume.")
+        times = staggered_times(model, steps, schedule, visible, order, lag)
+        return rsgm_path_inpaint(model, observed, visible, times, init)
     if circulation is not None:
         if model.joint_scale is not None:
             raise NotImplementedError("circulation needs the same noise for all joints (an isotropic model).")
@@ -139,6 +166,8 @@ def rsgm_inpaint(model: RSGM, observed: torch.Tensor, visible: torch.Tensor, ste
     for i in range(first, last):
         t64, t_next64 = times[i], times[i + 1]
         t = t64.to(device, dtype).expand(n)
+        if clean:  # the times of the joints [n, J]: 0 for the visible ones
+            t = torch.where(vis[None], torch.zeros((), device=device, dtype=dtype), t[:, None])
         dt = (t64 - t_next64).to(device, dtype)
         if model.joint_scale is None:
             beta, s_t, s_next = model.beta(t64).to(device, dtype), model.s(t64), model.s(t_next64)
@@ -150,7 +179,7 @@ def rsgm_inpaint(model: RSGM, observed: torch.Tensor, visible: torch.Tensor, ste
         zeta = guidance_low if guidance_low is not None and float(t64) <= guidance_below else guidance
         for r in range(repeats):
             if replace and n_vis:
-                x[:, vis] = exp_frame(y[:, vis], _noise(model, s_t, vis.cpu(), n))
+                x[:, vis] = y[:, vis] if clean else exp_frame(y[:, vis], _noise(model, s_t, vis.cpu(), n))
             if zeta > 0:
                 score, grad = _guidance(model, x, t, y, vis)
             else:
@@ -164,6 +193,81 @@ def rsgm_inpaint(model: RSGM, observed: torch.Tensor, visible: torch.Tensor, ste
                 x = exp_frame(x, _noise(model, s_t - s_next, everyone, n))
     if last < steps:  # stopped: the state at times[last] as it is
         return x
+    return torch.where(seen, y, x)
+
+
+def joint_depths(visible: torch.Tensor) -> torch.Tensor:
+    """For each of the 19 joints (AmassJoints4Learning), the number of edges of the kinematic tree to the nearest
+    visible joint or to the root, which is the frame of reference and counts as known ([J] long; 0: visible)."""
+    from hp.models.rsgm import PARENTS19
+
+    joints = len(PARENTS19)
+    if visible.shape != (joints,):
+        raise ValueError(f"the depths are those of the {joints} joints of AmassJoints4Learning, got {tuple(visible.shape)}.")
+    neighbours = {j: [] for j in range(-1, joints)}  # -1: the root
+    for j, p in enumerate(PARENTS19):
+        neighbours[j].append(p)
+        neighbours[p].append(j)
+    depth = {j: 0 for j in [-1] + [j for j in range(joints) if bool(visible[j])]}
+    front = list(depth)
+    while front:
+        front = [k for j in front for k in neighbours[j] if k not in depth and not depth.update({k: depth[j] + 1})]
+    return torch.tensor([depth[j] for j in range(joints)])
+
+
+def staggered_times(model: RSGM, steps: int, schedule: str, visible: torch.Tensor, order: str = "near",
+                    lag: int = 0) -> torch.Tensor:
+    """The times of the joints at the steps + 1 points of a pass in which the hidden joints go down in noise one
+    rank after the other [steps + 1, J] (float64; 0 for a visible joint). The rank of a hidden joint is its depth - 1
+    (joint_depths) for order="near" (the joints next to a visible one lead) and the reverse for "far". A joint of rank
+    r follows the grid of steps - lag * (the largest rank) steps (RSGM.sample_times, from 1 to eps), from step
+    lag * r on; before it waits at t = 1, after it at eps. lag = 0: all hidden joints together, on the grid of
+    `steps`."""
+    if order not in ("near", "far"):
+        raise ValueError(f"order must be 'near' or 'far', got {order!r}.")
+    visible = visible.cpu()
+    rank = (joint_depths(visible) - 1).clamp_min(0)
+    top = int(rank[~visible].max()) if bool((~visible).any()) else 0
+    if order == "far":
+        rank = top - rank
+    own = steps - lag * top
+    if lag < 0 or own < 1:
+        raise ValueError(f"lag {lag} leaves no steps for a joint: {steps} steps, {top + 1} ranks.")
+    index = (torch.arange(steps + 1)[:, None] - lag * rank[None]).clamp(0, own)
+    times = model.sample_times(own, schedule)[index]
+    times[:, visible] = 0.0
+    return times
+
+
+@torch.no_grad()
+def rsgm_path_inpaint(model: RSGM, observed: torch.Tensor, visible: torch.Tensor, times: torch.Tensor,
+                      init: Optional[torch.Tensor] = None, exact: bool = False) -> torch.Tensor:
+    """rsgm_inpaint with clean visible joints for a model with a time per joint, along a path in its times: times
+    [steps + 1, J] (float64) gives the time of every joint at every point of the pass, not increasing along the pass
+    and 0 for the visible joints. Step i takes joint j from times[i, j] to times[i + 1, j] by the reverse process of
+    that joint (Euler-Maruyama; a joint whose time does not change stays), with the scores of the model at the times
+    of all joints. With the exact scores every such path from p_(1, ..., 1) ends in p(hidden | visible).
+    exact: the Brownian time of a step is s(before) - s(after) instead of beta(before) (before - after), which is
+    the same for small steps in t and right for large ones (a path that is not fine in t)."""
+    if not getattr(model, "time_per_joint", False):
+        raise TypeError("a path in the times of the joints needs a model with a time per joint (time_per_joint).")
+    device, dtype = model.device, model.dtype
+    n, joints = observed.shape[:2]
+    vis = visible.to(device)
+    if times.shape[1:] != (joints,) or bool((times[1:] > times[:-1]).any()) or bool((times[:, visible.cpu()] != 0).any()):
+        raise ValueError("times must be [steps + 1, J], not increasing along the pass, and 0 for the visible joints.")
+    y = observed.to(device, dtype)
+    seen = vis[None, :, None, None]
+    if init is None:
+        x = roma.random_rotmat(n * joints, device=device, dtype=dtype).reshape(n, joints, 3, 3)
+    else:
+        x = init.to(device, dtype).reshape(n, joints, 3, 3)
+    for now, then in zip(times[:-1], times[1:]):
+        ds = (model.s(now) - model.s(then)) if exact else model.beta(now) * (now - then)  # [J], float64
+        ds = ds.to(device, dtype)[:, None]
+        x[:, vis] = y[:, vis]
+        score = model.score(x, now.to(device, dtype).expand(n, joints))
+        x = exp_frame(x, ds * score + torch.sqrt(ds) * torch.randn(n, joints, 3, device=device, dtype=dtype))
     return torch.where(seen, y, x)
 
 

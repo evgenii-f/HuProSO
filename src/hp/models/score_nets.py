@@ -28,6 +28,9 @@ Every component can be switched off, for the ablation of what makes the network 
 With everything off (time_in="input", time_embed="scalar", residual, norm and zero_init off, dropout 0) it is a plain
 MLP of 1 + 2 B layers with the level at the input, as RSGM's net="mlp".
 (Which level, log s or t, is RSGM's choice: its net_level.)
+
+levels > 1: the network gets that many noise levels per pose instead of one (RSGM's time_per_joint: one per joint),
+as numbers (time_embed="scalar"), where the one level would go: at the input or in every layer.
 """
 import math
 
@@ -88,8 +91,11 @@ class _Layer(nn.Module):
 class TimeResNet(nn.Module):
     def __init__(self, dim_in: int, dim_out: int, width: int = 1024, blocks: int = 2, embed: int = 256,
                  dropout: float = 0.0, time_in: str = "layers", time_embed: str = "sinusoidal", residual: bool = True,
-                 norm: bool = True, zero_init: bool = True, input_in: str = "first", input_embed: int = 128):
+                 norm: bool = True, zero_init: bool = True, input_in: str = "first", input_embed: int = 128,
+                 levels: int = 1):
         super().__init__()
+        if levels > 1 and time_embed != "scalar":
+            raise ValueError(f"levels > 1 (a noise level per joint) needs time_embed='scalar', got {time_embed}.")
         if time_in not in ("layers", "input") or time_embed not in ("sinusoidal", "fitted", "scalar"):
             raise ValueError(f"time_in must be 'layers' or 'input', time_embed 'sinusoidal', 'fitted' or 'scalar'; "
                              f"got {time_in}, {time_embed}.")
@@ -98,7 +104,8 @@ class TimeResNet(nn.Module):
         self.input = nn.Sequential(nn.Linear(dim_in, input_embed), nn.SiLU()) if input_in == "layers" else None
         x_width = input_embed if input_in == "layers" else 0
         self.embed, self.time_in, self.time_embed, self.residual = embed, time_in, time_embed, residual
-        time_width = 1 if time_embed == "scalar" else embed
+        self.levels = levels
+        time_width = levels if time_embed == "scalar" else embed
         self.time = None if time_embed == "scalar" else nn.Sequential(nn.Linear(embed, embed), nn.SiLU())
         per_layer = time_width if time_in == "layers" else 0
         self.first = _Layer(dim_in + (time_width if time_in == "input" else 0), width, per_layer, norm, dropout,
@@ -111,13 +118,15 @@ class TimeResNet(nn.Module):
             nn.init.zeros_(self.last.bias)
 
     def forward(self, features: torch.Tensor, level: torch.Tensor) -> torch.Tensor:
-        """features [B, dim_in], level [B] (the noise level) -> [B, dim_out]."""
+        """features [B, dim_in], level [B] (the noise level; [B, levels] with levels > 1) -> [B, dim_out]."""
+        if level.reshape(len(features), -1).shape[1] != self.levels:
+            raise ValueError(f"the network takes {self.levels} level(s) per pose, got the shape {tuple(level.shape)}.")
         if self.time_embed == "fitted":  # of c = log(s) / 4 itself, at the frequencies FITTED_PERIODS
             temb = self.time(fitted_embedding(level, self.embed).to(features.dtype))
         elif self.time is not None:
             temb = self.time(timestep_embedding(1000 * level, self.embed).to(features.dtype))
         else:
-            temb = level[:, None].to(features.dtype)
+            temb = level.reshape(len(features), -1).to(features.dtype)
         xemb = self.input(features) if self.input is not None else None
         if self.time_in == "input":
             features = torch.cat([features, temb], dim=1)

@@ -1048,3 +1048,202 @@ def test_the_fitted_time_embedding_holds_the_level_below_the_training_range():
     model.score(x, t)
     assert torch.allclose(seen[0], seen[0][2].expand(3))  # one level below 0.002
     assert not torch.allclose(model.score(x, t)[0], model.score(x, t)[2])  # the score still scales with the true t
+
+
+# ---- a time per joint (time_per_joint) ----
+
+JT = dict(net="timeres", net_width=32, net_blocks=1, net_level="t", net_time_in="input", net_time_embed="scalar",
+          net_norm=False, net_zero_init=False)
+
+
+def jt_model(seed=0, **kwargs):
+    torch.manual_seed(seed)
+    return RSGM(19, **{**JT, "time_per_joint": True, **kwargs}).eval()
+
+
+def one_time_twin(model):
+    """The model with one time that has the same network at equal times: the weights of the 19 times of the first
+    layer (the last columns of its input) summed into the weight of the one time."""
+    twin = RSGM(19, **JT).eval()
+    state = dict(model.state_dict())
+    weight = state["net.first.dense.weight"]
+    state["net.first.dense.weight"] = torch.cat([weight[:, :-19], weight[:, -19:].sum(1, keepdim=True)], 1)
+    twin.load_state_dict(state)
+    return twin
+
+
+def test_with_equal_times_the_model_with_a_time_per_joint_is_the_model_with_one_time():
+    model = jt_model()
+    twin = one_time_twin(model)
+    x, t = poses19(4), torch.tensor([0.002, 0.03, 0.4, 1.0])
+    assert torch.equal(model.score(x, t), model.score(x, t[:, None].expand(-1, 19)))
+    assert torch.allclose(model.score(x, t), twin.score(x, t), rtol=1e-4, atol=1e-5)
+    model.time_mix = (1.0, 0.0, 0.0)  # the loss at equal times draws the noise of the model with one time
+    pose = poses19(64)
+    assert float(model.loss(pose)) == pytest.approx(float(twin.loss(pose)), rel=1e-5)
+    torch.manual_seed(3)
+    a = model.sample(2)
+    torch.manual_seed(3)
+    assert torch.allclose(a, twin.sample(2), atol=1e-4)
+    assert torch.allclose(model.log_prob(x[:2]), twin.log_prob(x[:2]), atol=1e-3)
+
+
+def test_a_clean_joint_has_no_score_and_the_others_see_its_rotation():
+    model = jt_model()
+    x = poses19(3)
+    t = torch.full((3, 19), 0.2)
+    t[:, :7] = 0.0
+    score = model.score(x, t)
+    assert torch.equal(score[:, :7], torch.zeros(3, 7, 3)) and torch.isfinite(score).all()
+    assert score[:, 7:].abs().min() > 0
+    moved = x.clone()
+    moved[:, 0] = poses19(3, seed=5)[:, 0]
+    assert (model.score(moved, t)[:, 7:] - score[:, 7:]).abs().max() > 1e-4  # the clean joint is an input
+    later = t.clone()
+    later[:, 7] = 0.9
+    assert (model.score(x, later)[:, 8:] - score[:, 8:]).abs().max() > 1e-4  # and so is the time of another joint
+
+
+def test_the_times_of_the_loss_are_of_three_kinds():
+    model = jt_model()
+    shared = model.loss_times(torch.rand(60_000, dtype=torch.float64, generator=torch.Generator().manual_seed(0)))
+    t, noisy = model.loss_time_vectors(shared, torch.Generator().manual_seed(1))
+    assert t.shape == noisy.shape == (60_000, 19) and t.dtype == torch.float64
+    assert torch.equal(noisy, t > 0) and noisy.any(1).all()
+    assert t[noisy].min() >= model.loss_t_min and t.max() <= 1.0
+    some_clean = ~noisy.all(1)
+    at_shared = ((t == shared[:, None]) | ~noisy).all(1)
+    # kind 1 leaves no joint clean with probability 1 / 19 (the number of clean joints is uniform on 0 ... 18)
+    assert some_clean.double().mean().item() == pytest.approx(18 / 19 / 3, abs=0.01)
+    assert (~at_shared).double().mean().item() == pytest.approx(1 / 3, abs=0.01)  # kind 2: own times
+    assert not (some_clean & ~at_shared).any()  # the noisy joints of a pose with clean ones share its time
+    assert (~noisy)[some_clean].double().sum(1).mean().item() == pytest.approx(9.5, abs=0.2)
+    assert t[~at_shared].std(1).mean() > 0.2  # independent times
+    model.time_mix = (0.0, 0.0, 1.0)
+    t, noisy = model.loss_time_vectors(shared, torch.Generator().manual_seed(1))
+    assert noisy.all() and not (t == shared[:, None]).any()
+
+
+def test_the_loss_leaves_the_clean_joints_without_noise_and_without_a_term(monkeypatch):
+    model = jt_model(time_mix=(0.0, 1.0, 0.0))
+    pose, seen = poses19(256), {}
+    real = model.score
+    monkeypatch.setattr(model, "score", lambda x, t, f=None: seen.update(x=x, t=t) or real(x, t, f))
+    loss = model.loss(pose)
+    clean = seen["t"] == 0
+    assert clean.any() and (~clean).any(1).all() and torch.isfinite(loss)
+    assert torch.allclose(seen["x"][clean], pose[clean], atol=1e-6)  # the network sees them as they are
+    assert roma.rotmat_geodesic_distance(seen["x"][~clean], pose[~clean]).min() > 0
+    assert float(model.loss(pose)) == float(loss)  # eval mode: the same draw
+    # the term of a joint does not depend on what the network gives for the clean joints
+    monkeypatch.setattr(model, "score", lambda x, t, f=None: real(x, t, f) + 5.0 * (t == 0)[..., None])
+    assert float(model.loss(pose)) == pytest.approx(float(loss), rel=1e-6)
+
+
+def test_the_model_with_a_time_per_joint_learns_and_is_saved_and_loaded(tmp_path):
+    torch.manual_seed(0)
+    model = build_model("rsgm", num_joints=19, **JT, time_per_joint=True, time_mix=[1, 2, 1], dropout=0.1)
+    poses = roma.random_rotmat(64 * 19).view(64, 19, 3, 3)
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+    model.train()
+    losses = []
+    for _ in range(40):
+        loss = model.loss(poses)
+        losses.append(float(loss))
+        optimizer.zero_grad(); loss.backward(); optimizer.step()
+    assert sum(losses[-10:]) < sum(losses[:10]) and losses[0] != losses[1]
+    save_model(model.eval(), tmp_path)
+    loaded = load_model(tmp_path)
+    t = torch.rand(2, 19)
+    t[:, ::3] = 0.0
+    assert loaded.time_per_joint and loaded.time_mix == (1.0, 2.0, 1.0)
+    assert torch.allclose(loaded.score(poses[:2], t), model.score(poses[:2], t))
+
+
+def test_a_time_per_joint_needs_its_network_and_other_models_refuse_such_times():
+    for bad in (dict(net="mlp"), dict(net_time_embed="sinusoidal"), dict(joint_scale=[1.0] * 19),
+                dict(time_mix=(0.0, 0.0, 0.0)), dict(time_mix=(1.0, 1.0))):
+        with pytest.raises(ValueError):
+            RSGM(19, **{**JT, "time_per_joint": True, **bad})
+    with pytest.raises(ValueError):
+        RSGM(19, **JT).score(poses19(2), torch.rand(2, 19))
+    with pytest.raises(ValueError):
+        jt_model().net(torch.randn(2, 171), torch.rand(2))
+
+
+# ---- a learned noise schedule (time_schedule) ----
+
+def schedule_model(seed=0, **kwargs):
+    torch.manual_seed(seed)
+    return RSGM(19, **{**JT, "time_per_joint": True, "time_schedule": 8, "time_mix": (1, 1, 0), **kwargs}).eval()
+
+
+def test_the_path_starts_with_all_joints_together_log_uniform_in_s_and_stays_monotone():
+    model = schedule_model()
+    lo, hi = (float(model.s(torch.tensor(t, dtype=torch.float64))) for t in (model.loss_t_min, 1.0))
+    tau = torch.linspace(0, 1, 33, dtype=torch.float64)[:, None].expand(-1, 19)
+    s, rate = model.noise_path(tau)
+    assert torch.allclose(s[0], torch.full((19,), lo, dtype=torch.float64)) and torch.allclose(s[-1].float(), torch.tensor(hi))
+    assert torch.allclose(s.log(), (math.log(lo) + (math.log(hi) - math.log(lo)) * tau), atol=1e-9) and rate.eq(1).all()
+    with torch.no_grad():
+        model.schedule_logits.normal_(std=2.0)
+    s, rate = model.noise_path(tau)
+    assert (s[1:] > s[:-1]).all() and torch.allclose(s[0], torch.full((19,), lo, dtype=torch.float64))
+    assert torch.allclose(s[-1].float(), torch.full((19,), hi)) and s[16].std() > 0  # other paths, the same ends
+    fine = torch.linspace(0, 1, 8001, dtype=torch.float64)[:-1, None].expand(-1, 19) + 1 / 16000
+    assert torch.allclose(model.noise_path(fine)[1].mean(0), torch.ones(19, dtype=torch.float64), atol=1e-6)
+    d = (model.noise_path(tau + 1e-6)[0].log() - model.noise_path(tau)[0].log())[:-1] / 1e-6
+    assert torch.allclose(d / (math.log(hi) - math.log(lo)), rate[:-1], rtol=1e-4)  # rate is d log s / d tau
+
+
+def test_the_loss_along_the_path_is_the_std_loss_reweighted_and_its_gradient_reaches_the_logits():
+    model = schedule_model().double()
+    pose = poses19(128, dtype=torch.float64)
+    loss = model.loss(pose)
+    assert torch.isfinite(loss) and float(model.loss(pose)) == float(loss)
+    (grad,) = torch.autograd.grad(loss, model.schedule_logits)
+    assert torch.isfinite(grad).all() and grad.abs().max() > 0
+    assert grad.sum(1).abs().max() < 1e-9  # a shift of the logits of a joint changes nothing (softmax)
+    direction = torch.randn(19, 8, dtype=torch.float64, generator=torch.Generator().manual_seed(3))
+    values = []
+    for sign in (1, -1):  # central difference along a direction; the angle table is piecewise linear in log s
+        with torch.no_grad():
+            model.schedule_logits += sign * 1e-4 * direction
+        values.append(float(model.loss(pose)))
+        with torch.no_grad():
+            model.schedule_logits -= sign * 1e-4 * direction
+    assert (values[0] - values[1]) / 2e-4 == pytest.approx(float((grad * direction).sum()), rel=0.05, abs=1e-3)
+
+
+def test_the_fixed_schedule_is_not_trained_and_a_schedule_needs_a_time_per_joint():
+    fixed = schedule_model(schedule_learn=False).train()
+    fixed.loss(poses19(32)).backward()
+    assert not fixed.schedule_logits.requires_grad and fixed.schedule_logits.grad is None
+    assert "schedule_logits" in fixed.state_dict()
+    for bad in (dict(time_per_joint=False), dict(time_schedule=1), dict(cond_dim=4)):
+        with pytest.raises(ValueError):
+            RSGM(19, **{**JT, "time_per_joint": True, "time_schedule": 8, **bad})
+
+
+def test_a_model_with_a_schedule_samples_and_completes_along_its_path_and_is_saved(tmp_path):
+    from hp.models.inpainting import rsgm_inpaint
+    torch.manual_seed(0)
+    model = build_model("rsgm", num_joints=19, **JT, time_per_joint=True, time_schedule=8, time_mix=[1, 1, 0],
+                        sample_steps=20).eval()
+    with torch.no_grad():
+        model.schedule_logits.normal_()
+    times = model.schedule_times(20)
+    assert times.shape == (21, 19) and times[0].eq(1).all() and times[-1].eq(model.eps).all()
+    assert times[18].eq(model.loss_t_min).all() and (times[1:] <= times[:-1]).all() and times[9].std() > 0
+    samples = model.sample(4)
+    assert samples.shape == (4, 19, 3, 3) and (samples.transpose(-1, -2) @ samples - torch.eye(3)).abs().max() < 1e-4
+    assert not model.has_log_prob
+    observed, visible = poses19(3), torch.arange(19) < 12
+    out = rsgm_inpaint(model, observed, visible, steps=20, clean=True, path="learned")
+    assert torch.equal(out[:, visible], observed[:, visible]) and torch.isfinite(out).all()
+    with pytest.raises(ValueError):
+        rsgm_inpaint(jt_model(), observed, visible, steps=20, clean=True, path="learned")
+    save_model(model, tmp_path)
+    loaded = load_model(tmp_path)
+    assert torch.equal(loaded.schedule_logits, model.schedule_logits) and loaded.time_schedule == 8
+    assert torch.equal(loaded.schedule_times(20), times)

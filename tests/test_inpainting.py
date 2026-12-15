@@ -341,3 +341,160 @@ def test_with_per_joint_noise_the_hidden_joints_reach_the_point_mass(monkeypatch
     out = rsgm_inpaint(model, observed, visible, steps=200, schedule="edm", resample=2, guidance=0.05)
     assert angle(out[:, ~visible], target[:, ~visible].expand(3, -1, -1, -1)).max() < 0.01
     assert torch.allclose(out[:, visible], observed[:, visible])
+
+
+# ---- clean visible joints: a model with a time per joint ----
+
+def small_jt():
+    torch.manual_seed(0)
+    return RSGM(19, net="timeres", net_width=32, net_blocks=1, net_level="t", net_time_in="input",
+                net_time_embed="scalar", net_norm=False, net_zero_init=False, time_per_joint=True).eval()
+
+
+def test_clean_inpainting_gives_the_network_the_observation_at_time_zero(monkeypatch):
+    model = small_jt()
+    calls = []
+    real = model.score
+    monkeypatch.setattr(model, "score", lambda x, t: calls.append((x.clone(), t.clone())) or real(x, t))
+    observed = roma.random_rotmat(3 * 19).view(3, 19, 3, 3)
+    visible = torch.arange(19) < 11
+    out = rsgm_inpaint(model, observed, visible, steps=4, resample=2, clean=True)
+    times = model.sample_times(4, "uniform")
+    assert len(calls) == 8
+    for i, (x, t) in enumerate(calls):
+        assert t.shape == (3, 19) and torch.equal(t[:, visible], torch.zeros(3, 11))
+        assert torch.allclose(t[:, ~visible], times[i // 2].float().expand(3, 8))
+        assert torch.equal(x[:, visible], observed[:, visible])
+    assert torch.equal(out[:, visible], observed[:, visible])
+    assert (out.transpose(-1, -2) @ out - torch.eye(3)).abs().max() < 1e-4
+    assert angle(out[0, ~visible], out[1, ~visible]).mean() > 1e-3
+
+
+def test_with_the_conditional_score_of_a_point_mass_the_hidden_joints_reach_it(monkeypatch):
+    model = small_jt()
+    target = roma.random_rotmat(19).view(1, 19, 3, 3)
+
+    def score(x, t):  # of the hidden joints (t > 0) only, as the model returns it
+        pull = -roma.rotmat_to_rotvec(target.transpose(-1, -2) @ x) / model.s(t).clamp_min(1e-12)[..., None]
+        return torch.where((t > 0)[..., None], pull, torch.zeros_like(pull))
+
+    monkeypatch.setattr(model, "score", score)
+    observed = roma.random_rotmat(3 * 19).view(3, 19, 3, 3)
+    visible = torch.zeros(19, dtype=torch.bool)
+    visible[:10] = True
+    torch.manual_seed(1)
+    out = rsgm_inpaint(model, observed, visible, steps=200, schedule="edm", clean=True)
+    assert angle(out[:, ~visible], target[:, ~visible].expand(3, -1, -1, -1)).max() < 0.01
+    assert torch.equal(out[:, visible], observed[:, visible])
+
+
+def test_clean_inpainting_needs_a_time_per_joint_and_takes_no_guidance():
+    observed, visible = roma.random_rotmat(2 * 19).view(2, 19, 3, 3), torch.arange(19) < 5
+    with pytest.raises(TypeError):
+        rsgm_inpaint(small_rsgm(), observed, visible, steps=3, clean=True)
+    for bad in (dict(guidance=0.1), dict(replace=False, guidance=0.1), dict(circulation=torch.zeros(19, 19))):
+        with pytest.raises(ValueError):
+            rsgm_inpaint(small_jt(), observed, visible, steps=3, clean=True, **bad)
+
+
+def test_run_completes_with_clean_visible_joints():
+    gt = roma.random_rotmat(2 * 21).view(2, 21, 3, 3)
+    pred = run(small_jt(), gt, "legs", k=3, method="inpaint", progress=False, together=True,
+               prior=dict(steps=5, schedule="edm", clean=True))
+    visible = [j for j in range(21) if j not in OCCLUSIONS["legs"]]
+    assert pred.shape == (2, 3, 21, 3, 3)
+    assert torch.allclose(pred[:, :, visible], gt[:, None, visible].expand(2, 3, len(visible), 3, 3), atol=1e-5)
+
+
+# ---- the hidden joints one rank after the other: paths in the times of the joints ----
+
+from hp.evaluation.completion import KEEP  # noqa: E402
+from hp.models.inpainting import joint_depths, rsgm_path_inpaint, staggered_times  # noqa: E402
+
+
+def visible19(occlusion):
+    return torch.tensor([j not in OCCLUSIONS[occlusion] for j in KEEP])
+
+
+def test_the_depth_of_a_joint_counts_the_edges_to_a_visible_joint_or_the_root():
+    legs = joint_depths(visible19("legs"))  # hips 1 (on the root), knees 2, feet 3
+    assert legs[[0, 1, 3, 4, 6, 7]].tolist() == [1, 1, 2, 2, 3, 3] and legs[visible19("legs")].eq(0).all()
+    assert joint_depths(visible19("arms"))[[10, 13, 15, 17]].tolist() == [1, 2, 3, 4]
+    # the trunk: spine0 on the root, spine2 and the upper arms next to visible joints, spine1 between two hidden ones
+    assert joint_depths(visible19("trunk"))[[2, 5, 8, 13, 14]].tolist() == [1, 2, 1, 1, 1]
+    assert joint_depths(torch.zeros(19, dtype=torch.bool)).max() == 7  # all hidden: the hands, from the root
+
+
+def test_staggered_times_let_the_ranks_follow_each_other_on_their_own_grid():
+    model, visible = small_jt(), visible19("left_leg")
+    near = staggered_times(model, 40, "edm", visible, "near", lag=5)
+    own = model.sample_times(30, "edm")  # 40 steps - 5 * 2 ranks to wait for
+    assert near.shape == (41, 19) and near.dtype == torch.float64 and near[:, visible].eq(0).all()
+    assert torch.equal(near[:31, 0], own) and near[30:, 0].eq(model.eps).all()  # the hip: at once, then it waits
+    assert near[:11, 6].eq(1).all() and torch.equal(near[10:, 6], own)  # the foot: 10 steps later
+    assert (near[20, 0] < near[20, 3] < near[20, 6]) and (near[1:] <= near[:-1]).all()
+    far = staggered_times(model, 40, "edm", visible, "far", lag=5)
+    assert torch.equal(far[:, 0], near[:, 6]) and torch.equal(far[:, 6], near[:, 0]) and torch.equal(far[:, 3], near[:, 3])
+    together = staggered_times(model, 40, "edm", visible, "near", lag=0)
+    assert torch.equal(together[:, ~visible], model.sample_times(40, "edm")[:, None].expand(-1, 3))
+    for bad in (dict(order="up"), dict(lag=20), dict(lag=-1)):
+        with pytest.raises(ValueError):
+            staggered_times(model, 40, "edm", visible, **{"order": "near", "lag": 5, **bad})
+
+
+def test_a_path_with_the_hidden_joints_together_is_clean_inpainting():
+    model, visible = small_jt(), visible19("arms")
+    torch.nn.init.normal_(model.net.last.weight, std=0.5)  # a score that moves the joints
+    observed = roma.random_rotmat(3 * 19).view(3, 19, 3, 3)
+    torch.manual_seed(2)
+    a = rsgm_inpaint(model, observed, visible, steps=6, schedule="edm", clean=True)
+    torch.manual_seed(2)
+    b = rsgm_inpaint(model, observed, visible, steps=6, schedule="edm", clean=True, order="near", lag=0)
+    assert torch.allclose(a, b, atol=1e-5) and angle(a[:, ~visible], observed[:, ~visible]).min() > 1e-2
+
+
+def test_staggered_inpainting_calls_the_network_at_the_times_of_the_path_and_moves_only_the_joints_in_turn(monkeypatch):
+    model, visible = small_jt(), visible19("left_leg")
+    calls = []
+    real = model.score
+    monkeypatch.setattr(model, "score", lambda x, t: calls.append((x.clone(), t.clone())) or real(x, t))
+    observed = roma.random_rotmat(2 * 19).view(2, 19, 3, 3)
+    out = rsgm_inpaint(model, observed, visible, steps=12, clean=True, order="near", lag=3)
+    times = staggered_times(model, 12, "uniform", visible, "near", 3)
+    assert len(calls) == 12
+    for i, (x, t) in enumerate(calls):
+        assert torch.allclose(t, times[i].float().expand(2, 19)) and torch.equal(x[:, visible], observed[:, visible])
+    assert torch.equal(calls[0][0][:, 6], calls[6][0][:, 6])  # the foot waits for 6 steps
+    assert angle(calls[0][0][:, 0], calls[6][0][:, 0]).min() > 1e-3  # while the hip moves
+    assert torch.equal(calls[7][0][:, 0], calls[11][0][:, 0])  # and the hip has ended when the foot goes on
+    assert torch.equal(out[:, visible], observed[:, visible])
+    assert (out.transpose(-1, -2) @ out - torch.eye(3)).abs().max() < 1e-4
+
+
+def test_with_the_conditional_score_of_a_point_mass_a_staggered_pass_reaches_it(monkeypatch):
+    model, visible = small_jt(), visible19("arms")
+    target = roma.random_rotmat(19).view(1, 19, 3, 3)
+
+    def score(x, t):
+        pull = -roma.rotmat_to_rotvec(target.transpose(-1, -2) @ x) / model.s(t).clamp_min(1e-12)[..., None]
+        return torch.where((t > 0)[..., None], pull, torch.zeros_like(pull))
+
+    monkeypatch.setattr(model, "score", score)
+    observed = roma.random_rotmat(3 * 19).view(3, 19, 3, 3)
+    torch.manual_seed(1)
+    for order in ("near", "far"):
+        out = rsgm_inpaint(model, observed, visible, steps=400, schedule="edm", clean=True, order=order, lag=50)
+        assert angle(out[:, ~visible], target[:, ~visible].expand(3, -1, -1, -1)).max() < 0.01
+        assert torch.equal(out[:, visible], observed[:, visible])
+
+
+def test_a_path_needs_a_time_per_joint_and_an_order_needs_clean_joints():
+    observed, visible = roma.random_rotmat(2 * 19).view(2, 19, 3, 3), visible19("legs")
+    with pytest.raises(TypeError):
+        rsgm_path_inpaint(small_rsgm(), observed, visible, staggered_times(small_jt(), 4, "uniform", visible))
+    for bad in (dict(clean=False), dict(resample=2), dict(stop=0.5)):
+        with pytest.raises(ValueError):
+            rsgm_inpaint(small_jt(), observed, visible, **{"steps": 4, "clean": True, "order": "near", **bad})
+    times = staggered_times(small_jt(), 4, "uniform", visible)
+    with pytest.raises(ValueError):
+        rsgm_path_inpaint(small_jt(), observed, visible, times.flip(0))

@@ -184,6 +184,16 @@ for cell in WIDE3:
 # The input in every layer (section 24 of the report): fact_RDW with a shared embedding of the rotations (128) added to
 # every layer through its own projection, as the time with time_in="layers". A quick probe, one seed.
 CONFIGS["fact_RDW_xin"] = CONFIGS["fact_RDW"] + ["model.args.net_input_in=layers"]
+# A diffusion time per joint (RSGM's time_per_joint, docs/experiments/2026-12-14_time_per_joint.md): fact_RDW whose
+# network gets the 19 times of the joints where it got the one, trained on poses with all joints at one time, with a
+# random part of the joints clean, or with every joint at its own time (time_mix, a third each).
+CONFIGS["fact_RDW_jt"] = CONFIGS["fact_RDW"] + ["model.args.time_per_joint=true"]
+# A learned noise schedule (RSGM's time_schedule): the path in the times of the joints (32 bins per joint) is trained
+# with the network by the likelihood bound along it; half of the poses with a random part of the joints clean.
+# _fixed: the same loss with the path kept where it starts (all joints together, log-uniform in s): the control.
+SCHEDULE = ["model.args.time_per_joint=true", "model.args.time_schedule=32", "model.args.time_mix=[1,1,0]"]
+CONFIGS["fact_RDW_sched"] = CONFIGS["fact_RDW"] + SCHEDULE
+CONFIGS["fact_RDW_sched_fixed"] = CONFIGS["fact_RDW"] + SCHEDULE + ["model.args.schedule_learn=false"]
 # The time of the full TimeResNet in fact_RDW (section 25 of the report): log(s) / 4, its sinusoidal embedding (DPoser's,
 # of 1000 c) and a projection of it in every layer, instead of t as one number at the input. _fit: the same with the
 # frequencies fitted to the range of c (score_nets.FITTED_PERIODS). Quick probes, one seed.
