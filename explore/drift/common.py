@@ -100,24 +100,38 @@ def spread(x, k: int, blocks: int = 1) -> torch.Tensor:
     return torch.stack(pairs).mean(0).flatten(0, 1)
 
 
+def karcher(x, iters: int = 8) -> torch.Tensor:
+    """The Karcher mean on SO(3) over the first dimension, per joint: x [k, ..., 3, 3] -> [..., 3, 3]."""
+    m = x[0]
+    for _ in range(iters):
+        m = m @ roma.rotvec_to_rotmat(roma.rotmat_to_rotvec(m.transpose(-1, -2)[None] @ x).mean(0))
+    return m
+
+
 def summarize(file: Path, rows: int = 9):
+    """The table of a run file: the error by group at `rows` recorded steps and at the end; with K hypotheses also
+    the spread between them and the error of their Karcher mean (the last column of the steps: of all joints)."""
     d = torch.load(file, map_location="cpu", weights_only=True)
     truth = roma.rotvec_to_rotmat(d["truth"].double())
     mask, k, blocks = d["mask"], d.get("hypotheses", 1), d.get("blocks", 1)
-    err = angle(roma.rotvec_to_rotmat(d["poses"].double()), truth)  # [T, M, 19]
+    poses = roma.rotvec_to_rotmat(d["poses"].double())  # [T, M, 19, 3, 3]
+    err = angle(poses, truth)  # [T, M, 19]
     final = roma.rotvec_to_rotmat(d["final"].double())
+    one = lambda x: x.reshape(blocks, k, -1, *x.shape[1:])[:, 0].flatten(0, 1)  # noqa: E731 (first hypothesis rows)
+    mean_of = lambda x: karcher(x.reshape(blocks, k, -1, 19, 3, 3).transpose(0, 1)).flatten(0, 1)  # noqa: E731
     numbers = ", ".join(f"{key} {v:.2f}" for key, v in d["metrics"].items())
     print(f"\n{file.stem}: {d['test']}, {d['procedure']} from the {d['start']}, {d['settings']}; {numbers}; "
           f"{d['minutes']:.1f} min")
-    print(header("  step (sqrt(s))"))
+    print(header("  step (sqrt(s))") + (f"{'mean of K':>11s}" if k > 1 else ""))
     for i in np.unique(np.linspace(0, len(err) - 1, rows).round().astype(int)):
         r = float(d["sqrt_s"][i])
         label = f"  {d['steps'][i]:4d}" + ("" if np.isnan(r) else f" ({r:5.3f})")
-        print(row(label, by_group(err[i], mask)))
+        extra = f"{by_group(angle(mean_of(poses[i]), one(truth)), one(mask))[-1]:11.2f}" if k > 1 else ""
+        print(row(label, by_group(err[i], mask)) + extra)
     print(row("  final", by_group(angle(final, truth), mask)))
     if k > 1:
-        first = mask.reshape(blocks, k, -1, 19)[:, 0].flatten(0, 1)
-        print(row(f"  spread of the {k} hypotheses", by_group(spread(final, k, blocks), first)))
+        print(row(f"  spread of the {k} hypotheses", by_group(spread(final, k, blocks), one(mask))))
+        print(row(f"  Karcher mean of the {k}", by_group(angle(mean_of(final), one(truth)), one(mask))))
 
 
 if __name__ == "__main__":
