@@ -757,6 +757,68 @@ workstation2 GPU0: about 40 min per setting (an estimate from ct16), about 1.5 h
 No test and no 3DPW in this step. Parked until it is answered: more lengths of pc3 (2.0 and 100), the choice of rows
 for the test (the top 3 and 2 at random of the top 10 of the line on V4), and the check on 3DPW validation.
 
+**Result** (2026-12-15; workstation1 GPU0, commit 055607f; logs `noise_expert/ct3_ws1.log` and
+`noise_expert/ct3_l0.5_ws1.log`; V4 at t14, 1000 poses, validation). Each training took about 6.4 min. ct3_l0.5 was
+trained into `run_0002`, because a `run_0001` without weights already stood there from an aborted start; it was
+renamed to `run_0001` (the old one to `run_0001_aborted`) and evaluated alone.
+
+| row | l | mean | best of 10 | APD | S | ct3 − pc3 [95%] | against pc3 |
+|---|---|---|---|---|---|---|---|
+| ct3_l0.5 | 0.5 | 82.81 | 46.97 | 5.86 | −2.846 | +0.755 [+0.464, +1.043] | worse |
+| ct3_l1.0 | 1.0 | 82.98 | 46.91 | 5.89 | −2.787 | +1.135 [+0.758, +1.512] | worse |
+| pc3_l0.5 | 0.5 | 81.52 | 46.75 | 5.61 | −3.601 | | |
+| pc3_l1.0 | 1.0 | 80.98 | 46.64 | 5.55 | −3.922 | | |
+
+By the rule ct3 is worse than pc3 at both lengths: with the same three centres, envelope and lengths, offsets trained
+apart and mixed afterwards beat offsets trained jointly. ct3 lands where ct16 did (−2.73 to −2.87) and below the hard
+cascade kx123 (−3.36), with a higher APD (5.9 cm against 5.6), so the number of offsets did not cause ct16's loss.
+
+What it does not show: one seed; and the budgets match in samples (10k × 12288 = 3 × 10k × 4096) but not in optimizer
+steps: each of kx123's experts had 10k steps of its own, ct3 10k shared steps in all.
+The user judged both enough (2026-12-15): one seed is enough here, and more steps would not change it (the trainings
+of this line gain little after about 12k steps). No control run.
+
+### Post-hoc continua of the regularized cascades (plan, 2026-12-15, agreed with the user; written before its runs)
+
+**Why.** Two results point the same way: the experts gain from more regularization. The study "cascade"
+(`scripts/tune_regularization.py`, branch experimental/regularization) adopted a dropout of about 0.2 for the experts
+and 8.6k steps (trial 18, J −4.57% against kx123's settings −4.01%, the sign held with seed 11), and mixing the weights
+of experts trained apart (pc3) beat their hard switches. Do the two add up? And does the continuum gain with more
+experts? Everything here is post hoc: the experts exist, nothing is trained.
+
+**Rows (16), each `from_cascade` at the cascade's edges** (`scripts/posthoc_continuum.py`):
+
+- A, smoothing on the regularized cascades: the composites of the 10 best trials of study cascade by J (18, 17, 12,
+  14, 15, 19, 13, 11, 16, 7) and of trial 0 (kx123's settings), length 1.0: `pc_c<trial>_l1.0`, 11 rows;
+- B, the length on trial 18: 0.5, 2.0 and 100 (at 100 the three weights are equal, one averaged network below 0.06):
+  `pc_c18_l<length>`, 3 rows;
+- C, more experts: the grid cascades g5_1024x2_d01_s10 and g7_1024x2_d01_s10 (dropout 0.1, fine-tuned from s10),
+  length 1.0: `pc_g5_l1.0`, `pc_g7_l1.0`, 2 rows. Wider or deeper experts (2048 × 2, 2048 × 3, 512 × 5) were trained
+  from scratch, so their weights cannot be mixed with s10's.
+
+**Evaluation**, as a trial of the regularization studies (`tune_regularization.evaluate_model`, validation):
+completion on V4 at t14 (1000 poses, K = 10, four occlusions), generation (W, the own sampler, --quick), denoising
+("ours", 40 and 100 mm); J = the mean of 100 ln(value / leader) over mean, best of 10, W and den100. About 14 min per
+row; workstation1, both GPUs (`eval --part 0/2` and `1/2`), about 2 h.
+
+**Rule (written now).**
+
+- A: ΔJ = J(pc_c<k>_l1.0) − J(cascade trial k) for the 11 cascades. Smoothing helps the regularized cascades if ΔJ < 0
+  for at least 9 of 11 (a sign test at one-sided p = 0.033), hurts them if for at most 2, else no consistent effect.
+  The mean ΔJ and the four numbers are reported.
+- B and C are descriptive (one row each): ΔJ against pc_c18_l1.0 for B, against pc_c0_l1.0 for C.
+- The test: the pool is every model with J on the V4 validation, the 16 trials of study net, the 20 of study cascade
+  and the 16 rows here (52). Ranked by J: ranks 1-3 and 2 drawn with numpy `default_rng(0)` from ranks 4-10 (ranks 8
+  and 9, as rule 2 of the regularization studies). A row already on the test is not run again (study cascade's own
+  test rows, trials 18, 17, 12, 11 and 16, run on workstation2 since 2026-12-15); the others are run once with every
+  protocol of the test (completion on the 5000 test poses at t14, generation with 54200 samples and the
+  log-likelihood, denoising at 40 and 100 mm), after the user's yes. The test reports; it chooses nothing.
+- Afterwards, descriptive and not a rule: the test rows on 3DPW validation beside s10 and kx123, to show what the
+  gain on AMASS costs under a shift of the poses.
+
+The earlier rows of this line (the expert grid, kx123, pc3, ct) have only completion numbers (S), no J; they are not
+in the pool. kx123's settings are in it as cascade trial 0 and as pc_c0_l1.0.
+
 ## Why
 
 **Completion is decided at small noise.** The coarse pose is fixed for t between 0.02 and 0.1; below, the sampler
