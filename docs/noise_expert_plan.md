@@ -879,6 +879,31 @@ the gain over trial 0 on V4, h = (Δ mean + Δ best of 10) / 2, at least 1 mm at
   in mean and best of 10, the post-hoc mixing has added something the test sees; 3DPW validation would then follow
   before any adoption, since kx123 itself lost 20 mm there.
 
+**Result of the gate and the test (2026-12-16; workstation1 GPU 0, fea13bf, log `noise_expert/posthoc_gate.log`).**
+The gate passed: h −1.03 mm at seed 10 and −1.08 mm at seed 11 (`pc_c18s11_l0.5`: 80.81 / 45.73, J −4.71%). On the
+test pc_c18_l0.5 is worse than kx123 in both completion numbers. Test, 5000 poses, t14; mean / best of 10 and the
+mean per occlusion in mm, APD in cm, W in deg, log-likelihood in nats:
+
+| row | mean / best of 10 | APD | left leg | legs | arms | trunk | W | log-lik. |
+|---|---|---|---|---|---|---|---|---|
+| kx123 | 74.41 / 41.89 | 5.46 | 68.98 | 89.06 | 101.42 | 38.20 | 16.33 | 146.75 |
+| its near copy from the grid, seed 10 (g3_1024x2_d01_s10) | 74.39 / 41.85 | 5.46 | 69.03 | 89.10 | 101.26 | 38.17 | | |
+| the same, seed 11 (g3_1024x2_d01_s11) | 74.07 / 41.72 | 5.43 | 68.28 | 89.37 | 100.68 | 37.96 | | |
+| cascade trial 18 (hard switches) | 75.07 / 41.99 | 5.53 | 69.36 | 89.53 | 101.24 | 40.15 | 16.37 | 146.46 |
+| **pc_c18_l0.5** | 74.83 / 42.02 | 5.47 | 69.08 | 89.12 | 100.97 | 40.16 | 16.42 | 146.33 |
+
+- Against kx123: mean +0.42, best of 10 +0.13 mm; it is behind kx123 and its two near copies, which span 0.34 mm
+  in mean and 0.17 mm in best of 10. No paired interval: the per-pose metrics stay on workstation1, as an interval
+  would not change the reading and would not cover the training seed (user, 2026-12-16).
+- The loss is on the trunk (+1.96 mm; legs and left leg +0.1, arms −0.45). On V4 the same row was better than kx123
+  on every occlusion, the trunk included (−0.63 mm).
+- Against trial 18 the mixing gives −0.24 mm in mean and +0.03 mm in best of 10 (V4: −0.42 and −0.06). It takes back
+  part of what the regularized experts lose, not all of it.
+- Denoising at 40 / 100 mm 17.68 / 28.60 mm, level with trial 18 (17.73 / 28.61).
+- The gate of 1 mm on V4 at two seeds did not prevent a wrong call: both seeds share the same 1000 poses, so they
+  repeat V4's bias. By the reading above, nothing is adopted and no 3DPW run follows. pc3, the same mixing on kx123's
+  own experts (V4 mean −0.97 mm), has not been on the test.
+
 ## Why
 
 **Completion is decided at small noise.** The coarse pose is fixed for t between 0.02 and 0.1; below, the sampler

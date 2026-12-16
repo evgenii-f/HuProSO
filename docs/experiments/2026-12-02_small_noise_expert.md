@@ -2,6 +2,14 @@
 
 ## Summary
 
+- **Last phase (2026-12-16): variants of the cascade win on validation and lose on the test.** The experts' weights
+  were mixed smoothly in log t, and their dropout was raised. The best variant, pc_c18_l0.5, is 1.03 / 1.08 mm better
+  than kx123's recipe on V4 at seeds 10 / 11 (the average of the gains in mean and best of 10). On the AMASS test it
+  is worse than kx123: 74.83 / 42.02 against 74.41 / 41.89 mm. Nothing is adopted; the phase is closed
+  ([section](#2026-12-16-a-continuum-of-experts-and-regularized-experts)).
+- **What that phase showed on V4 (validation only):** experts trained apart and mixed afterwards beat the same
+  continuum trained jointly, by 0.76 and 1.14 mm in S.
+- **V4 does not decide between cascades at the 1 mm level.** A gate of 1 mm at two seeds let through a row that lost.
 - **Outcome (2026-12-11).** On 3DPW, a test set no part of the line had seen, the cascade kx123 is **20.2 mm worse
   than s10** ((Δ mean + Δ best of 10) / 2, [+19.6, +20.8]), in 88% of the poses and all 24 sequences; its seed
   control goes the same way. The rule written before the run is not met. **The cascade is not adopted; s10 stays
@@ -327,6 +335,113 @@ poses is level with s10's. The gain does not come from better denoising near cle
 completions towards training poses. A guess, not tested: the experts change the score along the sampler's path,
 away from clean poses, in a way that helps when the visible joints are typical of AMASS and hurts when they are not.
 
+## 2026-12-16: a continuum of experts, and regularized experts
+
+**Questions.** kx123 switches between three networks at fixed times. (1) Does one network whose weights change smoothly
+with log t do as well? (2) Are its experts better trained jointly or apart? (3) Does smooth mixing add to more
+regularization of the experts? Plans and rules, each written before its runs: [plan](../noise_expert_plan.md), from
+"A continuum of experts" on.
+
+**Model** (`src/hp/models/continuum.py`): s10's weights plus a mix of offsets that depends on the time,
+
+$$\theta(t) = \theta_{s10} + e(t) \sum_j w_j(t) A_j, \qquad w_j(t) = \mathrm{softmax}_j\left(-\frac{(\log t - \log c_j)^2}{2 l^2}\right)$$
+
+with M centres c_j and a length l in log t. The envelope e(t) is 0 at large t, where the model is s10. A short l gives
+hard bands, an infinite l one offset for all t. At a fixed t the sampler runs one network, at about the cost of s10.
+
+| rows | offsets A_j | training |
+|---|---|---|
+| ct1, ct16_l* | 1 or 16 | jointly, from s10 with the offsets at zero |
+| pc3_l* | 3, from kx123's experts: θ_E − θ_s10 | none: kx123's experts, trained apart, mixed afterwards |
+| ct3_l* | 3, at pc3's centres | jointly, as ct16 |
+| pc_c\<k\>_l* | 3, from trial k of the cascade study | none: the trial's experts, mixed afterwards |
+
+**Metrics.** S is the gap to s10's V4 front at equal APD (section 4; negative is better; seed floor 0.087 mm).
+h = (Δ mean + Δ best of 10) / 2 in mm. J is the objective of the regularization studies: the mean of 100 ln(value /
+leader) over mean, best of 10, generation W and denoising at 100 mm, in %. The leader is the better of DPoser and
+PoseD-Flow on the same validation.
+
+### Smooth mixing: trained jointly or apart (validation, V4, 1000 poses, t14)
+
+| row | l | mean | best of 10 | APD | S | S − kx123 [95%] |
+|---|---|---|---|---|---|---|
+| kx123 | hard | 81.95 | 46.80 | 5.66 | −3.357 | 0 |
+| ct16_l0.25 | 0.25 | 82.72 | 46.39 | 5.92 | −3.177 | +0.180 [−0.095, +0.455] |
+| ct16_l0.5 | 0.5 | 83.02 | 46.71 | 5.91 | −2.866 | +0.491 [+0.194, +0.786] |
+| ct16_l1.0 | 1.0 | 83.11 | 46.89 | 5.90 | −2.731 | +0.626 [+0.291, +0.963] |
+| ct1 | infinite | 82.92 | 47.52 | 5.73 | −2.517 | +0.840 [+0.459, +1.225] |
+| pc3_l0.5 | 0.5 | 81.52 | 46.75 | 5.61 | −3.601 | −0.244 [−0.350, −0.139] |
+| **pc3_l1.0** | 1.0 | 80.98 | 46.64 | 5.55 | **−3.922** | −0.565 [−0.803, −0.326] |
+| ct3_l0.5 | 0.5 | 82.81 | 46.97 | 5.86 | −2.846 | |
+| ct3_l1.0 | 1.0 | 82.98 | 46.91 | 5.89 | −2.787 | |
+
+- **Trained jointly, the continuum is worse than kx123** at every length, and S rises with the length.
+- **Trained apart, smooth mixing is better than the hard switches.** The gain is mostly in the mean (−0.97 mm at
+  l = 1.0), with an APD 0.11 cm lower.
+- **The training makes the difference, not the number of offsets.** ct3 has pc3's centres, envelope and lengths and is
+  worse by +0.755 [+0.464, +1.043] at l = 0.5 and +1.135 [+0.758, +1.512] at l = 1.0. It lands where ct16 does.
+- **Off AMASS** (denoising loss on 1000 poses of 3DPW's validation split, `explore/noise_expert/dsm_bands.py`): the
+  ct16 rows are 8-15% worse than s10 below t 0.06, kx123 2-11%. ct1, one offset for all t, stays within −1.3 to +3.5%
+  of s10. Completion on that split was planned for these rows; no results of it are on the Mac.
+
+### Mixing the regularized experts (validation, 16 rows)
+
+The study "cascade" (branch experimental/regularization, report `2026-12-12_regularization.md` there) raised the
+experts' dropout from 0.1 to about 0.2 and won on validation (trial 18, J −4.57% against −4.01% for trial 0, kx123's
+recipe). `scripts/posthoc_continuum.py` mixes the experts of trial 0 and of the ten best trials.
+
+Length 1.0 minus the same cascade with hard switches, over the 11 cascades:
+
+| number | mean difference | lower in | share of ΔJ |
+|---|---|---|---|
+| mean (mm) | −0.71 | 11 of 11 | −0.22 |
+| best of 10 (mm) | +0.19 | 1 of 11 | +0.10 |
+| APD (cm) | −0.15 | 11 of 11 | not in J |
+| W (deg) | +0.17 | 0 of 11 | +0.28 |
+| denoising at 100 mm (mm) | 0.00 | 4 of 11 | 0.00 |
+
+- **By the rule, smoothing at l = 1.0 hurts these cascades**: ΔJ < 0 in 2 of 11, +0.17% on average. It is a trade: the
+  mean improves everywhere, the spread of the samples and W get worse.
+- **The length, on trial 18** (J −4.57% with hard switches): −4.66% at 0.5, −4.35% at 1.0, −3.21% at 2.0 and
+  −2.23% at 100 (one averaged network). The experts have to stay distinct.
+- **Five or seven experts** (kx123's settings, l = 1.0) give J −3.95% and −3.92%, three give −4.09%.
+
+### The test (AMASS, 5000 poses, t14)
+
+**Which row ran.** The rule on J chose five rows of a pool of 52: pc_c18_l0.5 and trials 18, 17, 19 and 13. Trials 18
+and 17 were already on the test and had lost to kx123 there. The user and the regularization session then set a gate:
+h against trial 0 on V4 at least 1 mm better at seeds 10 and 11. Trials 19 and 13 failed it (−0.61, −0.53 mm).
+pc_c18_l0.5 passed (−1.03 mm, and −1.08 mm for its seed-11 copy) and ran once.
+
+| row | left leg | legs | arms | trunk | mean | best of 10 | APD | Δ mean vs kx123 |
+|---|---|---|---|---|---|---|---|---|
+| s10 | 80.09 | 100.50 | 103.90 | 42.29 | 81.70 | 47.89 | 5.50 | +7.28 [+6.96, +7.61] |
+| kx123 | 68.98 | 89.06 | 101.42 | 38.20 | 74.41 | 41.89 | 5.46 | 0 |
+| near copy of kx123, seed 10 | 69.03 | 89.10 | 101.26 | 38.17 | 74.39 | 41.85 | 5.46 | −0.03 [−0.04, −0.01] |
+| near copy of kx123, seed 11 | 68.28 | 89.37 | 100.68 | 37.96 | 74.07 | 41.72 | 5.43 | −0.34 [−0.41, −0.27] |
+| cascade trial 18 (dropout 0.2) | 69.36 | 89.53 | 101.24 | 40.15 | 75.07 | 41.99 | 5.53 | +0.66 |
+| **pc_c18_l0.5** (trial 18, mixed) | 69.08 | 89.12 | 100.97 | 40.16 | 74.83 | 42.02 | 5.47 | +0.42 |
+
+Mean per occlusion, mean and best of 10 in mm, APD in cm. The near copies are g3_1024x2_d01_s10 and _s11 of the expert
+grid, whose test rows are from 2026-12-09/10.
+
+- **pc_c18_l0.5 is worse than kx123 and both near copies** in mean and best of 10. Generation W is 16.42° against
+  16.33°, the log-likelihood 146.33 against 146.75 nats. Denoising at 40 / 100 mm is level with trial 18 (17.68 / 28.60
+  against 17.73 / 28.61 mm).
+- **The trunk flips sign.** There the row loses 1.96 mm to kx123 on the test and gains 0.63 mm on V4. The five
+  regularized cascades on the test lose on the trunk too (+1.3 to +2.3 mm), so the loss comes with the
+  regularized experts, not with the mixing.
+- **The mixing itself** changes trial 18 by −0.24 mm in mean and +0.03 mm in best of 10 (V4: −0.42 and −0.06).
+
+### What this phase leaves
+
+- **Decision (user, 2026-12-16): the phase is closed.** kx123 stays the cascade, s10 the RSGM row.
+- **V4 misjudged the cascades again.** The gate's two seeds use the same 1000 poses, so the second seed repeats V4's
+  bias and does not check it. Before another search among cascades, the validation has to change: more poses, and poses
+  away from AMASS.
+- **Not settled:** pc3 (kx123's own experts, mixed) gained 0.97 mm in mean on V4 and was not run on the test. "Apart
+  beats jointly" rests on V4 alone, though its margin there is above 1 mm in mean (1.29 and 2.00 mm).
+
 ## Conclusions
 
 - A second network for small noise changes completion a lot on the test and little on validation. Fine-tuning
@@ -381,6 +496,9 @@ completion.
   their own settings. 3DPW is SMPL fitted to video and IMUs, so its poses differ from AMASS in style (stiff ankles,
   abducted shoulders) as well as in content; a second marker-based set (BMLmovi) was left for later.
 - **The kNN baseline** uses all 1.86M c10 training poses and the true visible joints; it is a reference, not a prior.
+- **The continuum phase (2026-12-16)** has one seed per joint training. ct3 and the three separate experts saw the same
+  number of samples, but ct3 had 10k optimizer steps and the experts 10k each. The test differences of pc_c18_l0.5 and
+  trial 18 have no interval, and no row of the phase has a completion result on 3DPW.
 - **The denoising checks** are one seed of each model and 3000 poses per set; the 3DPW validation split was built by
   the continuum session and only used here as a diagnostic.
 
@@ -401,5 +519,12 @@ completion.
   (`~/data/experiments/noise_expert/3dpw_{rsgm,refs}.log`); the Mac logs of the analyses
   `~/data/experiments/noise_expert/transfer_{summary,detail,energy,dsm,landing,knn}.log`.
 - V4 caches: `~/data/experiments/completion/cache/valid/<row>_V4_<setting>`.
+- Continuum phase: `scripts/continuum_experts.py summary` (ct1, ct16, pc3, ct3), `scripts/posthoc_continuum.py summary`
+  and `gate` (the 16 rows, J, the gate), `explore/noise_expert/posthoc_tables.py` (differences per number, the test
+  table). Trained runs on workstation1 in `~/data/experiments/noise_expert/continuum/`. The 16 rows in
+  `~/data/experiments/noise_expert/posthoc/`: `results/`, `eval/` and `test.json` also on the Mac, `models/` and the
+  per-pose test metrics (`eval/completion/posthoc_pc_c18_l0.5_t14/`) on workstation1 only. Logs `continuum_ws1.log`,
+  `posthoc_ws2.log`, `ct3_ws1.log`, `ct3_l0.5_ws1.log` and `posthoc_gate.log`. The evaluation chain of the 16 rows was
+  started twice and the second start overwrote its logs; the stored numbers agree with the per-pose metrics.
 - Slides: `docs/slides/noise_cascade_slides.py` and `noise_cascade_figs.py` in the main checkout on `dev` (three
   slides: completion, fronts and per occlusion, generation).
