@@ -387,9 +387,9 @@ PoseD-Flow on the same validation.
 
 ### Mixing the regularized experts (validation, 16 rows)
 
-The study "cascade" (branch experimental/regularization, report `2026-12-12_regularization.md` there) raised the
-experts' dropout from 0.1 to about 0.2 and won on validation (trial 18, J −4.57% against −4.01% for trial 0, kx123's
-recipe). `scripts/posthoc_continuum.py` mixes the experts of trial 0 and of the ten best trials.
+The study "cascade" ([report](2026-12-12_regularization.md)) raised the experts' dropout from 0.1 to about 0.2 and won
+on validation (trial 18, J −4.57% against −4.01% for trial 0, kx123's recipe). `scripts/posthoc_continuum.py` mixes
+the experts of trial 0 and of the ten best trials.
 
 Length 1.0 minus the same cascade with hard switches, over the 11 cascades:
 
@@ -420,11 +420,12 @@ pc_c18_l0.5 passed (−1.03 mm, and −1.08 mm for its seed-11 copy) and ran onc
 | kx123 | 68.98 | 89.06 | 101.42 | 38.20 | 74.41 | 41.89 | 5.46 | 0 |
 | near copy of kx123, seed 10 | 69.03 | 89.10 | 101.26 | 38.17 | 74.39 | 41.85 | 5.46 | −0.03 [−0.04, −0.01] |
 | near copy of kx123, seed 11 | 68.28 | 89.37 | 100.68 | 37.96 | 74.07 | 41.72 | 5.43 | −0.34 [−0.41, −0.27] |
-| cascade trial 18 (dropout 0.2) | 69.36 | 89.53 | 101.24 | 40.15 | 75.07 | 41.99 | 5.53 | +0.66 |
+| cascade trial 18 (dropout 0.2) | 69.36 | 89.53 | 101.24 | 40.15 | 75.07 | 41.99 | 5.53 | +0.65 [+0.52, +0.79] |
 | **pc_c18_l0.5** (trial 18, mixed) | 69.08 | 89.12 | 100.97 | 40.16 | 74.83 | 42.02 | 5.47 | +0.42 [+0.27, +0.57] |
 
 Mean per occlusion, mean and best of 10 in mm, APD in cm. The near copies are g3_1024x2_d01_s10 and _s11 of the expert
-grid, whose test rows are from 2026-12-09/10.
+grid, whose test rows are from 2026-12-09/10. Trial 18's interval is from the
+[regularization report](2026-12-12_regularization.md), which checks its evaluation in the same way.
 
 - **pc_c18_l0.5 is worse than kx123 in mean and level in best of 10** (+0.13 [−0.02, +0.28]). Both near copies of
   kx123 have lower values in both. Generation W is 16.42° against
@@ -454,9 +455,13 @@ session "non parametric"):
 ### What this phase leaves
 
 - **Decision (user, 2026-12-16): the phase is closed.** kx123 stays the cascade, s10 the RSGM row.
-- **V4 misjudged the cascades again.** The gate's two seeds use the same 1000 poses, so the second seed repeats V4's
-  bias and does not check it. Before another search among cascades, the validation has to change: more poses, and poses
-  away from AMASS.
+- **V4 misjudged the cascades again, and its average hides why.** pc_c18_l0.5 minus kx123 in mean on V4: HumanEva −2.46
+  [−3.71, −1.30], HDM05 −2.08 [−3.24, −0.91], SFU −0.27 [−1.41, +1.07], MoSh +0.30 mm [−1.03, +1.60]. The gain comes
+  from two datasets of four. Trial 18 against trial 0 shows the same two at both seeds
+  ([regularization report](2026-12-12_regularization.md)).
+- **The gate's second seed could not catch this**, as both seeds use the same 1000 poses. More poses of the same
+  datasets would not either: that report puts the spread of such a difference between datasets at 1-2 mm. Before
+  another search among cascades, the validation needs more datasets, and poses away from AMASS.
 - **Not settled:** pc3 (kx123's own experts, mixed) gained 0.97 mm in mean on V4 and was not run on the test. "Apart
   beats jointly" rests on V4 alone, though its margin there is above 1 mm in mean (1.29 and 2.00 mm).
 
@@ -516,7 +521,7 @@ completion.
 - **The kNN baseline** uses all 1.86M c10 training poses and the true visible joints; it is a reference, not a prior.
 - **The continuum phase (2026-12-16)** has one seed per joint training. ct3 and the three separate experts saw the same
   number of samples, but ct3 had 10k optimizer steps and the experts 10k each. The intervals on the test
-  cover the choice of poses, not the training seed, and trial 18 has none. Trial 0 was not run on the test, so a
+  cover the choice of poses, not the training seed or the choice of datasets. Trial 0 was not run on the test, so a
   difference of the studies' training path that only the test sees is not excluded. No row of the phase has a
   completion result on 3DPW.
 - **The denoising checks** are one seed of each model and 3000 poses per set; the 3DPW validation split was built by
@@ -541,7 +546,7 @@ completion.
 - V4 caches: `~/data/experiments/completion/cache/valid/<row>_V4_<setting>`.
 - Continuum phase: `scripts/continuum_experts.py summary` (ct1, ct16, pc3, ct3), `scripts/posthoc_continuum.py summary`
   and `gate` (the 16 rows, J, the gate), `explore/noise_expert/posthoc_tables.py` (differences per number, the test
-  table, its intervals and the check of the procedure). Trained runs on workstation1 in
+  table, its intervals, V4 per dataset and the check of the procedure). Trained runs on workstation1 in
   `~/data/experiments/noise_expert/continuum/`. The 16 rows in
   `~/data/experiments/noise_expert/posthoc/`: `results/`, `eval/`, `test.json` and the per-pose test
   metrics (`eval/completion/posthoc_pc_c18_l0.5_t14/*_metrics.pt`) also on the Mac, `models/` and the test completions

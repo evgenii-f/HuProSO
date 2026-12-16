@@ -3,7 +3,7 @@ scripts/posthoc_continuum.py does not print.
 
 1. Validation (V4): the continuum at length 1.0 minus the same cascade with hard switches, per number of J, over the 11
    cascades of study cascade (trial 0 and its 10 best trials).
-2. Validation (V4, t14): pc_c18_l0.5 minus kx123 per occlusion.
+2. Validation (V4, t14): pc_c18_l0.5 minus kx123 per occlusion and per dataset.
 3. Test (5000 poses, t14): mean per occlusion, mean / best of 10 and APD of s10, kx123, its two near copies from the
    expert grid, the test rows of study cascade and pc_c18_l0.5. Rows with a cache are paired against kx123 (95%
    bootstrap intervals over the poses); the others come from the tables of their logs, without an interval.
@@ -26,8 +26,10 @@ import torch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(Path(__file__).parent))
 
 import posthoc_continuum as P  # noqa: E402
+from v4_valid import v4_labels  # noqa: E402
 
 DATA = Path("~/data/experiments").expanduser()
 CACHE = DATA / "completion" / "cache"
@@ -81,6 +83,11 @@ def v4():
     for name, a, b in (("mean", row[0], ref[0]), ("best of 10", row[1], ref[1])):
         d = (a - b).mean(1)
         print(f"| {name} | " + " | ".join(f"{x:+.2f}" for x in d) + f" | {d.mean():+.2f} |")
+    labels = list(v4_labels())  # in the order of the evaluation, not of labels.json
+    print("\n| dataset | Δ mean | Δ best of 10 |\n|---|---|---|")
+    for s in ("HumanEva", "HDM05", "SFU", "MoSh"):
+        pick = torch.tensor([x == s for x in labels])
+        print(f"| {s} | " + " | ".join(interval((row[i] - ref[i]).mean(0)[pick]) for i in (0, 1)) + " |")
 
 
 def test():
