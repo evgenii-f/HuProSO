@@ -4,8 +4,9 @@
 
 - **Last phase (2026-12-16): variants of the cascade win on validation and lose on the test.** The experts' weights
   were mixed smoothly in log t, and their dropout was raised. The best variant, pc_c18_l0.5, is 1.03 / 1.08 mm better
-  than kx123's recipe on V4 at seeds 10 / 11 (the average of the gains in mean and best of 10). On the AMASS test it
-  is worse than kx123: 74.83 / 42.02 against 74.41 / 41.89 mm. Nothing is adopted; the phase is closed
+  than kx123's recipe on V4 at seeds 10 / 11 (the average of the gains in mean and best of 10). On the AMASS test its
+  mean is 0.42 mm [+0.27, +0.57] worse than kx123's and its best of 10 level (74.83 / 42.02 against 74.41 / 41.89 mm).
+  Nothing is adopted; the phase is closed
   ([section](#2026-12-16-a-continuum-of-experts-and-regularized-experts)).
 - **What that phase showed on V4 (validation only):** experts trained apart and mixed afterwards beat the same
   continuum trained jointly, by 0.76 and 1.14 mm in S.
@@ -420,18 +421,35 @@ pc_c18_l0.5 passed (−1.03 mm, and −1.08 mm for its seed-11 copy) and ran onc
 | near copy of kx123, seed 10 | 69.03 | 89.10 | 101.26 | 38.17 | 74.39 | 41.85 | 5.46 | −0.03 [−0.04, −0.01] |
 | near copy of kx123, seed 11 | 68.28 | 89.37 | 100.68 | 37.96 | 74.07 | 41.72 | 5.43 | −0.34 [−0.41, −0.27] |
 | cascade trial 18 (dropout 0.2) | 69.36 | 89.53 | 101.24 | 40.15 | 75.07 | 41.99 | 5.53 | +0.66 |
-| **pc_c18_l0.5** (trial 18, mixed) | 69.08 | 89.12 | 100.97 | 40.16 | 74.83 | 42.02 | 5.47 | +0.42 |
+| **pc_c18_l0.5** (trial 18, mixed) | 69.08 | 89.12 | 100.97 | 40.16 | 74.83 | 42.02 | 5.47 | +0.42 [+0.27, +0.57] |
 
 Mean per occlusion, mean and best of 10 in mm, APD in cm. The near copies are g3_1024x2_d01_s10 and _s11 of the expert
 grid, whose test rows are from 2026-12-09/10.
 
-- **pc_c18_l0.5 is worse than kx123 and both near copies** in mean and best of 10. Generation W is 16.42° against
+- **pc_c18_l0.5 is worse than kx123 in mean and level in best of 10** (+0.13 [−0.02, +0.28]). Both near copies of
+  kx123 have lower values in both. Generation W is 16.42° against
   16.33°, the log-likelihood 146.33 against 146.75 nats. Denoising at 40 / 100 mm is level with trial 18 (17.68 / 28.60
   against 17.73 / 28.61 mm).
-- **The trunk flips sign.** There the row loses 1.96 mm to kx123 on the test and gains 0.63 mm on V4. The five
+- **The trunk flips sign.** There the row loses 1.96 mm [+1.78, +2.16] to kx123 on the test, in 64% of the poses, and
+  gains 0.63 mm on V4. On the test the arms gain 0.45 mm in mean, and the legs are level. The five
   regularized cascades on the test lose on the trunk too (+1.3 to +2.3 mm), so the loss comes with the
   regularized experts, not with the mixing.
 - **The mixing itself** changes trial 18 by −0.24 mm in mean and +0.03 mm in best of 10 (V4: −0.42 and −0.06).
+
+**Was the procedure the same?** kx123 and its near copies were trained and tested before the regularization
+studies. The six rows that lost to it went through the studies' script, which calls the same trainer and the same
+`evaluate.py`. Checked on 2026-12-16 (`explore/noise_expert/posthoc_tables.py`, parts 4-6; first computed in the
+session "non parametric"):
+
+- **The evaluation was the same.** pc_c18_l0.5 and kx123 ran at the same point t14 with the same batches, and the
+  errors of their 10 hypotheses within a pose correlate at 0.88 to 0.93 per occlusion (at least 0.85 in every batch of
+  250 poses; −0.11 when the hypotheses are shifted by one). So the poses and the noise draws were the same, and the
+  trunk loss is not an artefact of the evaluation.
+- **The training path is checked on validation only.** kx123's recipe trained inside the study (trial 0) gives 81.96 /
+  46.72 mm on V4 against kx123's 81.95 / 46.80. With both mixed at l = 1.0 the difference in mean is +0.11 mm
+  [−0.32, +0.55]. Trial 0 was not run on the test.
+- **Old and new V4 rows do not share their noise**: kx123, ct and pc3 ran without `--together`, the rows of the
+  studies and the 16 rows here with it. They can be compared pose by pose, not hypothesis by hypothesis.
 
 ### What this phase leaves
 
@@ -497,8 +515,10 @@ completion.
   abducted shoulders) as well as in content; a second marker-based set (BMLmovi) was left for later.
 - **The kNN baseline** uses all 1.86M c10 training poses and the true visible joints; it is a reference, not a prior.
 - **The continuum phase (2026-12-16)** has one seed per joint training. ct3 and the three separate experts saw the same
-  number of samples, but ct3 had 10k optimizer steps and the experts 10k each. The test differences of pc_c18_l0.5 and
-  trial 18 have no interval, and no row of the phase has a completion result on 3DPW.
+  number of samples, but ct3 had 10k optimizer steps and the experts 10k each. The intervals on the test
+  cover the choice of poses, not the training seed, and trial 18 has none. Trial 0 was not run on the test, so a
+  difference of the studies' training path that only the test sees is not excluded. No row of the phase has a
+  completion result on 3DPW.
 - **The denoising checks** are one seed of each model and 3000 poses per set; the 3DPW validation split was built by
   the continuum session and only used here as a diagnostic.
 
@@ -521,9 +541,11 @@ completion.
 - V4 caches: `~/data/experiments/completion/cache/valid/<row>_V4_<setting>`.
 - Continuum phase: `scripts/continuum_experts.py summary` (ct1, ct16, pc3, ct3), `scripts/posthoc_continuum.py summary`
   and `gate` (the 16 rows, J, the gate), `explore/noise_expert/posthoc_tables.py` (differences per number, the test
-  table). Trained runs on workstation1 in `~/data/experiments/noise_expert/continuum/`. The 16 rows in
-  `~/data/experiments/noise_expert/posthoc/`: `results/`, `eval/` and `test.json` also on the Mac, `models/` and the
-  per-pose test metrics (`eval/completion/posthoc_pc_c18_l0.5_t14/`) on workstation1 only. Logs `continuum_ws1.log`,
+  table, its intervals and the check of the procedure). Trained runs on workstation1 in
+  `~/data/experiments/noise_expert/continuum/`. The 16 rows in
+  `~/data/experiments/noise_expert/posthoc/`: `results/`, `eval/`, `test.json` and the per-pose test
+  metrics (`eval/completion/posthoc_pc_c18_l0.5_t14/*_metrics.pt`) also on the Mac, `models/` and the test completions
+  on workstation1 only. Logs `continuum_ws1.log`,
   `posthoc_ws2.log`, `ct3_ws1.log`, `ct3_l0.5_ws1.log` and `posthoc_gate.log`. The evaluation chain of the 16 rows was
   started twice and the second start overwrote its logs; the stored numbers agree with the per-pose metrics.
 - Slides: `docs/slides/noise_cascade_slides.py` and `noise_cascade_figs.py` in the main checkout on `dev` (three
