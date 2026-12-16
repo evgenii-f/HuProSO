@@ -1,0 +1,360 @@
+"""Annealed posterior fitting on SO(3)^J: the body stage of mesh recovery as posterior inference with an RSGM prior,
+built from the model's own noise process, instead of DPoser's score distillation (SDS) or PoseD-Flow's D-Flow.
+
+K particles per image (the batch holds them) run from t = 1 down to eps on the model's time grid. At every step:
+
+1. denoise, one network call: x0_hat = x_t exp(u), u = s(t) score(x_t, t) (rsgm_denoise);
+2. data step, proximal, through the body model only (no gradient through the network). With x0 = x_t exp(v) and the
+   Gaussian approximation v | x_t ~ N(u, Sigma_t) of the prior:
+       v* = argmin_v  L(x_t exp(v)) / (2 sigma_y^2) + (v - u)^T Sigma_t^-1 (v - u) / 2,     x0_tilde = x_t exp(v*),
+   L the robust reprojection of hp.hmr.posterior (pixels turned to lengths at the depth of the body, in units of
+   UNIT). Sigma_t by data_step:
+       tweedie:   s(t) (I + s(t) H), H the symmetric part of d score / d v: the second-order Tweedie formula (the
+                  covariance of x0 given x_t is s times the Jacobian of the denoiser). On SO(3)^J it is a 3J x 3J
+                  matrix per pose, computed exactly (torch.func.jacfwd, as RSGM.log_prob does for the divergence; for
+                  images it can only be approximated, as TMPD does), with the eigenvalues of I + s H clipped to
+                  [floor, 1]. Directions the prior does not allow at this noise (off the manifold of poses) get a large
+                  precision, so the keypoints move the pose along the manifold. On 66 images of 3DPW it raised the
+                  median log p of the particles from 64 to 119 nats and lowered the error of the chosen particle from
+                  93.17 to 81.52 mm (adam below; SDS 80.60, D-Flow 74.26);
+       isotropic: r_t^2 I, r_t^2 = s(t) / (1 + s(t) / sigma_data^2), the variance of x0 given x_t for joint angles of
+                  spread sigma_data (as PiGDM);
+   both solved by gn_iters Gauss-Newton steps (the GMoF by reweighting, the Jacobian of the body model by forward-mode
+   AD), each step scaled to at most max_turn rad per joint and then cut to 1, 1/2, 1/4 or 0 of itself, whichever has
+   the lowest objective, per particle;
+       adam:      the first prototype: isotropic, `inner` Adam steps on the offset delta at x0_hat (x0 = x0_hat
+                  exp(delta), step lr_scale * r_t, at most lr_max). On 66 images of 3DPW it ended off the manifold of
+                  poses: median log p 55 to 74 nats against 125 for SDS and 183 for D-Flow, with twice their
+                  reprojection;
+3. back to the next time from x0_tilde:
+       explore (sqrt(s(t)) > explore_until): x_next = x0_tilde exp(eps), eps IGSO(3) noise of s(t_next) (fresh);
+       refine (below):                       x_next = x0_tilde exp(sqrt(s(t_next) / s(t)) log(x0_hat^T x_t))
+   (deterministic, as DDIM). The noise of the refine step is the network's own estimate, log(x0_hat^T x_t) = -u,
+   carried over to x0_tilde, as DDNM does; the estimate recomputed from x0_tilde (DiffPIR with zeta 0) holds the data
+   step itself, and the next step undoes most of it (on 4 images of 3DPW the reprojection stayed 3 to 15 times that
+   of the SDS fit). explore_until defaults to sigma_data: above it the noise is larger than the spread of the joint
+   angles, so the mode is not decided yet; below it re-noising only shrinks the hypotheses (the completion finding:
+   resampling helps only at high noise).
+
+The camera translation stays that of the camera stage (as in every body stage here). The root orientation, the shape
+and the joints the prior does not have (the toes of a 19-joint model) are frozen while exploring; while refining they
+join the data step, with the prior |beta|^2 / 2 on the shape and none on the others (Gauss-Newton: more blocks of the
+same step; adam: Adam steps with lr). The result of a particle is x0_tilde of the last step, with its posterior score
+S = L / (2 sigma_y^2) + |beta|^2 / 2 - log p(x) (log p exact, RSGM.log_prob), by which the particles of an image are
+chosen (hp.hmr.anneal.choose).
+
+The closest published methods: DAPS (Zhang et al. 2024: denoise, MCMC on the data, re-noise at every step), DiffPIR
+(half-quadratic splitting with a denoiser), PiGDM (r_t), TMPD (Boys et al. 2023: the Tweedie covariance in the
+likelihood of a DPS-like guidance, approximated). Here: on SO(3)^J with the model's own noise, the exact Tweedie
+covariance in a proximal step, exploration only above explore_until, and the exact likelihood as the judge.
+"""
+from dataclasses import dataclass
+from typing import Optional
+
+import roma
+import torch
+import torch.autograd.forward_ad as fwAD
+from torch.func import jacfwd, vmap
+
+from hp.hmr.body import IGNORED, KeypointBody
+from hp.hmr.camera import project
+from hp.hmr.fit import Fitter, gmof
+from hp.hmr.posterior import UNIT
+from hp.hmr.priors import joints_of
+from hp.models.inpainting import _igso3_noise
+from hp.models.rsgm import RSGM, exp_frame
+from hp.models.score_completion import rsgm_denoise
+
+DATA_STEPS = ("tweedie", "isotropic", "adam")
+
+
+@dataclass
+class AnnealSettings:
+    """data_step adam with the defaults was the first setting, fixed before its run on 66 images of the 3DPW
+    validation set (explore/hmr/anneal_fit.py); tweedie with the defaults the second, fixed before its run on the same
+    images. sigma_y and sigma_data as the posterior starts (hp.hmr.posterior, sigma_y chosen there); with tweedie,
+    sigma_y 0.05 fits the keypoints as tightly as SDS but gave less plausible poses, 4.4 mm worse on the same images."""
+    steps: int = 100
+    schedule: str = "edm"
+    sigma_y: float = 0.1  # noise of the keypoints in units of UNIT
+    sigma_data: float = 0.5  # rad, the spread of the joint angles
+    explore_until: Optional[float] = None  # rad of sqrt(s(t)); None: sigma_data
+    data_step: str = "tweedie"  # tweedie | isotropic | adam
+    gn_iters: int = 3  # tweedie, isotropic: Gauss-Newton steps per time step
+    floor: float = 1e-3  # tweedie: the lowest eigenvalue of I + s H
+    max_turn: float = 1.0  # tweedie, isotropic: rad, the largest turn of a joint, the root or a toe in one step
+    inner: int = 10  # adam: Adam steps of the data step per time step
+    lr_scale: float = 0.5  # adam: the step of the pose offset in units of r_t
+    lr_max: float = 0.05  # adam: rad
+    lr: float = 0.01  # adam: root, shape and the joints without prior, while refining
+    sigma: float = 100.0  # GMoF, px
+    start_at: Optional[float] = None  # rad of sqrt(s): None starts at t = 1 from uniform rotations; a value starts
+    # where sqrt(s(t)) = start_at, from the start pose (the mean pose of the camera stage) times IGSO(3) noise of s(t)
+
+
+def anneal_times(model: RSGM, steps: int, schedule: str, start_at: Optional[float] = None) -> torch.Tensor:
+    """steps + 1 times (float64) from t = 1 (start_at None) or from the time of sqrt(s) = start_at down to eps, on
+    the grid of `schedule` (edm: uniform in s^(1 / (2 rho)), as RSGM.sample_times)."""
+    if start_at is None:
+        return model.sample_times(steps, schedule)
+    t0 = float(model.t_of_s(torch.tensor(start_at ** 2, dtype=torch.float64)))
+    if schedule == "uniform":
+        return torch.linspace(t0, model.eps, steps + 1, dtype=torch.float64)
+    low = float(model.s(torch.tensor(model.eps, dtype=torch.float64))) ** 0.5
+    ends = torch.tensor([start_at, low], dtype=torch.float64) ** (1 / model.schedule_rho)
+    sigma = (ends[0] + torch.linspace(0, 1, steps + 1, dtype=torch.float64) * (ends[1] - ends[0])) ** model.schedule_rho
+    times = model.t_of_s(sigma ** 2)
+    times[0], times[-1] = t0, model.eps
+    return times
+
+
+def score_jacobian(model: RSGM, x: torch.Tensor, t: torch.Tensor) -> tuple:
+    """The score [B, J, 3] at x [B, J, 3, 3], times t [B], and its Jacobian [B, 3J, 3J] with respect to the tangent
+    coordinates of x (torch.func, as RSGM.velocity_and_divergence), without gradients."""
+    n, joints = x.shape[:2]
+
+    def one(delta, xi, ti):
+        out = model.score(exp_frame(xi, delta)[None], ti[None])[0]
+        return out, out
+
+    zeros = torch.zeros(n, joints, 3, device=x.device, dtype=x.dtype)
+    with torch.no_grad():
+        jacobian, field = vmap(jacfwd(one, has_aux=True))(zeros, x, t)
+    return field, jacobian.reshape(n, 3 * joints, 3 * joints)
+
+
+def tweedie_precision(jacobian: torch.Tensor, s: float, floor: float) -> tuple:
+    """The precision [B, D, D] (float64) of v | x_t, x0 = x_t exp(v): the inverse of s (I + s H), H the symmetric part
+    of the score's Jacobian [B, D, D], with the eigenvalues of I + s H clipped to [floor, 1]; and those eigenvalues
+    before clipping [B, D]."""
+    jacobian = jacobian.double()
+    eye = torch.eye(jacobian.shape[-1], dtype=torch.float64, device=jacobian.device)
+    values, vectors = torch.linalg.eigh(eye + 0.5 * s * (jacobian + jacobian.transpose(-1, -2)))
+    precision = (vectors / (s * values.clamp(floor, 1.0))[..., None, :]) @ vectors.transpose(-1, -2)
+    return precision, values
+
+
+def anneal(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, root: torch.Tensor, body_pose: torch.Tensor,
+           betas: torch.Tensor, transl: torch.Tensor, focal: torch.Tensor, center: torch.Tensor,
+           settings: AnnealSettings = AnnealSettings(), trace: Optional[list] = None) -> dict:
+    """One particle per row of the batch (torch's global random state): root [B, 3], body_pose [B, 63], betas [B, 10],
+    transl [B, 3], and the final loss L [B], log p [B] and posterior score S [B]. keypoints [B, 25, 3]; root, transl
+    those of the camera stage; body_pose the start pose (the joints the prior does not have keep it until refining).
+    trace: a list that gets one dict per step (time, sqrt(s), whether refining, the loss of x0_hat and of x0_tilde,
+    the mean turn of the data step per joint, x0_tilde, the root and, for tweedie, the eigenvalues of I + s H), for
+    diagnostics."""
+    if model.joint_axes is not None:
+        raise NotImplementedError("anneal has no per-axis noise (joint_cov).")
+    if model.joint_scale is not None:
+        raise NotImplementedError("anneal assumes an isotropic model (one s(t) for all joints).")
+    s = settings
+    if s.data_step not in DATA_STEPS:
+        raise ValueError(f"data_step must be one of {DATA_STEPS}, got {s.data_step}.")
+    n, own, dtype, device = len(keypoints), joints_of(model), model.dtype, model.device
+    rest = [j for j in range(21) if j not in own]
+    dp, nr = 3 * len(own), len(rest)
+    k2d, conf = keypoints[..., :2].to(dtype), keypoints[..., 2].to(dtype).clone()
+    conf[:, IGNORED] = 0.0
+    weight = conf ** 2
+    start = roma.rotvec_to_rotmat(body_pose.reshape(n, 21, 3).to(dtype))
+    tau, focal, center = transl.to(dtype), focal.to(dtype), center.to(dtype)
+    depth = (tau[:, 2] / focal / UNIT) ** 2
+    until = s.explore_until if s.explore_until is not None else s.sigma_data
+    # root [n, 3, 3], shape [n, 10], toes [n, len(rest), 3, 3]: frozen while exploring
+    state = dict(root=roma.rotvec_to_rotmat(root.to(dtype)), betas=betas.to(dtype).clone(), toes=start[:, rest].clone())
+
+    def residual(own_pose, root_m, shape, toes, copies=1):
+        """Pixel residuals [copies * n, 25, 2]; own_pose, root_m, shape and toes with copies * n rows."""
+        rep = (lambda v: v.repeat(copies, *[1] * (v.dim() - 1))) if copies > 1 else (lambda v: v)
+        pose = rep(start).clone()
+        pose[:, own] = own_pose
+        if rest:
+            pose[:, rest] = toes
+        joints = body(root_m, pose, shape)
+        return project(joints + rep(tau)[:, None], rep(focal), rep(center)) - rep(k2d)
+
+    def data_loss(e):
+        """L [n] of the pixel residuals e [n, 25, 2]."""
+        return (weight * gmof(e, s.sigma).sum(-1)).sum(-1) * depth
+
+    def loss_of(own_pose):
+        return data_loss(residual(own_pose, state["root"], state["betas"], state["toes"]))
+
+    if s.data_step == "adam":
+        root_v = root.to(dtype).detach().clone().requires_grad_(True)
+        betas_v = betas.to(dtype).detach().clone().requires_grad_(True)
+        toes_v = body_pose.reshape(n, 21, 3)[:, rest].to(dtype).detach().clone().requires_grad_(True)
+        slow = torch.optim.Adam([root_v, betas_v] + ([toes_v] if rest else []), lr=s.lr)
+
+    def adam_step(x0_hat, r2, refine):
+        """The offset delta [n, J, 3] at x0_hat of the first prototype; root, shape and toes take Adam steps while
+        refining."""
+        delta = torch.zeros(n, len(own), 3, device=device, dtype=dtype, requires_grad=True)
+        fast = torch.optim.Adam([delta], lr=min(s.lr_max, s.lr_scale * r2 ** 0.5))
+        with torch.enable_grad():
+            for _ in range(s.inner):
+                toes = roma.rotvec_to_rotmat(toes_v) if rest else None
+                e = residual(exp_frame(x0_hat, delta), roma.rotvec_to_rotmat(root_v), betas_v, toes)
+                objective = data_loss(e) / (2 * s.sigma_y ** 2) + delta.pow(2).sum((-1, -2)) / (2 * r2)
+                if refine:
+                    objective = objective + 0.5 * betas_v.pow(2).sum(-1)
+                fast.zero_grad()
+                slow.zero_grad()
+                objective.sum().backward()
+                fast.step()
+                if refine:
+                    slow.step()
+        state.update(root=roma.rotvec_to_rotmat(root_v.detach()), betas=betas_v.detach().clone(),
+                     toes=roma.rotvec_to_rotmat(toes_v.detach()) if rest else state["toes"])
+        return delta.detach()
+
+    def gauss_newton(x, u, precision, refine):
+        """v* [n, 3J] of the data step from v = u, x0 = x exp(v); x [n, J, 3, 3], u [n, 3J], precision [n, 3J, 3J]
+        (float64). While refining, the root, shape and toes of `state` are moved with it."""
+        d = dp + (3 + 10 + 3 * nr if refine else 0)
+        v = u.clone()
+
+        def unpack(p, base):
+            xb, root_b, shape_b, toes_b = base
+            own_pose = exp_frame(xb, p[:, :dp].reshape(len(p), -1, 3))
+            if refine:
+                root_b = root_b @ roma.rotvec_to_rotmat(p[:, dp:dp + 3])
+                shape_b = shape_b + p[:, dp + 3:dp + 13]
+                if nr:
+                    toes_b = toes_b @ roma.rotvec_to_rotmat(p[:, dp + 13:].reshape(len(p), nr, 3))
+            return own_pose, root_b, shape_b, toes_b
+
+        def objective(p, base):
+            own_pose, root_b, shape_b, toes_b = unpack(p, base)
+            dv = (p[:, :dp] - u).double()
+            f = data_loss(residual(own_pose, root_b, shape_b, toes_b)).double() / (2 * s.sigma_y ** 2)
+            f = f + 0.5 * (dv[:, None] @ precision @ dv[..., None])[:, 0, 0]
+            return f + 0.5 * shape_b.pow(2).sum(-1).double() if refine else f
+
+        def jacobian(p, base, chunk=32):
+            """d residual / d p [n, 50, d] by forward-mode AD, the batch repeated once per coordinate of p."""
+            blocks = []
+            for lo in range(0, d, chunk):
+                c = min(chunk, d - lo)
+                copies = tuple(b.repeat(c, *[1] * (b.dim() - 1)) for b in base)
+                tangent = torch.zeros(c, n, d, device=device, dtype=dtype)
+                index = torch.arange(c, device=device)
+                tangent[index, :, lo + index] = 1.0
+                with fwAD.dual_level():
+                    dual = fwAD.make_dual(p.repeat(c, 1), tangent.reshape(c * n, d))
+                    e = residual(*unpack(dual, copies), copies=c)
+                    blocks.append(fwAD.unpack_dual(e).tangent.reshape(c, n, 50))
+            return torch.cat(blocks).permute(1, 2, 0)
+
+        with torch.no_grad():
+            for _ in range(s.gn_iters):
+                base = (x, state["root"], state["betas"], state["toes"])
+                p = torch.zeros(n, d, device=device, dtype=dtype)
+                p[:, :dp] = v
+                e = residual(*unpack(p, base)).reshape(n, 50).double()
+                jac = jacobian(p, base).double()
+                w = (weight[..., None] * depth[:, None, None]).expand(n, 25, 2).reshape(n, 50).double()
+                w = w * s.sigma ** 4 / (s.sigma ** 2 + e ** 2) ** 2  # GMoF by reweighting
+                hess = torch.einsum("nkd,nk,nke->nde", jac, w, jac) / s.sigma_y ** 2
+                grad = torch.einsum("nkd,nk->nd", jac, w * e) / s.sigma_y ** 2
+                hess[:, :dp, :dp] += precision
+                grad[:, :dp] += (precision @ (v - u).double()[..., None])[..., 0]
+                if refine:  # root and toes: no prior, a unit damping; shape: N(0, I)
+                    hess.diagonal(dim1=1, dim2=2)[:, dp:] += 1.0
+                    grad[:, dp + 3:dp + 13] += state["betas"].double()
+                step = -torch.linalg.solve(hess, grad).to(dtype)
+                turns = [step[:, :dp].reshape(n, -1, 3).norm(dim=-1)]
+                if refine:
+                    turns.append(step[:, dp:dp + 3].norm(dim=-1, keepdim=True))
+                    turns.append(step[:, dp + 13:].reshape(n, nr, 3).norm(dim=-1))
+                biggest = torch.cat(turns, 1).max(1).values
+                step = step * (s.max_turn / biggest.clamp_min(1e-12)).clamp(max=1.0)[:, None]
+                best, share = objective(p, base), torch.zeros(n, device=device, dtype=torch.float64)
+                for a in (1.0, 0.5, 0.25):
+                    f = objective(p + a * step, base)
+                    share = torch.where(f < best, a, share)
+                    best = torch.minimum(f, best)
+                p = p + share.to(dtype)[:, None] * step
+                v = p[:, :dp]
+                if refine:
+                    own_pose, root_b, shape_b, toes_b = unpack(p, base)
+                    state.update(root=root_b, betas=shape_b, toes=toes_b)
+        return v
+
+    times = anneal_times(model, s.steps, s.schedule, s.start_at)
+    if s.start_at is None:
+        x = roma.random_rotmat(n * len(own), device=device, dtype=dtype).reshape(n, len(own), 3, 3)
+    else:
+        x = exp_frame(start[:, own], _igso3_noise(model, s.start_at ** 2, (n, len(own))).to(dtype))
+    for t64, t_next64 in zip(times[:-1], times[1:]):
+        s_t, s_next = float(model.s(t64)), float(model.s(t_next64))
+        t = t64.to(device, dtype).expand(n)
+        r2 = s_t / (1 + s_t / s.sigma_data ** 2)
+        refine = s_t ** 0.5 <= until
+        eigen = None
+        if s.data_step == "adam":
+            with torch.no_grad():
+                x0_hat = rsgm_denoise(model, x, t)
+            delta = adam_step(x0_hat, r2, refine)
+            x0 = exp_frame(x0_hat, delta)
+            turned = delta.norm(dim=-1).mean(-1)
+        else:
+            if s.data_step == "tweedie":
+                field, jac = score_jacobian(model, x, t)
+                precision, eigen = tweedie_precision(jac, s_t, s.floor)
+            else:
+                with torch.no_grad():
+                    field = model.score(x, t)
+                precision = torch.eye(dp, dtype=torch.float64, device=device).expand(n, dp, dp) / r2
+            u = (s_t * field).reshape(n, dp)
+            x0_hat = exp_frame(x, u.reshape(n, -1, 3))
+            v = gauss_newton(x, u, precision, refine)
+            x0 = exp_frame(x, v.reshape(n, -1, 3))
+            turned = (v - u).reshape(n, -1, 3).norm(dim=-1).mean(-1)
+        if trace is not None:
+            with torch.no_grad():
+                trace.append(dict(t=float(t64), sqrt_s=s_t ** 0.5, refine=refine, loss_hat=loss_of(x0_hat).cpu(),
+                                  loss=loss_of(x0).cpu(), delta=turned.cpu(), pose=x0.cpu(),
+                                  root=roma.rotmat_to_rotvec(state["root"]).cpu(),
+                                  eigen=None if eigen is None else eigen.float().cpu()))
+        if refine:
+            noise = roma.rotmat_to_rotvec(x0_hat.transpose(-1, -2) @ x)  # the network's estimate, -u
+            x = exp_frame(x0, (s_next / s_t) ** 0.5 * noise)
+        else:
+            x = exp_frame(x0, _igso3_noise(model, s_next, (n, len(own))).to(dtype))
+    with torch.no_grad():
+        loss = loss_of(x0)
+        log_p = model.log_prob(x0)
+    pose = start.clone()
+    pose[:, own] = x0
+    if rest:
+        pose[:, rest] = state["toes"]
+    score = loss / (2 * s.sigma_y ** 2) + 0.5 * state["betas"].pow(2).sum(-1) - log_p
+    out = dict(root=roma.rotmat_to_rotvec(state["root"]), body_pose=roma.rotmat_to_rotvec(pose).reshape(n, 63),
+               betas=state["betas"], transl=tau)
+    return {**{k: v.to(root.dtype) for k, v in out.items()}, "loss": loss, "log_p": log_p, "score": score}
+
+
+def choose(values: torch.Tensor, score: torch.Tensor) -> torch.Tensor:
+    """Per image the value of the particle with the lowest score: values, score [K, N] -> [N]."""
+    return values[score.argmin(0), torch.arange(values.shape[1])]
+
+
+class AnnealFitter(Fitter):
+    """Fitter whose body stage is `anneal` (one particle per row; repeat the images K times for K particles). The
+    camera stage and the side-view rule are Fitter's. The result also holds loss, log_p and score of anneal, and the
+    reprojection loss of the full body in pixels, as the other fitters."""
+
+    def __init__(self, body, settings, model: RSGM, anneal_settings: AnnealSettings = AnnealSettings()):
+        super().__init__(body, None, settings)
+        self.model, self.anneal_settings = model, anneal_settings
+        self.keypoint_body = KeypointBody(body)
+
+    def _body_stage(self, k2d, conf, root, body_pose, betas, transl, focal, center) -> dict:
+        keypoints = torch.cat([k2d, conf[..., None]], -1)  # the confidences of IGNORED are zeroed by both
+        out = anneal(self.model, self.keypoint_body, keypoints, root, body_pose, betas, transl, focal, center,
+                     self.anneal_settings)
+        with torch.no_grad():
+            _, _, joints = self.body(out["root"], out["body_pose"], out["betas"], torch.zeros_like(out["transl"]))
+            out["reprojection"] = self.reprojection(joints, out["transl"], k2d, conf, focal, center)
+        return out
