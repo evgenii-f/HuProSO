@@ -143,3 +143,24 @@ def test_failures_stop_the_worker(tune):
     assert not study.stopped and not callback.stopped
     callback(study, Trial(fail))
     assert study.stopped and callback.stopped
+
+
+class _Trial:
+    def __init__(self, number, value, mean, best):
+        self.number, self.value, self.user_attrs = number, value, dict(mean=mean, best=best)
+
+
+def test_the_gate_before_the_test(tune):
+    zero, chosen = _Trial(0, -4.01, 81.96, 46.72), _Trial(18, -4.57, 81.24, 45.85)
+    check = {"18": dict(J=-4.68, numbers=dict(mean=81.20, best=45.73)),
+             "0": dict(J=-4.02, numbers=dict(mean=81.98, best=46.73))}
+    assert tune.completion_gain(zero.user_attrs, chosen.user_attrs) == pytest.approx(0.795)
+    passed, why = tune.test_gate([chosen, zero], check)
+    assert not passed and "+0.79 / +0.89" in why                    # the cascade study: below 1 mm, no test
+    assert not tune.test_gate([chosen, zero], {})[0]                 # no seed check yet
+    assert not tune.test_gate([zero, chosen], check)[0]              # trial 0 is the best: nothing adopted
+    flipped = dict(check, **{"18": dict(J=-3.9, numbers=check["18"]["numbers"])})
+    assert "does not hold" in tune.test_gate([chosen, zero], flipped)[1]
+    big = _Trial(18, -6.0, 80.5, 45.6)
+    big_check = dict(check, **{"18": dict(J=-6.1, numbers=dict(mean=80.6, best=45.5))})
+    assert tune.test_gate([big, zero], big_check)[0]                 # 1.30 / 1.31 mm: the rows run

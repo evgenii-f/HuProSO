@@ -6,7 +6,7 @@ the first trial.
     python scripts/tune_regularization.py --study cascade --device cuda:0
     python scripts/tune_regularization.py --study net --summary                 # the trials, the rule, the test rows
     python scripts/tune_regularization.py --study net --seed-check --device cuda:0  # rule 1: the chosen with seed 11
-    python scripts/tune_regularization.py --study net --test --device cuda:0    # rule 2: the test rows, once
+    python scripts/tune_regularization.py --study net --test --device cuda:0    # rule 2: the test rows, once (gate)
     python scripts/tune_regularization.py --study net --leaders                 # the leaders' V4 completion numbers
     python scripts/tune_regularization.py --study cascade --dry-run             # trial 0's commands, nothing is run
     python scripts/tune_regularization.py --study cascade --smoke --device mps  # one tiny trial end to end
@@ -52,6 +52,15 @@ Rule, fixed before the first trial:
    the rows of s10 and kx123 as they stand. The choice is fixed before the test; the test reports it and shows how
    the validation ranks the five.
 3. If no trial is adopted, the current settings stay: a negative result, for the report.
+
+Gate before adoption and the test (added 2026-12-15, after the test of the cascade study; it applies from then on).
+A trial is adopted, and the test rows run, only if rule 1's trial's gain in completion over trial 0 on V4, (delta mean + delta best of 10) / 2, is at
+least MIN_TEST_GAIN mm at both seeds (10 and the check's 11). Why: the cascade's trial 18 gained 0.79 / 0.89 mm on V4
+at seeds 10 / 11, and on the test all five rows were 0.5-0.9 mm worse in mean than kx123; V4 sees only about 60-70%
+of the test's differences (docs/experiments/2026-12-12_regularization.md). The gate is in completion because that is
+where V4 and the test disagreed; a study aimed at generation or denoising needs its own. It is necessary, not
+sufficient: pc_c18_l0.5 passed it on 2026-12-16 and lost on the test. --force runs the rows
+anyway; the report must then say so.
 
 Workers are processes that share the SQLite database of a study (<study dir>/optuna.db), so they run on one host. A
 stopped worker leaves its trial RUNNING; the same command continues with new trials. A worker stops after 3 failed
@@ -99,6 +108,7 @@ STUDIES = {
                     reference=dict(dropout_e1=0.1, dropout_e23=0.1, steps=10000)),
 }
 TEST_TOP, TEST_POOL, TEST_EXTRA, TEST_SEED = 3, (4, 10), 2, 0  # rule 2: ranks 1-3, and 2 drawn from ranks 4-10
+MIN_TEST_GAIN = 1.0                                             # mm: the gate before the test (see above)
 MAX_FAILS = 3                                                   # failed trials in a row that stop a worker
 # -------------------------------------------------------------------------------------------------
 
@@ -213,6 +223,29 @@ def test_rows(ranked: list) -> list:
     pool = ranked[TEST_POOL[0] - 1:TEST_POOL[1]]
     drawn = np.random.default_rng(TEST_SEED).choice(len(pool), size=min(TEST_EXTRA, len(pool)), replace=False)
     return list(ranked[:TEST_TOP]) + [pool[i] for i in sorted(drawn)]
+
+
+def completion_gain(zero: dict, chosen: dict) -> float:
+    """The chosen trial's gain over trial 0 in completion, mm: (delta mean + delta best of 10) / 2, > 0 is better."""
+    return ((zero["mean"] - chosen["mean"]) + (zero["best"] - chosen["best"])) / 2
+
+
+def test_gate(ranked: list, checked: dict) -> tuple:
+    """The gate before the test: (passed, why). Needs an adopted trial (rule 1) and the gain at both seeds."""
+    zero = next((t for t in ranked if t.number == 0), None)
+    if zero is None or not ranked or ranked[0].number == 0 or ranked[0].value >= zero.value:
+        return False, "no trial below trial 0: nothing adopted, nothing to test"
+    chosen = ranked[0]
+    pair = [checked.get(str(n)) for n in (chosen.number, 0)]
+    if not all(pair):
+        return False, f"no seed-{CHECK_SEED} check of trials {chosen.number} and 0 yet (--seed-check)"
+    if pair[0]["J"] >= pair[1]["J"]:
+        return False, f"the sign does not hold with seed {CHECK_SEED}: nothing adopted"
+    gains = (completion_gain(zero.user_attrs, chosen.user_attrs),
+             completion_gain(pair[1]["numbers"], pair[0]["numbers"]))
+    ok = min(gains) >= MIN_TEST_GAIN
+    return ok, (f"completion gain of trial {chosen.number} over trial 0 {gains[0]:+.2f} / {gains[1]:+.2f} mm at seeds "
+                f"{SEED} / {CHECK_SEED}, gate {MIN_TEST_GAIN:.1f} mm: " + ("passed" if ok else "not passed, no test"))
 
 
 def leaders_from(results: Path, labels=REF_LABELS) -> dict:
@@ -395,11 +428,14 @@ def summary(args) -> None:
             gain = pair[0]["J"] - pair[1]["J"]
             print(f"  seed {CHECK_SEED}: J of trial {chosen.number} minus trial 0's {gain:+.2f} "
                   f"(seed {SEED}: {chosen.value - zero.value:+.2f}): "
-                  + ("ADOPTED" if gain < 0 else "the sign does not hold, no adoption"))
+                  + ("the sign holds" if gain < 0 else "the sign does not hold, no adoption"))
         else:
             print(f"  a candidate: next --seed-check (its settings and trial 0's with seed {CHECK_SEED})")
     rows = test_rows([t.number for t in ranked])
-    print(f"rule 2, the test rows (once each, when the study is complete): trials {rows}")
+    checked = json.loads(seed_check_file(args).read_text()) if seed_check_file(args).is_file() else {}
+    passed, why = test_gate(ranked, checked)
+    print(f"gate before adoption and the test: {why}" + ("; ADOPTED" if passed else "; the current model stays"))
+    print(f"rule 2, the test rows (once each, when the study is complete and the gate passed): trials {rows}")
 
 
 def seed_check(args) -> int:
@@ -436,6 +472,12 @@ def test(args) -> int:
     if len(ranked) < args.n_trials:
         print(f"{len(ranked)} of {args.n_trials} trials complete: the study is not finished", file=sys.stderr)
         return 2
+    checked = json.loads(seed_check_file(args).read_text()) if seed_check_file(args).is_file() else {}
+    passed, why = test_gate(ranked, checked)
+    print(f"gate before the test: {why}", flush=True)
+    if not passed and not args.force:
+        print("no test (--force runs it anyway; the report must say so)", file=sys.stderr)
+        return 3
     rows = test_rows([t.number for t in ranked])
     rank = {t.number: k for k, t in enumerate(ranked, 1)}
     print(f"the test rows of {args.name}: trials {rows} (validation ranks {[rank[n] for n in rows]})", flush=True)
@@ -477,6 +519,7 @@ def main() -> int:
     mode.add_argument("--seed-check", action="store_true",
                       help=f"rule 1: the chosen and trial 0 with seed {CHECK_SEED}")
     mode.add_argument("--test", action="store_true", help="rule 2: the test rows, every protocol of the test")
+    parser.add_argument("--force", action="store_true", help="--test: run the rows although the gate fails")
     mode.add_argument("--leaders", action="store_true", dest="show_leaders",
                       help=f"the leaders' completion numbers from {REFS}")
     mode.add_argument("--dry-run", action="store_true")
