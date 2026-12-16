@@ -195,3 +195,22 @@ def test_progress_bars_do_not_change_the_report(capsys):
     assert loud == quiet
     shown = capsys.readouterr().err
     assert all(stage in shown for stage in ("sampling", "wasserstein", "nearest neighbours", "log-likelihood"))
+
+
+def test_sampling_synchronizes_the_gpu_of_the_model_only(monkeypatch):
+    """A model on cuda:1 must not touch GPU 0: torch.cuda.synchronize() without a device opens a CUDA context on the
+    current device (GPU 0 unless set), next to the run's GPU."""
+    from hp.evaluation import evaluate as harness
+
+    calls = []
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *args, **kwargs: calls.append((args, kwargs)))
+
+    class OnGpu1:
+        device = torch.device("cuda", 1)
+
+        def sample(self, n):
+            return torch.eye(3).expand(n, JOINTS, 3, 3)
+
+    poses, _ = harness._generate(OnGpu1(), n=5, batch=2)
+    assert poses.shape == (5, JOINTS, 3, 3)
+    assert calls == [((torch.device("cuda", 1),), {})]

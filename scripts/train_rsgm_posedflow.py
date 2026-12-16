@@ -36,6 +36,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from hp.evaluation.data import load_reference  # noqa: E402
 from hp.models.io import load_model  # noqa: E402
 from hp.models.ace_features import AceFeatures, ace_statistics  # noqa: E402
+from hp.models.band import log_bands  # noqa: E402
 from hp.models.rsgm import fit_joint_scale, joint_cov_power, joint_covariance, z_statistics  # noqa: E402
 from hp.training import cli  # noqa: E402
 from hp.training.config import load_config  # noqa: E402
@@ -283,6 +284,69 @@ for _beta in (0.6, 1.8, 3.3, 4.2):
 ACE_INPUT = ["model.args.inputs=local+ace"]
 CONFIGS["ace_RDW"] = CONFIGS["fact_RDW"] + ACE_INPUT
 CONFIGS["ace_N"] = CONFIGS["fact_N"] + ACE_INPUT
+# An expert of small noise (docs/noise_expert_plan.md, hp.models.band): the network and training of fact_RDW with the
+# times of the loss on [0.002, 0.15] only, (a) from scratch, (b) with the input perturbation of DDPM-IP (gamma 0.1),
+# (c) fine-tuned from fact_RDW s10 for 10k steps at lr 5e-4. scripts/make_band_model.py joins one with its base.
+# --run-root ~/data/experiments/noise_expert
+EXPERT = ["model.args.loss_t_max=0.15"]
+CONFIGS["expert"] = CONFIGS["fact_RDW"] + EXPERT
+CONFIGS["expert_ip"] = CONFIGS["fact_RDW"] + EXPERT + ["model.args.loss_input_noise=0.1"]
+FINE_TUNE = ["train.init_weights=~/data/experiments/factorial/rsgm_posedflow_fact_RDW_s10/run_0001",
+             "train.max_iterations=10000", "train.lr=5e-4"]
+CONFIGS["expert_ft"] = CONFIGS["fact_RDW"] + EXPERT + FINE_TUNE
+# The control of (c): the same fine-tuning on all t, so a gain of expert_ft that ft_full repeats comes from more
+# steps, not from the band.
+CONFIGS["ft_full"] = CONFIGS["fact_RDW"] + FINE_TUNE
+# k experts on log-spaced bands, fine-tuned as expert_ft: half decades with an overlap of x1.5 on each side (used on
+# [0, 0.006), [0.006, 0.02), [0.02, 0.06), [0.06, 0.2)), and kx_p, expert_ft with dropout 0.3 (a t-dependent dropout).
+for _name, (_lo, _hi) in {"kx_e1": (0.002, 0.009), "kx_e2": (0.004, 0.03), "kx_e3": (0.013, 0.09),
+                          "kx_e4": (0.04, 0.3), "kx_e3w": (0.013, 0.15)}.items():  # e3w: E3 used up to 0.1
+    CONFIGS[_name] = CONFIGS["fact_RDW"] + [f"model.args.loss_t_min={_lo}", f"model.args.loss_t_max={_hi}"] + FINE_TUNE
+CONFIGS["kx_p"] = CONFIGS["expert_ft"] + ["model.args.dropout=0.3"]
+# The expert grid (docs/noise_expert_plan.md, "The expert grid"): experts of three sizes, each fine-tuned (10k steps,
+# lr 5e-4) from the factorial run of its size, dropout 0 or 0.1, on k = 2, 3, 5, 7 log-spaced bands of [0.002, 0.06]
+# (hp.models.band.log_bands). g{k}_{i}_{size}_d{0|01}: band i (from 1, lowest first) of k. scripts/expert_grid.py
+# lists them, joins them with s10 and evaluates the composites. --run-root ~/data/experiments/noise_expert/grid
+GRID_SIZES = {"512x2": ("fact_RD", "~/data/experiments/factorial/rsgm_posedflow_fact_RD_s10/run_0001"),
+              "512x5": ("fact_d5_RD", "~/data/experiments/factorial_depth/rsgm_posedflow_fact_d5_RD_s10/run_0001"),
+              "1024x2": ("fact_RDW", "~/data/experiments/factorial/rsgm_posedflow_fact_RDW_s10/run_0001"),
+              # width and depth at the grid's best setting (k = 3, dropout 0.1; both inits trained on workstation2)
+              "2048x2": ("fact_RDW_w2048",
+                         "~/data/experiments/factorial/rsgm_posedflow_fact_RDW_w2048_s10/run_0001"),
+              "2048x3": ("fact_b3_RDW",
+                         "~/data/experiments/factorial_wide/rsgm_posedflow_fact_b3_RDW_s10/run_0001")}
+GRID_K, GRID_DROPOUT = (2, 3, 5, 7), {"d0": 0.0, "d01": 0.1}
+for _k in GRID_K:
+    for _i, (_lo, _hi) in enumerate(log_bands(_k)[1], 1):
+        for _size, (_cell, _init) in GRID_SIZES.items():
+            for _d, _p in GRID_DROPOUT.items():
+                CONFIGS[f"g{_k}_{_i}_{_size}_{_d}"] = CONFIGS[_cell] + [
+                    f"model.args.loss_t_min={_lo}", f"model.args.loss_t_max={_hi}", f"model.args.dropout={_p}",
+                    f"train.init_weights={_init}", "train.max_iterations=10000", "train.lr=5e-4"]
+# A continuum of experts (docs/noise_expert_plan.md, "A continuum of experts"; hp.models.continuum): the parameters of
+# s10 plus M offsets mixed smoothly in log t (length l), trained from s10 with the offsets at zero (s10 frozen) on the
+# times of kx123's three experts (a band with equal probability, then t uniform in it), dropout 0.1, 10k steps of batch
+# 12288 at lr 5e-4: as many samples as the three experts together (3 x 10k x 4096) and 10k optimizer steps, as each of
+# them. ct{M}_l{l}; ct1: one offset for all t (l infinite, one expert on the same times).
+# --run-root ~/data/experiments/noise_expert/continuum
+CONTINUUM = CONFIGS["fact_RDW"] + [
+    "model.name=rsgm_continuum", "model.args.loss_t_max=0.09", "model.args.dropout=0.1",
+    "model.args.bands=[[0.002,0.009],[0.004,0.03],[0.013,0.09]]",
+    "model.args.t_low=0.002", "model.args.t_full=0.06", "model.args.t_off=0.09",
+    "train.init_weights=~/data/experiments/factorial/rsgm_posedflow_fact_RDW_s10/run_0001",
+    "train.max_iterations=10000", "train.lr=5e-4", "train.batch_size=12288",
+    "train.checkpoint_every=0"]  # the final checkpoint only: a run of M = 16 holds 71M parameters
+CONFIGS["ct1"] = CONTINUUM + ["model.args.centres=1", "model.args.length=null"]
+for _m, _l in ((16, "0.25"), (16, "0.5"), (16, "1.0"), (32, "0.25"), (32, "0.5"), (32, "1.0")):
+    CONFIGS[f"ct{_m}_l{_l}"] = CONTINUUM + [f"model.args.centres={_m}", f"model.args.length={_l}"]
+# Joint against separate (docs/noise_expert_plan.md, "Trained jointly or apart"): the continuum of the post-hoc rows
+# pc3 (M = 3 at kx123's centres, hp.models.continuum.cascade_centres([0.006, 0.02, 0.06]), the envelope a step at
+# 0.06) trained jointly as ct16 was. The times are those of kx123's experts; the samples above 0.06 (13% of them)
+# reach no offset, as E3's did not count there either.
+CASCADE_CENTRES = "[0.0032863,0.0109545,0.0365148]"
+for _l in ("0.5", "1.0"):
+    CONFIGS[f"ct3_l{_l}"] = CONTINUUM + [f"model.args.centres={CASCADE_CENTRES}", f"model.args.length={_l}",
+                                         "model.args.t_full=0.06", "model.args.t_off=0.06"]
 STD_FLOOR = 0.1  # the smallest std of a descriptor (ace_statistics): |z| <= 20 at any noise
 # ----------------------------------------------------------------------------------------
 
