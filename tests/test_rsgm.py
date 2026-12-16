@@ -12,7 +12,7 @@ import roma
 import torch
 
 from hp.models import build_model, igso3
-from hp.models.rsgm import RSGM, exp_frame
+from hp.models.rsgm import PARENTS19, RSGM, connected_parts, exp_frame
 from test_igso3 import ks_distance
 
 
@@ -1124,6 +1124,50 @@ def test_the_times_of_the_loss_are_of_three_kinds():
     assert noisy.all() and not (t == shared[:, None]).any()
 
 
+def test_the_connected_parts_are_one_or_two_parts_of_every_size():
+    parts = connected_parts(20_000, torch.Generator().manual_seed(0))
+    size = parts.sum(1)
+    assert parts.shape == (20_000, 19) and size.min() == 1 and size.max() == 18
+    assert (torch.bincount(size, minlength=19)[1:] / 20_000).sub(1 / 18).abs().max() < 0.01
+    edges = [(j, p if p >= 0 else 19) for j, p in enumerate(PARENTS19)]
+    counts = []
+    for row in parts[:2000].tolist():
+        nodes = {j for j, hidden in enumerate(row) if hidden} | {19}  # the root connects what hangs from it
+        links = sum(a in nodes and b in nodes for a, b in edges)
+        counts.append(len(nodes) - links)  # the components of a forest, the one of the root among them
+    assert max(counts) <= 3 and min(counts) == 1  # two parts, and the root apart from both
+    legs = [j for j, joint in enumerate(AmassJoints4Learning) if "Leg" in joint.name or "Foot" in joint.name]
+    others = [j for j in range(19) if j not in legs]
+    assert (parts[:, legs].all(1) & (parts[:, others].sum(1) <= 2)).double().mean() > 0.005  # independent: 5e-5
+
+
+def test_a_share_of_the_clean_masks_hides_connected_parts():
+    model = jt_model(time_mix=(0.0, 1.0, 0.0), time_parts=1.0)
+    shared = model.loss_times(torch.rand(20_000, dtype=torch.float64, generator=torch.Generator().manual_seed(0)))
+    t, noisy = model.loss_time_vectors(shared, torch.Generator().manual_seed(1))
+    known = {tuple(row) for row in model._parts["cpu"].tolist()}
+    assert all(tuple(row) in known for row in noisy[:500].tolist())
+    assert ((t == shared[:, None]) | ~noisy).all() and noisy.any(1).all() and (~noisy).any(1).all()
+    # without a share the draws are those of the model before it
+    a, b = jt_model(), jt_model(time_parts=0.5)
+    kind, clean, own = a.loss_time_kinds(5000, "cpu", torch.Generator().manual_seed(2))
+    kind2, clean2, own2 = b.loss_time_kinds(5000, "cpu", torch.Generator().manual_seed(2))
+    assert torch.equal(kind, kind2) and torch.equal(own, own2)
+    same = (clean == clean2).all(1)
+    assert same[kind != 1].all() and same[kind == 1].double().mean().item() == pytest.approx(0.5, abs=0.06)
+
+
+def test_with_log_s_a_clean_joint_is_apart_from_every_noisy_one(monkeypatch):
+    model = jt_model(net_level="log_s")
+    seen = {}
+    real = model.net.forward
+    monkeypatch.setattr(model.net, "forward", lambda f, level: seen.update(level=level) or real(f, level))
+    t = torch.tensor([0.0, model.eps, model.loss_t_min, 1.0]).repeat(2, 5)[:, :19]
+    assert torch.isfinite(model.score(poses19(2), t)).all()
+    clean, low, floor, top = seen["level"][0, :4].tolist()
+    assert clean < low - 0.5 and low == pytest.approx(floor) and top > 0
+
+
 def test_the_loss_leaves_the_clean_joints_without_noise_and_without_a_term(monkeypatch):
     model = jt_model(time_mix=(0.0, 1.0, 0.0))
     pose, seen = poses19(256), {}
@@ -1162,7 +1206,8 @@ def test_the_model_with_a_time_per_joint_learns_and_is_saved_and_loaded(tmp_path
 
 def test_a_time_per_joint_needs_its_network_and_other_models_refuse_such_times():
     for bad in (dict(net="mlp"), dict(net_time_embed="sinusoidal"), dict(joint_scale=[1.0] * 19),
-                dict(time_mix=(0.0, 0.0, 0.0)), dict(time_mix=(1.0, 1.0))):
+                dict(time_mix=(0.0, 0.0, 0.0)), dict(time_mix=(1.0, 1.0)), dict(time_parts=1.5),
+                dict(time_per_joint=False, time_parts=0.5)):
         with pytest.raises(ValueError):
             RSGM(19, **{**JT, "time_per_joint": True, **bad})
     with pytest.raises(ValueError):

@@ -14,6 +14,10 @@ by AdaLN-zero (DiT, Peebles & Xie 2023):
       h  = h + gate_2 Dropout(MLP(y))
     out_j = Linear(LN(h_j) (1 + scale) + shift)   3 numbers per joint, the scaled score; zero-initialized
 
+With a noise level per joint (level [B, J], RSGM's time_per_joint) c_j is the embedding of the level of joint j, so
+that every token is modulated by its own level (c [B, J, W], no new weights), and the token of a clean joint gets a
+learned vector added (clean_token). Equal levels give the network with one level.
+
 At initialization the output is 0, as RSGM's other networks with zero_init. The attention is written out with einsum
 and softmax (no nn.MultiheadAttention or fused kernels), so that torch.func can vmap and differentiate the network
 (the exact divergence of RSGM's log_prob). Nothing is equivariant: a pose prior has no rotation symmetry to keep.
@@ -52,7 +56,7 @@ def tree_distances(parents: Sequence[int]) -> torch.Tensor:
 
 
 def _modulate(h: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-    return nn.functional.layer_norm(h, h.shape[-1:]) * (1 + scale[:, None]) + shift[:, None]
+    return nn.functional.layer_norm(h, h.shape[-1:]) * (1 + scale) + shift
 
 
 class Block(nn.Module):
@@ -68,22 +72,23 @@ class Block(nn.Module):
         nn.init.zeros_(self.ada.bias)
 
     def forward(self, h: torch.Tensor, c: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
-        """h [B, J, W], c [B, W] (after SiLU), bias [H, J, J] -> [B, J, W]."""
+        """h [B, J, W], c [B, 1, W] or [B, J, W] (after SiLU), bias [H, J, J] -> [B, J, W]."""
         b, j, w = h.shape
         shift1, scale1, gate1, shift2, scale2, gate2 = self.ada(c).chunk(6, dim=-1)
         y = _modulate(h, shift1, scale1)
         q, k, v = self.qkv(y).reshape(b, j, 3, self.heads, w // self.heads).unbind(2)  # [B, J, H, D] each
         logits = torch.einsum("bihd,bkhd->bhik", q, k) / math.sqrt(w // self.heads) + bias
         attended = torch.einsum("bhik,bkhd->bihd", logits.softmax(-1), v).reshape(b, j, w)
-        h = h + gate1[:, None] * self.dropout(self.proj(attended))
+        h = h + gate1 * self.dropout(self.proj(attended))
         y = _modulate(h, shift2, scale2)
-        return h + gate2[:, None] * self.dropout(self.mlp(y))
+        return h + gate2 * self.dropout(self.mlp(y))
 
 
 class AttentionScoreNet(nn.Module):
     def __init__(self, num_joints: int, parents: Sequence[int], width: int = 256, layers: int = 4, heads: int = 4,
-                 dropout: float = 0.0, global_rot: bool = False, time_embed: int = 256):
-        """parents: the parent of every joint among them (-1: the root), for the distances of the bias."""
+                 dropout: float = 0.0, global_rot: bool = False, time_embed: int = 256, clean_token: bool = False):
+        """parents: the parent of every joint among them (-1: the root), for the distances of the bias. clean_token:
+        a learned vector, zero at first, for the tokens of the clean joints."""
         super().__init__()
         if width % heads:
             raise ValueError(f"the width {width} must be a multiple of the heads {heads}.")
@@ -95,6 +100,7 @@ class AttentionScoreNet(nn.Module):
         self.distance_bias = nn.Parameter(torch.zeros(heads, int(dist.max()) + 1))
         self.token_in = nn.Linear(18 if global_rot else 9, width)
         self.joint = nn.Parameter(torch.randn(num_joints, width) * 0.02)
+        self.clean = nn.Parameter(torch.zeros(width)) if clean_token else None
         self.time = nn.Sequential(nn.Linear(time_embed, width), nn.SiLU(), nn.Linear(width, width))
         self.blocks = nn.ModuleList(Block(width, heads, dropout) for _ in range(layers))
         self.ada_out = nn.Linear(width, 2 * width)
@@ -103,15 +109,21 @@ class AttentionScoreNet(nn.Module):
             nn.init.zeros_(layer.weight)
             nn.init.zeros_(layer.bias)
 
-    def forward(self, x: torch.Tensor, g: Optional[torch.Tensor], level: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, g: Optional[torch.Tensor], level: torch.Tensor,
+                clean: Optional[torch.Tensor] = None) -> torch.Tensor:
         """x [B, J, 3, 3] the rotations relative to the parents, g [B, J, 3, 3] relative to the root (global_rot, else
-        None), level [B] the noise level -> [B, 3J]."""
+        None), level [B] the noise level, or [B, J] one per joint, clean [B, J] (bool; with clean_token) the joints
+        without noise -> [B, 3J]."""
         b, j = x.shape[0], self.num_joints
         tokens = x.reshape(b, j, 9)
         if self.global_rot:
             tokens = torch.cat([tokens, g.reshape(b, j, 9)], dim=-1)
         h = self.token_in(tokens) + self.joint.to(x.dtype)
-        c = nn.functional.silu(self.time(timestep_embedding(1000 * level, self.time_embed).to(x.dtype)))
+        if clean is not None:
+            h = h + clean[..., None].to(x.dtype) * self.clean
+        level = level[:, None] if level.dim() == 1 else level  # [B, 1] or [B, J]
+        embedding = timestep_embedding(1000 * level.reshape(-1), self.time_embed).reshape(*level.shape, self.time_embed)
+        c = nn.functional.silu(self.time(embedding.to(x.dtype)))  # [B, 1, W] or [B, J, W]
         bias = self.distance_bias.to(x.dtype)[:, self.dist]  # [H, J, J]
         for block in self.blocks:
             h = block(h, c, bias)

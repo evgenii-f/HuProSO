@@ -55,7 +55,8 @@ are not the transitions of one SDE, so the samplers (the reverse SDE and the ODE
 there is no exact likelihood (has_log_prob is False); the loss, the one-step denoising x_t exp(s_j K_j score) and
 DPoser's optimization (score distillation) are what it is for.
 
-A time per joint (`time_per_joint`; isotropic noise, net="timeres" with net_time_embed="scalar"): the process has
+A time per joint (`time_per_joint`; isotropic noise, net="timeres" with net_time_embed="scalar", or net="attn", whose
+tokens are modulated by their own times): the process has
 one time per joint, the vector t = (t_1 ... t_J). Joint j is noised by its own Brownian motion up to s(t_j), so
 x_t | x_0 is IGSO(3) per joint as before and the target of the loss stays exact; the heat semigroups of the joints
 commute, so p_t depends on the vector t only, not on the order in which the joints were noised. The network gets
@@ -66,7 +67,11 @@ of the noised hidden joints given the visible ones: pose completion by the rever
 (hp.models.inpainting.rsgm_inpaint with clean=True), with no guidance term. With all times equal it is the model
 above (score(x, t) with t [B], the samplers and the likelihood). The loss draws the times of a pose as one of three
 kinds, with the probabilities `time_mix`: all joints at one time; a random part of the joints clean and the others at
-one time; every joint at its own time (loss_time_vectors).
+one time; every joint at its own time (loss_time_vectors). Clean joints drawn one by one almost never leave a whole
+limb hidden; with `time_parts` that share of the second kind hides one or two connected parts of the kinematic tree
+of random place and size instead (connected_parts). With net_level="log_s" or net="attn" the network gets the times
+of the noisy joints not below loss_t_min (the samplers go down to eps): below it, it has only seen clean joints, for
+whose output there is no loss.
 
 A learned noise schedule (`time_schedule` = K > 0, with time_per_joint): the process runs along a path in the times
 of the joints, tau in [0, 1] -> (s_1(tau) ... s_J(tau)), and the path is learned with the score network. log s_j is a
@@ -171,6 +176,33 @@ SMPL_PARENTS = (-1, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 9, 12, 13, 14, 16, 17
 # for each joint of AmassJoints4Learning, the index of its parent among them; -1: the parent is the root (identity)
 _LEARNED = [joint.value for joint in AmassJoints4Learning]
 PARENTS19 = tuple(_LEARNED.index(SMPL_PARENTS[j]) if SMPL_PARENTS[j] in _LEARNED else -1 for j in _LEARNED)
+
+
+def connected_parts(n: int, generator: Optional[torch.Generator] = None, parents: Sequence[int] = PARENTS19):
+    """n random sets of joints (bool [n, J]) made of one or two connected parts of the kinematic tree, half of them
+    each, with 1 ... J - 1 joints in all (uniform; two parts share them equally, and may touch). A part grows from a
+    random joint by a random neighbour at a time. The root, which is not a joint, connects the joints that hang from
+    it: the two legs can be one part."""
+    joints = len(parents)
+    edges = torch.zeros(joints + 1, joints + 1)  # node `joints` is the root
+    for child, parent in enumerate(parents):
+        edges[child, parent if parent >= 0 else joints] = edges[parent if parent >= 0 else joints, child] = 1
+    size = torch.randint(1, joints, (n,), generator=generator)
+    two = torch.rand(n, generator=generator) < 0.5
+    out = torch.zeros(n, joints, dtype=torch.bool)
+    for target in (torch.where(two, size // 2, size), torch.where(two, size, torch.zeros_like(size))):
+        part = torch.zeros(n, joints + 1)
+        part[torch.arange(n), torch.randint(joints, (n,), generator=generator)] = 1
+        part[target == 0] = 0
+        while True:
+            grows = ((out | part[:, :-1].bool()).sum(1) < target) & (target > 0)  # the joints of both parts
+            if not bool(grows.any()):
+                break
+            frontier = ((part @ edges) > 0) & (part == 0)
+            pick = (torch.rand(n, joints + 1, generator=generator) * frontier).argmax(1)
+            part[grows, pick[grows]] = 1
+        out |= part[:, :-1].bool()
+    return out
 
 
 def global_rotations(x: torch.Tensor) -> torch.Tensor:
@@ -350,6 +382,7 @@ class RSGM(PoseModel):
         time_per_joint: bool = False,  # a diffusion time per joint (module doc); the network gets the J times
         time_mix: Sequence[float] = (1.0, 1.0, 1.0),  # of its loss: the weights of the three kinds of times of a pose
         # (all joints at one time, some joints clean, every joint at its own time), normalized to probabilities
+        time_parts: float = 0.0,  # the share of its second kind whose noisy joints are connected parts of the tree
         time_schedule: int = 0,  # K > 0: a learned path in the times of the joints, K bins of tau (module doc)
         schedule_learn: bool = True,  # False: the logits of the schedule stay at zero (the fixed path, a control)
     ):
@@ -371,11 +404,15 @@ class RSGM(PoseModel):
             raise ValueError("net='timeres' embeds the noise level itself; use time_features=0.")
         time_mix = tuple(float(w) for w in time_mix)
         if time_per_joint:
-            if net != "timeres" or net_time_embed != "scalar" or joint_scale is not None or joint_cov is not None:
-                raise ValueError("time_per_joint needs net='timeres' with net_time_embed='scalar' and isotropic noise "
-                                 "(no joint_scale, no joint_cov).")
+            if net not in ("timeres", "attn") or joint_scale is not None or joint_cov is not None or (
+                    net == "timeres" and net_time_embed != "scalar"):
+                raise ValueError("time_per_joint needs net='timeres' with net_time_embed='scalar', or net='attn', and "
+                                 "isotropic noise (no joint_scale, no joint_cov).")
             if len(time_mix) != 3 or min(time_mix) < 0 or sum(time_mix) <= 0:
                 raise ValueError(f"time_mix must be three weights >= 0, not all zero, got {time_mix}.")
+        if not 0 <= time_parts <= 1 or (time_parts and (not time_per_joint or num_joints != len(PARENTS19))):
+            raise ValueError(f"time_parts is a share in [0, 1] and needs time_per_joint and the {len(PARENTS19)} "
+                             f"joints of AmassJoints4Learning, got {time_parts}.")
         if time_schedule and (not time_per_joint or time_schedule < 2 or condition or cond_dim):
             raise ValueError("time_schedule needs time_per_joint, at least 2 bins and no condition.")
         if inputs not in ("local", "local+global", "local+z", "local+wigner", "local+wigner+pairs", "local+pairs",
@@ -404,6 +441,7 @@ class RSGM(PoseModel):
         self.check_sampler()
         self.inputs, self.time_features = inputs, time_features
         self.time_per_joint, self.time_mix = bool(time_per_joint), time_mix
+        self.time_parts, self._parts = float(time_parts), {}  # the sets of connected_parts per device (first loss)
         self.time_schedule = int(time_schedule)
         self.schedule_logits = None
         if time_schedule:
@@ -440,13 +478,17 @@ class RSGM(PoseModel):
         self.net_kind, self.net_level = net, net_level
         # the fitted embedding knows only the levels of training: below loss_t_min (the samplers go down to eps) the network
         # gets the level of loss_t_min, while the scale of the score keeps the true t (section 25.1 of the score report)
-        self.level_t_min = loss_t_min if net_time_embed == "fitted" else 0.0
+        # and so with a time per joint, where the times below it would look like a clean joint (module doc), except for
+        # the first model of that kind (net="timeres" with net_level="t"), which is evaluated as it was
+        own_floor = time_per_joint and (net == "attn" or net_level == "log_s")
+        self.level_t_min = loss_t_min if net_time_embed == "fitted" or own_floor else 0.0
         self.net_tokens = net_tokens
         if net == "mace":
             self.net = GraphScoreNet(num_joints, graph_edges(), net_width, net_blocks, dropout, global_node=net_global)
         elif net == "attn":
             self.net = AttentionScoreNet(num_joints, PARENTS19, net_width, net_blocks, net_heads, dropout,
-                                         global_rot=net_tokens == "local+global", time_embed=net_embed)
+                                         global_rot=net_tokens == "local+global", time_embed=net_embed,
+                                         clean_token=time_per_joint)
         elif net == "timeres":
             self.net = TimeResNet(rotations + (cond_features if cond_dim else 0), 3 * num_joints, net_width, net_blocks,
                                   net_embed, dropout, net_time_in, net_time_embed, net_residual, net_norm,
@@ -626,7 +668,8 @@ class RSGM(PoseModel):
     def loss_time_kinds(self, batch: int, device, generator: Optional[torch.Generator] = None):
         """The kinds of times of `batch` poses of the loss of time_per_joint (loss_time_vectors): the kind [B] (0, 1
         or 2, with the probabilities time_mix), the clean joints (bool [B, J]; of kind 1 only, never all of a pose)
-        and a uniform number per joint [B, J] (float64) for the own times of kind 2."""
+        and a uniform number per joint [B, J] (float64) for the own times of kind 2. time_parts: that share of kind 1
+        takes its noisy joints from a fixed list of 65536 sets of connected_parts."""
         joints = self.num_joints
 
         def rand(*shape):
@@ -638,6 +681,13 @@ class RSGM(PoseModel):
         clean = (rand(batch, joints) < rand(batch, 1)) & (kind == 1)[:, None]
         keep = torch.randint(joints, (batch,), device=device, generator=generator)
         clean[torch.arange(batch, device=device), keep] = False
+        if self.time_parts:
+            if str(device) not in self._parts:  # validation draws on the CPU, training on the device of the model
+                self._parts[str(device)] = connected_parts(65536, torch.Generator().manual_seed(0)).to(device)
+            sets = self._parts[str(device)]
+            parts = (rand(batch) < self.time_parts) & (kind == 1)
+            pick = torch.randint(len(sets), (batch,), device=device, generator=generator)
+            clean = torch.where(parts[:, None], ~sets[pick], clean)
         return kind, clean, own
 
     def loss_time_vectors(self, shared: torch.Tensor, generator: Optional[torch.Generator] = None):
@@ -646,7 +696,8 @@ class RSGM(PoseModel):
         with the probabilities time_mix: (0) all joints at the shared time; (1) each joint clean with a probability
         drawn uniformly on [0, 1] for the pose, the others at the shared time; (2) every joint at its own time
         (loss_times of its own uniform number). One joint drawn at random always keeps its noise, so that a pose has
-        a term in the loss: of the J - 1 others, the number of clean joints of kind 1 is uniform on 0 ... J - 1."""
+        a term in the loss: of the J - 1 others, the number of clean joints of kind 1 is uniform on 0 ... J - 1. With
+        time_parts a share of kind 1 has connected noisy joints instead (loss_time_kinds)."""
         kind, clean, own = self.loss_time_kinds(len(shared), shared.device, generator)
         t = torch.where((kind == 2)[:, None], self.loss_times(own), shared[:, None].expand(-1, self.num_joints))
         return torch.where(clean, torch.zeros_like(t), t), ~clean
@@ -683,16 +734,16 @@ class RSGM(PoseModel):
         elif self.inputs == "local+ace":
             inputs.append((self.ace(x) - self.ace_mean.to(x.dtype)) / self.ace_std.to(x.dtype))
         if self.net_kind in ("timeres", "mace", "attn"):  # the time goes to every layer, as the noise level log(s) / 4
-            if self.net_level == "log_s":  # s(t) >= beta_0 eps ~ 2e-7: fine in float32
-                floor = max(self.level_t_min, self.eps) if self.time_per_joint else self.level_t_min  # clean: t = 0
-                level = torch.log(self.s(t.to(x.dtype).clamp_min(floor))) / 4
-            else:
-                level = t.to(x.dtype)
+            level = t.to(x.dtype)
+            if self.time_per_joint:  # a clean joint stays at 0
+                level = torch.where(t > 0, level.clamp_min(self.level_t_min), level)
+            if self.net_level == "log_s":  # s(t) >= beta_0 eps ~ 2e-7: fine in float32; a clean joint: the level of eps
+                level = torch.log(self.s(level.clamp_min(self.eps if self.time_per_joint else self.level_t_min))) / 4
             if self.net_kind == "mace":
                 return self._unscale(self.net(x, global_rotations(x), level), t, x.dtype)
             if self.net_kind == "attn":
                 g = global_rotations(x) if self.net_tokens == "local+global" else None
-                return self._unscale(self.net(x, g, level), t, x.dtype)
+                return self._unscale(self.net(x, g, level, t == 0 if self.time_per_joint else None), t, x.dtype)
             features = torch.cat(inputs + ([] if f is None else [f]), dim=1)
             return self._unscale(self.net(features, level), t, x.dtype)
         inputs.append(t_col)

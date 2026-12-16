@@ -188,6 +188,15 @@ CONFIGS["fact_RDW_xin"] = CONFIGS["fact_RDW"] + ["model.args.net_input_in=layers
 # network gets the 19 times of the joints where it got the one, trained on poses with all joints at one time, with a
 # random part of the joints clean, or with every joint at its own time (time_mix, a third each).
 CONFIGS["fact_RDW_jt"] = CONFIGS["fact_RDW"] + ["model.args.time_per_joint=true"]
+# The recipe of that training (docs/attention_joint_time_plan.md, step 1): log s(t_j) / 4 instead of t_j, so that a
+# clean joint differs from a slightly noised one (jtl), and half of the poses with clean joints hide one or two
+# connected parts of the body (jtl_tree). All checkpoints are kept: the one used is chosen by the likelihood bound.
+JOINT_TIME = {"jt": ["model.args.time_per_joint=true"]}
+JOINT_TIME["jtl"] = JOINT_TIME["jt"] + ["model.args.net_level=log_s"]
+JOINT_TIME["jtl_tree"] = JOINT_TIME["jtl"] + ["model.args.time_parts=0.5"]
+KEEP_ALL = ["train.checkpoint_every=5000", "train.keep_last=0", "train.keep_best=0"]
+for recipe in ("jtl", "jtl_tree"):
+    CONFIGS[f"fact_RDW_{recipe}"] = CONFIGS["fact_RDW"] + JOINT_TIME[recipe] + KEEP_ALL
 # A learned noise schedule (RSGM's time_schedule): the path in the times of the joints (32 bins per joint) is trained
 # with the network by the likelihood bound along it; half of the poses with a random part of the joints clean.
 # _fixed: the same loss with the path kept where it starts (all joints together, log-uniform in s): the control.
@@ -276,6 +285,9 @@ CONFIGS["attn_lr00003"] = ATTN + ["train.lr=3e-4"]
 CONFIGS["attn_lr0001"] = ATTN + ["train.lr=1e-3"]
 CONFIGS["attn_lr0002"] = ATTN + ["train.lr=2e-3"]
 CONFIGS["attn_G"] = ATTN + ["model.args.net_tokens=local+global"]
+# The same network with a time per joint (docs/attention_joint_time_plan.md, step 2): one of the three recipes is run
+for recipe, options in JOINT_TIME.items():
+    CONFIGS[f"attn_{recipe}"] = CONFIGS["attn_lr0001"] + options + KEEP_ALL
 # fact_RDW one step further along width, the strongest factor of the factorial for inpainting
 CONFIGS["fact_RDW_w2048"] = CONFIGS["fact_RDW"] + ["model.args.net_width=2048"]
 # The data-weighting study (explore/evaluation/data_weighting/rarity.py): the network of fact_RDW of the factorial

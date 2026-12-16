@@ -136,3 +136,73 @@ def test_the_step_schedule_warms_up():
         lrs.append(trainer.scheduler.get_last_lr()[0])
     assert lrs[0] == pytest.approx(1e-4) and lrs[9] == pytest.approx(1e-3) and lrs[50] == pytest.approx(1e-3)
     assert lrs[75] == pytest.approx(5e-4)  # the step of StepLR at 0.7 of max_iterations
+
+
+# ---- a time per joint (time_per_joint with net="attn") ----
+
+
+def test_equal_levels_per_joint_are_one_level():
+    torch.manual_seed(0)
+    net = AttentionScoreNet(J19, PARENTS19, width=32, layers=2, heads=4, time_embed=16, clean_token=True)
+    net = randomize(net.double()).eval()
+    x, level = poses19(3), torch.tensor([0.01, 0.1, 0.7], dtype=torch.float64)
+    per_joint = level[:, None].expand(-1, J19)
+    assert torch.allclose(net(x, None, level), net(x, None, per_joint), atol=1e-12)
+    assert torch.equal(net(x, None, per_joint, torch.zeros(3, J19, dtype=torch.bool)), net(x, None, per_joint))
+    one, per = small().eval(), small(time_per_joint=True).eval()  # the only new weight is the vector of a clean joint
+    assert per.num_parameters() - one.num_parameters() == 32
+    randomize(one)
+    per.load_state_dict({**one.state_dict(), "net.clean": torch.ones(32)})
+    t = torch.tensor([0.01, 0.1, 0.7], dtype=torch.float64)
+    assert torch.allclose(per.score(x, t), one.score(x, t), atol=1e-10)
+
+
+@pytest.mark.parametrize("level", ["t", "log_s"])
+def test_a_clean_joint_is_an_input_without_a_score(level):
+    model = randomize(small(time_per_joint=True, net_level=level)).eval()
+    x, t = poses19(3), torch.full((3, J19), 0.2, dtype=torch.float64)
+    t[:, :7] = 0.0
+    score = model.score(x, t)
+    assert torch.equal(score[:, :7], torch.zeros_like(score[:, :7])) and torch.isfinite(score).all()
+    moved = x.clone()
+    moved[:, 0] = poses19(3, seed=5)[:, 0]
+    assert (model.score(moved, t)[:, 7:] - score[:, 7:]).abs().max() > 1e-6
+    later = t.clone()
+    later[:, 7] = 0.9
+    assert (model.score(x, later)[:, 8:] - score[:, 8:]).abs().max() > 1e-6  # the time of another joint is seen
+    # below loss_t_min a noisy joint keeps the level of loss_t_min (a clean one does not), only the scale follows t
+    low, floor = torch.where(t > 0, 5e-4, t), torch.where(t > 0, model.loss_t_min, t)
+    ratio = (model.std(torch.tensor(model.loss_t_min).double()) / model.std(torch.tensor(5e-4).double()))
+    assert torch.allclose(model.score(x, low), model.score(x, floor) * ratio, rtol=1e-8)
+
+
+@pytest.mark.parametrize("options", [{}, {"net_level": "log_s", "time_parts": 0.5}])
+def test_the_attention_with_a_time_per_joint_trains_and_has_a_likelihood(options, tmp_path):
+    from hp.models.io import load_model, save_model
+
+    model = randomize(small(time_per_joint=True, **options)).eval()
+    x, t = poses19(2, seed=1), torch.rand(2, dtype=torch.float64)
+    with torch.no_grad():
+        _, divergence = model.velocity_and_divergence(x, t)
+        numeric = torch.zeros(2, dtype=torch.float64)
+        for joint in range(J19):
+            for i in range(3):
+                d = torch.zeros(2, J19, 3, dtype=torch.float64)
+                d[:, joint, i] = 1e-5
+                numeric += (model.velocity(exp_frame(x, d), t) - model.velocity(exp_frame(x, -d), t))[:, joint, i] / 2e-5
+    assert torch.allclose(divergence, numeric, atol=1e-6)
+    model = small(time_per_joint=True, dropout=0.1, **options).float().train()
+    around = 0.2 * torch.randn(64, J19, 3, generator=torch.Generator().manual_seed(1))
+    poses = exp_frame(poses19(1, dtype=torch.float32).expand(64, -1, -1, -1), around)  # one pose and its neighbours
+    before = float(model.eval().loss(poses).detach())  # eval mode: the same noise before and after
+    optimizer = torch.optim.Adam(model.train().parameters(), lr=3e-3)
+    for _ in range(120):
+        loss = model.loss(poses)
+        optimizer.zero_grad(); loss.backward(); optimizer.step()
+    assert all(torch.isfinite(p.grad).all() for p in model.parameters()) and model.net.clean.abs().max() > 0
+    assert float(model.eval().loss(poses).detach()) < 0.7 * before
+    save_model(model, tmp_path)
+    loaded, t = load_model(tmp_path), torch.rand(2, J19)
+    t[:, ::3] = 0.0
+    assert loaded.time_parts == options.get("time_parts", 0.0)
+    assert torch.allclose(loaded.score(poses[:2], t), model.score(poses[:2], t))
