@@ -1,0 +1,67 @@
+regularization_net: 16 complete of 16 planned, 0 other (none)
+
+by J (validation; %, mm, cm, deg, mm); leaders {'mean': 85.149, 'best': 51.661, 'w': 14.389, 'den100': 31.73}
+rank trial  params                                                     J       G   mean /  best   APD    ES      W  den100   min
+   1     5  dropout 0.0676, weight_decay 2.49e-05                  -1.96   +0.64   84.27 / 49.33  5.43 44.87  14.48  30.84  17.3
+   2     0  dropout 0.1, weight_decay 1e-05                        -1.90   +0.88   84.22 / 49.34  5.47 44.66  14.52  30.85  17.8
+   3    11  dropout 0.0726, weight_decay 1.29e-05                  -1.63   +0.90   84.36 / 49.71  5.44 44.88  14.52  30.90  17.3
+   4     4  dropout 0.0792, weight_decay 0.0254                    -1.22   +1.08   84.67 / 50.35  5.36 45.57  14.55  30.84  17.4
+   5    14  dropout 0.0698, weight_decay 0.000109                  -1.14   +0.85   85.37 / 50.25  5.45 45.65  14.51  30.82  17.3
+   6    12  dropout 0.146, weight_decay 1.05e-05                   -1.14   +1.44   85.24 / 49.94  5.46 45.59  14.60  30.88  17.3
+   7    13  dropout 0.00224, weight_decay 8.39e-05                 -0.50   +0.72   85.77 / 51.82  5.30 46.81  14.38  30.81  17.2
+   8     7  dropout 0.0133, weight_decay 0.00145                   -0.37   +1.52   86.46 / 51.44  5.56 46.14  14.44  30.81  17.2
+   9     9  dropout 0.146, weight_decay 0.153                      -0.09   +2.04   85.54 / 51.55  5.15 47.32  14.69  30.90  17.2
+  10     8  dropout 0.163, weight_decay 0.000351                   +0.35   +2.26   86.87 / 51.49  5.41 47.23  14.72  30.93  17.3
+  11     3  dropout 0.199, weight_decay 0.000101                   +0.66   +3.09   86.57 / 51.85  5.29 47.54  14.84  30.96  17.2
+  12     2  dropout 0.253, weight_decay 0.0225                     +2.66   +5.43   88.46 / 53.50  5.29 49.12  15.19  31.07  17.3
+  13     1  dropout 0.309, weight_decay 1.24e-05                   +4.88   +8.15   91.72 / 54.71  5.61 50.39  15.61  31.17  17.2
+  14    15  dropout 0.319, weight_decay 0.000148                   +5.22   +8.67   91.25 / 55.37  5.47 50.63  15.69  31.21  17.2
+  15     6  dropout 0.351, weight_decay 0.25                       +6.69  +11.61   93.15 / 58.02  5.29 53.22  15.56  31.21  17.3
+  16    10  dropout 0.379, weight_decay 0.00302                    +7.61  +10.85   94.88 / 57.58  5.68 52.75  15.96  31.23  17.3
+
+gaps to the leaders (%), mean, best, w, den100
+  trial   0: mean  -1.10  best  -4.59  w  +0.88  den100  -2.80
+  trial   5: mean  -1.03  best  -4.62  w  +0.64  den100  -2.83
+  trial  11: mean  -0.93  best  -3.84  w  +0.90  den100  -2.66
+
+rule 1: the lowest J is trial 5 (-1.96%); trial 0 has -1.90%
+  a candidate: next --seed-check (its settings and trial 0's with seed 11)
+gate before adoption and the test: no seed-11 check of trials 5 and 0 yet (--seed-check); the current model stays
+rule 2, the test rows (once each, when the study is complete and the gate passed): trials [5, 0, 11, 7, 9]
+
+regularization_cascade: 20 complete of 20 planned, 0 other (none)
+
+by J (validation; %, mm, cm, deg, mm); leaders {'mean': 85.149, 'best': 51.661, 'w': 14.389, 'den100': 31.73}
+rank trial  params                                                     J       G   mean /  best   APD    ES      W  den100   min
+   1    18  dropout_e1 0.23, dropout_e23 0.197, steps 8.59e+03     -4.57   +1.13   81.24 / 45.85  5.64 41.26  14.55  30.86  17.8
+   2    17  dropout_e1 0.268, dropout_e23 0.212, steps 8.56e+03    -4.56   +1.18   81.35 / 45.78  5.66 41.25  14.56  30.87  17.9
+   3    12  dropout_e1 0.22, dropout_e23 0.133, steps 5.64e+03     -4.55   +0.94   81.36 / 45.99  5.63 41.46  14.53  30.80  17.0
+   4    14  dropout_e1 0.29, dropout_e23 0.1, steps 5.09e+03       -4.51   +0.83   81.59 / 46.07  5.70 41.31  14.51  30.74  16.8
+   5    15  dropout_e1 0.194, dropout_e23 0.103, steps 7.09e+03    -4.45   +0.84   81.45 / 46.18  5.64 41.48  14.51  30.80  17.3
+   6    19  dropout_e1 0.286, dropout_e23 0.223, steps 7.56e+03    -4.45   +1.23   81.57 / 45.88  5.68 41.35  14.57  30.84  17.7
+   7    13  dropout_e1 0.214, dropout_e23 0.154, steps 4.65e+03    -4.43   +1.03   81.48 / 46.14  5.63 41.54  14.54  30.78  16.7
+   8    11  dropout_e1 0.207, dropout_e23 0.125, steps 4.58e+03    -4.42   +0.92   81.48 / 46.18  5.63 41.56  14.52  30.80  16.7
+   9    16  dropout_e1 0.289, dropout_e23 0.075, steps 4.13e+03    -4.41   +0.75   81.68 / 46.24  5.70 41.35  14.50  30.75  16.8
+  10     7  dropout_e1 0.275, dropout_e23 0.214, steps 4.79e+03    -4.38   +1.21   81.66 / 45.96  5.66 41.56  14.56  30.84  16.5
+  11     2  dropout_e1 0.225, dropout_e23 0.15, steps 2.87e+03     -4.28   +1.03   81.68 / 46.27  5.66 41.58  14.54  30.80  16.2
+  12     6  dropout_e1 0.184, dropout_e23 0.217, steps 3.2e+03     -4.11   +1.24   81.82 / 46.32  5.61 41.92  14.57  30.85  16.4
+  13     0  dropout_e1 0.1, dropout_e23 0.1, steps 1e+04           -4.01   +0.83   81.96 / 46.72  5.63 41.90  14.51  30.79  18.6
+  14     3  dropout_e1 0.0594, dropout_e23 0.228, steps 2.62e+03   -3.76   +1.29   82.21 / 46.73  5.61 42.27  14.58  30.85  15.9
+  15     8  dropout_e1 0.276, dropout_e23 0.296, steps 5.31e+03    -3.75   +1.47   82.31 / 46.55  5.65 42.12  14.60  30.90  16.9
+  16     4  dropout_e1 0.0265, dropout_e23 0.206, steps 9.28e+03   -3.40   +1.16   82.50 / 47.35  5.61 42.49  14.56  30.83  17.8
+  17    10  dropout_e1 0.272, dropout_e23 0.293, steps 2.27e+03    -3.20   +1.57   83.12 / 47.09  5.70 42.57  14.62  30.89  16.1
+  18     1  dropout_e1 0.231, dropout_e23 0.00623, steps 5.54e+03   -3.03   +0.43   83.87 / 47.66  5.78 42.87  14.45  30.80  16.8
+  19     9  dropout_e1 0.0769, dropout_e23 0.0287, steps 4.19e+03   -2.84   +0.55   83.71 / 48.17  5.70 43.14  14.47  30.73  16.6
+  20     5  dropout_e1 0.00118, dropout_e23 0.154, steps 7.4e+03   -2.34   +1.01   83.75 / 48.75  5.59 43.61  14.54  30.81  17.3
+
+gaps to the leaders (%), mean, best, w, den100
+  trial   0: mean  -3.82  best -10.05  w  +0.83  den100  -3.00
+  trial  18: mean  -4.69  best -11.93  w  +1.13  den100  -2.78
+  trial  17: mean  -4.56  best -12.09  w  +1.18  den100  -2.76
+  trial  12: mean  -4.55  best -11.62  w  +0.94  den100  -2.97
+
+rule 1: the lowest J is trial 18 (-4.57%); trial 0 has -4.01%
+  seed 11: J of trial 18 minus trial 0's -0.66 (seed 10: -0.56): the sign holds
+gate before adoption and the test: completion gain of trial 18 over trial 0 +0.79 / +0.89 mm at seeds 10 / 11, gate 1.0 mm: not passed, no test; the current model stays
+rule 2, the test rows (once each, when the study is complete and the gate passed): trials [18, 17, 12, 11, 16]
+
