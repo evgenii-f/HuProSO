@@ -228,3 +228,77 @@ def test_annealed_fit_follows_the_keypoints():
         assert loss(data_step, 0.1) < 0.5 * loss(data_step, 1e3)  # 1e3: the keypoints barely count
     with pytest.raises(ValueError):
         loss("sds", 0.1)
+
+
+def test_systematic_resampling_follows_the_weights():
+    from hp.hmr.anneal import systematic
+
+    torch.manual_seed(0)
+    weight = torch.tensor([[0.5, 0.0], [0.25, 1.0], [0.25, 0.0], [0.0, 0.0]], dtype=torch.float64)
+    picked = systematic(weight.log(), 8)
+    assert picked.shape == (8, 2)
+    assert torch.equal(torch.bincount(picked[:, 0], minlength=4), torch.tensor([4, 2, 2, 0]))
+    assert (picked[:, 1] == 1).all()
+
+
+def _toy_anneal(**options):
+    """anneal on a toy body of 2 images (25 points, each turned by one joint), `rows` particles each."""
+    from hp.hmr.anneal import AnnealSettings, anneal
+    from hp.models.rsgm import RSGM
+
+    rows, images = options.pop("rows"), 2
+    torch.manual_seed(0)
+    model = RSGM(19, hidden=(32, 32)).eval()
+
+    def body(root, pose, betas):
+        return torch.cat([pose[..., 0], pose[:, :4, :, 1]], 1) * 0.5 @ root.transpose(-1, -2)
+
+    tau = torch.tensor([[0.0, 0.0, 5.0]]).expand(images, 3)
+    focal, center = torch.full((images,), 1000.0), torch.full((images, 2), 500.0)
+    truth = roma.rotvec_to_rotmat(0.5 * torch.randn(images, 21, 3))
+    pixels = project(body(torch.eye(3).expand(images, 3, 3), truth, None) + tau[:, None], focal, center)
+    keypoints = torch.cat([pixels, torch.ones(images, 25, 1)], -1)
+    start = (keypoints, torch.zeros(images, 3), torch.zeros(images, 63), torch.zeros(images, 10), tau, focal, center)
+    torch.manual_seed(1)
+    trace = []
+    out = anneal(model, body, *(a.repeat(rows, *[1] * (a.dim() - 1)) for a in start),
+                 AnnealSettings(steps=12, gn_iters=1, data_step="isotropic", **options), trace)
+    return out, trace
+
+
+def test_anneal_resamples_the_explorers_of_an_image():
+    out, trace = _toy_anneal(rows=8, particles=2, explore_particles=8, smc=True)
+    assert out["body_pose"].shape == (4, 63) and torch.isfinite(out["score"]).all()  # 2 particles x 2 images
+    explored = [step for step in trace if not step["refine"]]
+    assert explored and all(step["pose"].shape[0] == 16 for step in explored)
+    assert all(step["pose"].shape[0] == 4 for step in trace if step["refine"])
+    assert explored[-1]["ancestors"].shape == (2, 2)
+    assert all(((step["ess"] >= 1 - 1e-9) & (step["ess"] <= 8 + 1e-9)).all() for step in explored)
+    # each image keeps its own keypoints: the loss of the result is that of a good fit for both
+    plain, _ = _toy_anneal(rows=2)
+    assert (out["loss"].reshape(2, 2).mean(0) < 5 * plain["loss"].reshape(2, 2).mean(0) + 1.0).all()
+
+
+def test_anneal_repeats_only_the_exploring_steps():
+    from hp.hmr import anneal as module
+
+    calls, original = [], module._igso3_noise
+    module._igso3_noise = lambda model, s, shape: calls.append(s) or original(model, s, shape)
+    try:
+        _, trace = _toy_anneal(rows=1)
+        once = len(calls)
+        calls.clear()
+        _, again = _toy_anneal(rows=1, explore_repeats=3)
+    finally:
+        module._igso3_noise = original
+    exploring = sum(not step["refine"] for step in trace)
+    assert once == exploring and len(calls) == 3 * exploring and len(again) == len(trace) == 12
+
+
+def test_anneal_refuses_settings_that_do_nothing():
+    with pytest.raises(ValueError):
+        _toy_anneal(rows=8, particles=2, explore_particles=8)  # no smc: the particles do not interact
+    with pytest.raises(ValueError):
+        _toy_anneal(rows=8, particles=2, explore_particles=8, smc=True, start_at=0.3)  # no exploring step
+    with pytest.raises(ValueError):
+        _toy_anneal(rows=1, explore_repeats=0)

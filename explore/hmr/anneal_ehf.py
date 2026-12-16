@@ -1,0 +1,194 @@
+"""The search phase of the annealed posterior fitting (hp.hmr.anneal) on EHF: five fixed settings, three seeds, the
+setting chosen by cross-fitting. An exception to "validation chooses, the test reports", for mesh recovery only and
+agreed with the user on 2026-12-16: neither validation set orders the rows as EHF does, so the settings are compared
+on EHF itself and the report must say so.
+
+    PYTHONPATH=src python explore/hmr/anneal_ehf.py run --setting base --seed 0 --device cuda:0 --out ~/data/experiments/hmr/anneal_ehf
+    sh explore/hmr/anneal_ehf.sh ~/data/experiments/hmr/anneal_ehf          # all 15 runs, existing files skipped
+    PYTHONPATH=src python explore/hmr/anneal_ehf.py table ~/data/experiments/hmr/anneal_ehf
+
+Settings (fact_RDW s10, AnnealSettings defaults otherwise; no other is tried):
+    base         8 particles
+    k32          32 particles to the end, no selection: more samples alone
+    smc          32 exploring particles, weighted and resampled, 8 refine
+    repeats      8 particles, every exploring step 3 times
+    smc_repeats  both
+
+Fixed before the first run:
+    the answer of a setting is the Karcher mean of its particles on SO(3)^J (root, joints; the mean shape);
+    the halves are the images 01-50 and 51-100;
+    on each half the setting with the lowest PA-MPJPE (mean over images and seeds) is chosen, and its error is read on
+    the other half; the mean over all 100 images is the number of the anneal.
+EHF shows one person, so the halves do not test the transfer to other people.
+
+run writes <out>/<setting>_s<seed>.pt (per particle the fits, metrics, S; the metrics of the Karcher mean) and refuses
+to overwrite. --valid <file> (with --limit n) runs on a validation set instead: for timing.
+"""
+import argparse
+import dataclasses
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import roma
+import torch
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(ROOT / "src"), str(ROOT / "scripts"), str(ROOT / "explore" / "hmr")]
+
+from anneal_estimators import karcher  # noqa: E402
+from evaluate_hmr import BEND_POSE, IMAGES, KEYPOINTS, MEAN_PARAMS  # noqa: E402
+from hp.hmr.anneal import AnnealFitter, AnnealSettings  # noqa: E402
+from hp.hmr.body import SMPLX  # noqa: E402
+from hp.hmr.ehf import EHF, EHF_ROTATION, initial, load_ehf, load_valid, score  # noqa: E402
+from hp.hmr.fit import FitSettings  # noqa: E402
+from hp.hmr.results import load_row  # noqa: E402
+from hp.models.io import load_model  # noqa: E402
+
+MODEL = "~/data/experiments/factorial/rsgm_posedflow_fact_RDW_s10/run_0001"
+SMC = dict(particles=8, explore_particles=32, smc=True)
+SETTINGS = {"base": (8, {}), "k32": (32, {}), "smc": (8, SMC), "repeats": (8, dict(explore_repeats=3)),
+            "smc_repeats": (8, dict(**SMC, explore_repeats=3))}  # name: (particles that come back, AnnealSettings)
+SEEDS = (0, 1, 2)
+STORED = "~/data/experiments/hmr"
+REFERENCES = {"fact_RDW SDS": "rsgm_rdw_s10", "fact_RDW D-Flow": "rsgm_rdw_s10_dflow", "PoseD-Flow": "posedflow"}
+FIT = ("root", "body_pose", "betas")
+
+
+def take(data: EHF, rows: list) -> EHF:
+    cut = lambda v: None if v is None else v[rows]
+    return EHF([data.names[i] for i in rows], data.keypoints[rows], data.height[rows], data.width[rows],
+               cut(data.vertices), cut(data.joints), cut(data.boxes))
+
+
+def mean_fit(fits: dict) -> dict:
+    """The Karcher mean of K fits per image: root [K, N, 3], body_pose [K, N, 63], betas [K, N, 10] -> [N, ...]."""
+    k, n = fits["body_pose"].shape[:2]
+    turn = lambda v, joints: roma.rotmat_to_rotvec(karcher(roma.rotvec_to_rotmat(
+        v.reshape(k, n, joints, 3).double()))).reshape(n, 3 * joints).float()
+    return dict(root=turn(fits["root"], 1), body_pose=turn(fits["body_pose"], 21), betas=fits["betas"].mean(0))
+
+
+def run(args):
+    out = Path(args.out).expanduser() / f"{args.setting}_s{args.seed}.pt"
+    if out.exists():
+        raise SystemExit(f"exists: {out}")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    data = load_valid(args.valid) if args.valid else load_ehf(KEYPOINTS, IMAGES)
+    data = data.take(args.limit) if args.limit else data
+    rotation = [0.0, 0.0, 0.0] if args.valid else EHF_ROTATION
+    k, options = SETTINGS[args.setting]
+    settings = AnnealSettings(**options)
+    n, explorers = len(data), settings.explore_particles or k
+    body = SMPLX(device=args.device)
+    path = Path(MODEL).expanduser()
+    weights = "weights_ema" if (path / "weights_ema.pt").is_file() else "weights"
+    model = load_model(path, device=args.device, weights=weights)
+    fitter = AnnealFitter(body, FitSettings(camera_lr=0.1), model, settings)
+    print(args.setting, settings, f"{n} images, {k} particles, seed {args.seed}", flush=True)
+    torch.manual_seed(args.seed)
+    size = max(1, args.rows // explorers)  # images per batch
+    tic, parts, metrics = time.time(), [], []
+    for lo in range(0, n, size):
+        images = list(range(lo, min(lo + size, n)))
+        rows = take(data, images * k)  # particle-major
+        start = initial(rows, body, "theirs", MEAN_PARAMS, None if data.boxes is not None else BEND_POSE)
+        fitted = fitter.fit(rows.keypoints.to(args.device), *(start[key] for key in (
+            "root", "body_pose", "betas", "transl", "focal", "center")))
+        shape = lambda v: v.detach().cpu().reshape(k, len(images), *v.shape[1:])
+        parts.append({key: shape(v) for key, v in fitted.items()})
+        metrics.append({key: shape(v) for key, v in score(body, fitted, rows, rotation).items()})
+    minutes = (time.time() - tic) / 60
+    join = lambda found: {key: torch.cat([p[key] for p in found], 1) for key in found[0]}
+    fits, particles = join(parts), join(metrics)
+    mean = score(body, mean_fit(fits), data, rotation)
+    torch.save({"setting": args.setting, "settings": dataclasses.asdict(settings), "seed": args.seed, "model": MODEL,
+                "weights": weights, "names": data.names, "minutes": minutes, "fits": fits, "particles": particles,
+                "karcher": mean}, out)
+    print(f"{minutes:.1f} min | PA-MPJPE (mm): one particle {particles['pa_mpjpe'].mean():.2f}, Karcher mean "
+          f"{mean['pa_mpjpe'].mean():.2f}\nwritten {out}", flush=True)
+
+
+def cross_fit(errors: dict, halves: list) -> tuple:
+    """errors {setting: [S, N]}; halves: two index lists. The setting chosen on each half, and the errors [S, N] of
+    every image under the setting chosen on the half it is not in."""
+    chosen, out = [], np.full(next(iter(errors.values())).shape, np.nan)
+    for own, other in (halves, halves[::-1]):
+        best = min(errors, key=lambda name: errors[name][:, own].mean())
+        chosen.append(best)
+        out[:, other] = errors[best][:, other]
+    return chosen, out
+
+
+def interval(difference: np.ndarray) -> str:
+    """The mean of [N] paired differences and its 95% bootstrap interval over the images."""
+    draws = np.random.default_rng(0).integers(0, len(difference), (10000, len(difference)))
+    low, high = np.percentile(difference[draws].mean(1), [2.5, 97.5])
+    return f"{difference.mean():+.2f} [{low:+.2f}, {high:+.2f}]"
+
+
+def table(args):
+    folder, data = Path(args.folder).expanduser(), load_ehf(KEYPOINTS, IMAGES)
+    body = SMPLX(device="cpu")
+    number = np.array([int(name) for name in data.names])  # the names sort as strings
+    halves = [list(np.flatnonzero(number <= 50)), list(np.flatnonzero(number > 50))]
+    runs = {name: [torch.load(folder / f"{name}_s{seed}.pt", map_location="cpu", weights_only=True)
+                   for seed in SEEDS] for name in SETTINGS}
+    assert all(r["names"] == data.names for found in runs.values() for r in found), "other images"
+    stack = lambda found, part, key: np.stack([r[part][key].double().numpy() for r in found])
+    head = f"{'':24s} {'one fit':>8s} {'Karcher':>8s} {'PA-MPVPE':>9s} {'PCK@50':>7s} {'MPJPE':>7s} {'std':>5s} " \
+           f"{'01-50':>7s} {'51-100':>7s} {'min':>6s}"
+    print("EHF, 100 images, seeds 0-2; PA-MPJPE (mm) unless named; the columns after `one fit` are of the Karcher mean"
+          f"\n{head}")
+
+    def line(name, one, means, minutes):
+        e = means["pa_mpjpe"]
+        spread = e.mean(1).std(ddof=1) if len(e) > 1 else float("nan")
+        print(f"{name:24s} {one:8.2f} {e.mean():8.2f} {means['pa_mpvpe'].mean():9.2f} {means['pck50'].mean():7.2f} "
+              f"{means['mpjpe'].mean():7.2f} {spread:5.2f} {e[:, halves[0]].mean():7.2f} {e[:, halves[1]].mean():7.2f} "
+              f"{minutes:6.1f}")
+
+    errors = {}
+    for name, found in runs.items():
+        means = {key: stack(found, "karcher", key) for key in ("pa_mpjpe", "pa_mpvpe", "pck50", "mpjpe")}
+        errors[name] = means["pa_mpjpe"]
+        line(name, stack(found, "particles", "pa_mpjpe").mean(), means, np.mean([r["minutes"] for r in found]))
+    references = {}
+    for label, name in REFERENCES.items():  # three starts: one fit, and the Karcher mean of the three
+        row = load_row(STORED, [name])
+        assert row.images == data.names and row.seeds == list(SEEDS), label
+        means = score(body, mean_fit({key: row.fits[key] for key in FIT}), data)
+        references[label] = row.metrics["pa_mpjpe"].mean(0), means["pa_mpjpe"].numpy()
+        line(f"{label}, 3 starts", row.metrics["pa_mpjpe"].mean(),
+             {key: v.double().numpy()[None] for key, v in means.items()}, float("nan"))
+    chosen, crossed = cross_fit(errors, halves)
+    print(f"\ncross-fitted anneal: {crossed.mean():.2f} mm, std over seeds {crossed.mean(1).std(ddof=1):.2f} (chosen on "
+          f"01-50: {chosen[0]}, on 51-100: {chosen[1]})")
+    print("paired differences over the images (mm, mean [95% interval]), cross-fitted anneal minus")
+    for label, (one, mean) in references.items():
+        print(f"  {label:18s} one start {interval(crossed.mean(0) - one)}   Karcher mean of 3 starts "
+              f"{interval(crossed.mean(0) - mean)}")
+    print("and each setting minus base")
+    for name in list(errors)[1:]:
+        print(f"  {name:18s} {interval((errors[name] - errors['base']).mean(0))}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    commands = parser.add_subparsers(dest="command", required=True)
+    p = commands.add_parser("run")
+    p.add_argument("--setting", choices=list(SETTINGS), required=True)
+    p.add_argument("--seed", type=int, required=True)
+    p.add_argument("--device", default="cpu")
+    p.add_argument("--rows", type=int, default=800, help="exploring particles per batch")
+    p.add_argument("--valid", help="a validation set instead of EHF (timing)")
+    p.add_argument("--limit", type=int, help="first n images (timing)")
+    p.add_argument("--out", required=True)
+    commands.add_parser("table").add_argument("folder")
+    args = parser.parse_args()
+    run(args) if args.command == "run" else table(args)
+
+
+if __name__ == "__main__":
+    main()
