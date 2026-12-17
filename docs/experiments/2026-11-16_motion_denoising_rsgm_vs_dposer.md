@@ -18,6 +18,12 @@ using the prior works for it: their D-Flow or DPoser's optimization (score disti
   narrow a filter at 100 mm. With the filter that validation picks for each prior, the validation lead of RSGM there
   falls from 1.14 to 0.38 mm of MPJPE [0.25, 0.52]; the test was not run again. Robust and adaptive filters bring
   nothing beyond the width of the Gaussian, except 0.09 mm for DPoser at 100 mm. See "Other filters over the frames".
+- **2026-12-17 (validation): the prior matters a lot, the choice between two good priors little so far.** Removing the
+  prior term from RSGM's tuned settings costs 3.8 / 12.1 mm of MPJPE at 40 / 100 mm (an upper bound: the weights were
+  tuned with it). Of four ideas on top, averaging similar frames passed its rule, −0.70 mm at 100 mm; twice the steps,
+  the noise experts and smoother heads and wrists gave little. With a filter of its own PoseD-Flow comes close at 40 mm
+  (RSGM −0.90 [−2.25, +0.15] mm) and stays 3.2 mm behind at 100 mm. The test of these rows is fixed and not run yet.
+  See the section "2026-12-17".
 - **Tuned alike, RSGM matches DPoser in MPJPE with half the steps, and beats it at the same steps.** DPoser was
   tuned afterwards by the same procedure as RSGM (section "2026-11-20: DPoser tuned the same way") and chose about
   twice RSGM's steps (399 against 201 at 40 mm, 801 against 399 at 100 mm). Against it, "ours" (RSGM 1536x6 c10 with
@@ -571,6 +577,86 @@ so it needs a new run of both rows, and its result would not change what we do n
   higher than s10's on HumanEva poses and lower only on MoSh / SFU (measured by the noise-expert line, not in a file
   of this report). No gain for denoising; it was not tried with the tuned weights.
 
+## 2026-12-17: What the prior is worth, and four ideas on top of the tuned weights (validation)
+
+The tuned weights of 2026-12-06 leave RSGM level with DPoser or slightly ahead. How much of the result is the prior at
+all, and does a change on our side move it? Everything here is **validation** (200 chunks unless stated), on the best
+trials of the weight studies; the differences are paired per chunk, with the 95% bootstrap interval. The rules were
+written in the scripts before the runs.
+
+### The prior and the number of steps (`prior_share.py`, workstation2)
+
+| row (filter sigma 2; DPoser its chosen filter) | 40 mm | 100 mm |
+|---|---|---|
+| RSGM, tuned weights | 15.49 / 31.19 | 27.67 / 48.17 |
+| the same without the prior term | 19.27 / 48.37 | 39.75 / 88.20 |
+| RSGM at DPoser's number of steps (about twice) | 15.51 / 31.16 | 27.70 / 48.47 |
+| DPoser, tuned weights | 15.71 / 33.27 | 28.05 / 50.21 |
+
+- **Without the prior** MPJPE rises by 3.77 [3.35, 4.31] and 12.08 [11.67, 12.50] mm, MPVPE by 17.18 [16.23, 18.15]
+  and 40.03 [38.89, 41.17] mm. The steps, the other weights and the filter are the ones tuned with the prior, so this
+  is what removing the term costs, rather an upper bound of what the prior is worth: without it, a stronger temporal
+  term would probably do better. A row for a paper would need its own small study.
+- **Twice the steps bring RSGM nothing** at these weights: MPJPE +0.02 [−0.00, +0.04] and +0.03 [−0.01, +0.08] mm,
+  MPVPE −0.03 [−0.14, +0.09] and +0.30 [+0.20, +0.41] mm. DPoser's larger budget is no hidden advantage here.
+
+### The four ideas, change against RSGM with its filter
+
+| change | MPJPE 40 mm | MPJPE 100 mm | MPVPE 40 mm | MPVPE 100 mm |
+|---|---|---|---|---|
+| twice the steps | +0.02 | +0.03 | −0.03 | +0.30 |
+| noise experts kx123 for s10 (`expert_tuned.py`, Mac) | −0.02 [−0.04, −0.00] | −0.03 [−0.06, +0.01] | −0.20 [−0.32, −0.08] | −0.20 [−0.32, −0.07] |
+| wider average of head and wrists (best width) | 0 | 0 | −0.23 [−0.29, −0.18] | −0.39 [−0.52, −0.26] |
+| **average of similar frames** (best k) | −0.28 [−0.36, −0.22] | **−0.70 [−0.85, −0.55]** | −0.23 [−0.30, −0.15] | −0.37 [−0.53, −0.21] |
+
+- **Average of similar frames** (`filter_probes.py`): every frame is averaged with its k most similar frames of the
+  same chunk that are more than 6 frames away, weighted by the distance of the joints, and then filtered. This passes
+  the rule (more than 0.3 mm MPJPE or 0.5 mm MPVPE for RSGM) at 100 mm and is just below it at 40 mm. It helps DPoser
+  too, −0.31 and −0.46 mm, so RSGM's lead at 100 mm goes from 0.38 to 0.62 mm. The gain comes from slow motions: by
+  quarters of the chunks from the slowest to the fastest, −1.68, −0.61, −0.23 and −0.28 mm for RSGM at 100 mm. Frames
+  mirrored left-right add nothing.
+- **Head and wrists:** a wider average (sigma 4 or 8 frames, or the whole chunk) stays below the rule. Their error is
+  mostly a bias, which averaging cannot remove: at 40 mm 13.8 / 24.4 / 27.2 degrees per frame (head, left, right wrist)
+  and still 11.7 / 21.3 / 24.5 degrees for the mean over the chunk. DPoser gains more at 40 mm (−0.82 mm MPVPE).
+- **Noise experts:** small but measurable in MPVPE, −0.20 mm at both levels. That is right at the edge of the rule for
+  a search of the noise band (0.2 mm MPVPE or 0.1 mm MPJPE at one level); the search was not run. The test of
+  kx123 at these settings, run once by another line of work on 2026-12-16, agrees: 15.32 / 27.17 and 26.09 / 38.45 mm,
+  against s10 MPVPE −0.25 [−0.35, −0.15] and −0.16 [−0.25, −0.06] mm, MPJPE −0.02 [−0.04, −0.00] and +0.01 mm.
+
+### PoseD-Flow with a filter
+
+The test rows of PoseD-Flow above have no filter, while the two diffusion priors have one. With the filter that
+validation picks for it (Gaussian, sigma 1.5; the first 100 chunks, where its predictions exist):
+
+| row, 100 chunks | 40 mm | 100 mm |
+|---|---|---|
+| PoseD-Flow, no filter | 19.83 / 37.19 | 31.73 / 56.89 |
+| PoseD-Flow, filter | 16.33 / 33.37 | 30.72 / 55.85 |
+| RSGM, tuned weights and filter | 15.43 / 30.46 | 27.56 / 47.13 |
+| DPoser, tuned weights and filter | 15.63 / 32.43 | 28.07 / 49.86 |
+
+RSGM − PoseD-Flow, MPJPE: −0.90 [−2.25, +0.15] mm at 40 mm and −3.17 [−4.01, −2.38] mm at 100 mm. At 40 mm PoseD-Flow
+is better on 61% of the chunks and a few failed ones carry its mean, so the 3.3 mm between the two test rows at 40 mm
+(15.34 and 18.62) come mostly from the filter. The lead at 100 mm holds. Averaging similar frames does not help
+PoseD-Flow (−0.05 mm at 40 mm, +0.70 mm at 100 mm; one setting per level, RSGM's k).
+
+### What the test will compare (fixed before it)
+
+`test_filter.py` holds it: RSGM, DPoser and PoseD-Flow, each with the filter chosen on validation, and with the
+averaging of similar frames where validation supports it (k: RSGM 3 / 2, DPoser 3 / 1, PoseD-Flow 3 / none at 40 /
+100 mm). The main rows are the filter alone at 40 mm and averaging with the filter at 100 mm; the other variant is
+secondary. "Better" is said only if the interval of the paired MPJPE excludes 0. On validation the main rows give
+RSGM − DPoser −0.22 [−0.28, −0.15] mm at 40 mm and −0.62 [−0.76, −0.49] mm at 100 mm. Validation was used to choose
+these settings, so the gains on it are slightly optimistic. **Test: not run yet.**
+
+### Where this leaves the line
+
+So far changes on the model's side (experts, a larger network) move MPJPE by at most 0.1 mm: the joints are seen in
+every frame, and the data term and the averaging over time do much of the work once a good prior is there. MPVPE reacts
+more, since it contains the head and the wrists that the joints do not show. The line stays open. Ideas not tried: a
+search of the noise band of the experts, a prior over several frames, the width of the averaging chosen by the speed
+of the motion, weights tuned together with the averaging.
+
 ## Conclusions
 
 - Tuned the same way, RSGM with score distillation is at least as accurate a prior as DPoser for motion denoising on
@@ -595,6 +681,8 @@ so it needs a new run of both rows, and its result would not change what we do n
 - 2026-12-09: the search for filters is closed. The lead at 100 mm is not claimed until the test is repeated with the
   filters chosen on validation; until then the two priors count as about equal in MPJPE. If the line continues, the
   largest room found is in the unobserved rotations of the head and the wrists, which show in MPVPE only.
+- 2026-12-17: the line is open again. The next step is the one test of the rows fixed in `test_filter.py`; the ideas that
+  gave little are recorded as measured and can be taken up again.
 
 ## What it does not show
 
@@ -663,11 +751,18 @@ so it needs a new run of both rows, and its result would not change what we do n
     `smooth_edge.py` (`denoising/smooth_edge/`), `reverse_probe.py` (`denoising/reverse_probe{,2}/`), `prox_probe.py` (`denoising/prox_probe/`),
     `confirm_top.py` (`denoising/window_confirm/`), `test_compare.py` (the test tables of the section).
   - The filters and the error sources (Mac): `robust_filter.py` (`denoising/robust_filter/rsgm.json`, `dposer.json` for
-    40 mm, `dposer_100mm.json`), `test_filter.py` (the paired differences, `denoising/robust_filter/valid_100mm.json`;
-    its `--split test` has not been run), `error_sources.py` (`denoising/error_sources/`), `seed_spread.py`
+    40 mm, `dposer_100mm.json`), `test_filter.py` (its first version, at commit d6fd763: the paired differences,
+    `denoising/robust_filter/valid_100mm.json`; never run on the test), `error_sources.py` (`denoising/error_sources/`), `seed_spread.py`
     (`denoising/seed_spread/`). Unfiltered validation predictions: `denoising/smooth_edge/` (RSGM),
     `denoising/smooth_edge_dposer/` (DPoser, run on the Mac).
   - Test rows: `~/data/experiments/denoising/tuned_weights_test/<row>/test_{40,100}mm.pt`; s10 "ours" and kx123:
     `~/data/experiments/noise_expert/denoising_ws2/`.
   - Logs (Mac, `~/data/experiments/denoising/`): `weights_gpu1.log`, `weights_100mm.log`,
     `dposer_weights_chain.log`, `tuned_weights_test.log`, `reverse_probe2.log`, `window_chain.log`, `prox_probe.log`.
+- **2026-12-17** (branch `experimental/denoise-weights`, scripts in `explore/evaluation/denoising_weights/`).
+  - `prior_share.py` (`denoising/prior_share/`) and `filter_probes.py` (`denoising/filter_probes/filter_probes.json`),
+    both run on workstation2 at commit 48ddbba, log `denoising/step0.log`.
+  - `expert_tuned.py` (`denoising/expert_tuned/`, Mac; it needs `src/hp/models/band.py` of `experimental/noise-expert`).
+  - `test_filter.py` (`denoising/test_filter/valid.json`; the test will be `test.json`) and `test_nofilter.sh`, which
+    makes its input, `denoising/tuned_weights_test_nofilter/`.
+  - The test of kx123 at the tuned weights: `denoising/tuned_weights_test_kx123/`.
