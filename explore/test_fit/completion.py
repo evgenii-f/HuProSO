@@ -5,6 +5,9 @@ AN EXPERIMENT ON THE TEST POSES (common.py), never a choice for the main tables.
     python explore/test_fit/completion.py refine --device cuda:0      # waits for the inpainting study
     python explore/test_fit/completion.py confirm --occlusions left_leg legs --device cuda:0   # waits for both
     python explore/test_fit/completion.py confirm --occlusions arms trunk --device cuda:1
+    python explore/test_fit/completion.py valid --device cuda:0             # five rows on the validation, no search
+    python explore/test_fit/completion.py dposer --device cuda:1            # the control: the same budget for DPoser
+    python explore/test_fit/completion.py dposer-confirm --device cuda:1
     python explore/test_fit/completion.py summary
 
 Model: trial 18 of the regularization study "cascade" (s10 with three experts of small noise, MODEL); on the test at
@@ -22,6 +25,15 @@ refine    60 trials: RSGM's own SDS (rsgm_complete), one iteration, started at t
           from 82.57 to 80.11 mm (a milder setting).
 confirm   the best inpainting trial and the best refinement, once on all 5000 test poses (the start setting has been
           run there, the row above).
+valid     VALID_ROWS (the start, the fitted inpainting and three of its refinements) once on the 1000 poses of the
+          validation V4, where the cascade was chosen: is the gain there too? Rule, written before the run: the row
+          with the lowest J replaces the start if its mean is lower by more than two paired standard errors. The test
+          had been seen before this check, which has to be said wherever the row is used.
+dposer    the control: DPoser retrained on their full data, in its own optimization, as many trials as both studies
+          above together (90), the same poses, hypotheses and objective; the space of the validation study
+          dposer_full_method_mean_apd. First its points that exist: t3 (the tuned row of the test, the setting in
+          use), the authors' defaults, and the trials of that study with the lowest mean, which hardly keep any
+          diversity (APD 1.6 to 4.4 cm). dposer-confirm: the best trial and t3 on all 5000 test poses.
 """
 import argparse
 import json
@@ -33,12 +45,14 @@ import torch
 
 from common import ROOT, common_summary, complete, crossfit, folder, optimize, save_errors, wait
 from hp.evaluation.completion import (KEEP, OCCLUSIONS, TOES, Body, at_rest, build, metrics, pose_statistics, run,
-                                      test_poses)
+                                      test_poses, valid_poses)
 from hp.models.score_completion import rsgm_complete
 
 MODEL = "~/data/experiments/regularization/cascade/trials/trial_0018/composite"
 POSES, K, BATCH, CHUNK = 1000, 10, 250, 2500  # CHUNK: hypotheses per refinement batch
 APD_WEIGHT = -0.3  # mm per cm
+VALID = "~/data/AMASS_rotations_v4"
+DPOSER, DPOSER_MODEL, DPOSER_TRIALS = "completion_dposer", "~/data/experiments/full/dposer_posedflow_s10/run_0001", 90
 START_TEST = "75.07 / 41.99 / 5.53 (test.json of the study cascade)"
 INPAINT, REFINE = "completion_inpaint", "completion_refine"
 INPAINT_TRIALS, REFINE_TRIALS, TOP = 30, 60, 4
@@ -73,6 +87,26 @@ class DeviceBody(Body):
             verts.append(out.v.cpu())
             joints.append(out.Jtr[:, :22].cpu())
         return torch.cat(verts).double(), torch.cat(joints).double()
+
+
+DPOSER_FIRST = [dict(lr=lr, t_max=t_max, t_ratio=ratio, iterations=iterations, steps=steps)
+                for lr, t_max, ratio, iterations, steps in (
+    (0.1, 0.15, 1 / 3, 3, 200),                                                    # t3, the setting in use
+    (0.1, 0.15, 1 / 3, 2, 100),                                                    # the authors' defaults
+    (0.05629992140717769, 0.15306593588120562, 0.5928167389933715, 3, 100),        # t12, the lowest mean
+    (0.1, 0.3, 1 / 3, 2, 100),                                                     # t2
+    (0.18169786122076306, 0.2339312738755849, 0.6695335918680322, 3, 100))]        # t30
+FITTED = dict(resample=30, resample_above=0.0, guidance=0.05248811939574123)  # trial 29 of the inpainting study
+VALID_ROWS = {  # name: (inpainting, refinement), the refinements in the order of their APD on the test
+    "start": (INPAINT_FIRST[0], None),
+    "inpaint": (FITTED, None),
+    "refine6": (FITTED, dict(lr=0.006563968574578696, steps=100, t_max=0.011786341666442643,
+                             t_ratio=0.08201886684812815)),
+    "refine32": (FITTED, dict(lr=0.006928614803545696, steps=200, t_max=0.008654364725430937,
+                              t_ratio=0.25777458924624597)),
+    "refine48": (FITTED, dict(lr=0.009504885666107122, steps=200, t_max=0.01608854148571365,
+                              t_ratio=0.0979619151852449)),
+}
 
 
 def fit_poses() -> torch.Tensor:
@@ -195,8 +229,65 @@ def confirm(args) -> None:
         np.savez_compressed(file, **per)
 
 
+def valid(args) -> None:
+    model, body, scale = build({"run": args.model}, args.device), DeviceBody(args.device), pose_statistics()[1]
+    gt, out, inpainted = valid_poses(VALID)[: args.poses], folder("completion_valid"), {}
+    for row, (options, refinement) in VALID_ROWS.items():
+        file, per, start = out / f"{row}.npz", {}, time.perf_counter()
+        if file.is_file():
+            print(f"valid {row}: done before", flush=True)
+            continue
+        for occlusion in OCCLUSIONS:
+            key = (json.dumps(options), occlusion)
+            if key not in inpainted:
+                inpainted[key] = inpaint(model, gt, occlusion, options)
+            pred = inpainted[key]
+            pred = pred if refinement is None else refine(model, gt, pred, occlusion, refinement, scale)
+            per[occlusion] = errors_of(pred, gt, occlusion, body)
+        errors = {key: np.stack([per[o][key] for o in OCCLUSIONS]) for key in ("mean", "best", "apd")}
+        np.savez_compressed(file, **errors)
+        print(f"valid {row}: mean {errors['mean'].mean():.2f} best {errors['best'].mean():.2f} APD "
+              f"{errors['apd'].mean():.2f} ({(time.perf_counter() - start) / 60:.1f} min)", flush=True)
+
+
+def dposer_complete(model, gt, occlusion, p: dict) -> torch.Tensor:
+    return run(model, gt, occlusion, K, batch=BATCH, together=True, progress=False, method="dposer",
+               prior=dict(lr=p["lr"], t_max=p["t_max"], t_min=p["t_ratio"] * p["t_max"], iterations=p["iterations"],
+                          steps_per_iter=p["steps"]))
+
+
+def study_dposer(args) -> None:
+    model, gt, body = build({"run": DPOSER_MODEL}, args.device), fit_poses()[: args.poses], DeviceBody(args.device)
+
+    def objective(trial):
+        p = dict(lr=trial.suggest_float("lr", 0.01, 0.3, log=True),
+                 t_max=trial.suggest_float("t_max", 0.03, 0.5, log=True),
+                 t_ratio=trial.suggest_float("t_ratio", 0.05, 0.9),
+                 iterations=trial.suggest_categorical("iterations", [1, 2, 3]),
+                 steps=trial.suggest_categorical("steps", [50, 100, 200]))
+        start = time.perf_counter()
+        per = {o: errors_of(dposer_complete(model, gt, o, p), gt, o, body) for o in OCCLUSIONS}
+        return record(trial, DPOSER, per, start)
+
+    optimize(DPOSER, objective, args.trials or DPOSER_TRIALS, DPOSER_FIRST, 20,
+             dict(model=DPOSER_MODEL, poses=len(gt), k=K, split="test", apd_weight=APD_WEIGHT))
+
+
+def confirm_dposer(args) -> None:
+    trials = complete(wait(DPOSER, args.trials or DPOSER_TRIALS))
+    best = min(trials, key=lambda t: t.value)
+    model, body, out = build({"run": DPOSER_MODEL}, args.device), DeviceBody(args.device), folder("completion_confirm")
+    gt = test_poses()[: args.poses] if args.poses < POSES else test_poses()
+    for row, trial in (("start", next(t for t in trials if t.number == 0)), ("fitted", best)):
+        per = {o: errors_of(dposer_complete(model, gt, o, trial.params), gt, o, body) for o in OCCLUSIONS}
+        errors = {key: np.stack([per[o][key] for o in OCCLUSIONS]) for key in ("mean", "best", "apd")}
+        np.savez_compressed(out / f"dposer_{row}.npz", **errors)
+        print(f"confirm DPoser {row} (trial {trial.number}): mean {errors['mean'].mean():.2f} best "
+              f"{errors['best'].mean():.2f} APD {errors['apd'].mean():.2f}", flush=True)
+
+
 def summary(args) -> None:
-    for name in (INPAINT, REFINE):
+    for name in (INPAINT, REFINE, DPOSER):
         if not (ROOT / name / "study.db").is_file():
             continue
         study, numbers, e = common_summary(name, ("mean", "best", "apd"))
@@ -222,20 +313,42 @@ def summary(args) -> None:
             if len(mean[0]) == 5000:
                 line += f"; outside {np.delete(np.mean(mean, 0), fit).mean():.2f}"
             print(line + "; " + ", ".join(f"{o} {m.mean():.1f}" for o, m in zip(OCCLUSIONS, mean)))
+    fit = torch.randperm(5000, generator=torch.Generator().manual_seed(0))[:POSES].numpy()
+    for row in ("start", "fitted"):
+        file = ROOT / "completion_confirm" / f"dposer_{row}.npz"
+        if file.is_file():
+            e = np.load(file)
+            line = f"  DPoser {row}: {e['mean'].mean():.2f} / {e['best'].mean():.2f} / {e['apd'].mean():.2f}"
+            print(line + (f"; outside {np.delete(e['mean'].mean(0), fit).mean():.2f}" if e["mean"].shape[1] == 5000
+                          else ""))
+    rows = {row: ROOT / "completion_valid" / f"{row}.npz" for row in VALID_ROWS}
+    if rows["start"].is_file():
+        print("\nvalidation V4 (mean / best of 10 in mm, APD in cm; mean minus the start +- paired standard error)")
+        start = np.load(rows["start"])["mean"].mean(0)
+        for row, file in rows.items():
+            if file.is_file():
+                e = np.load(file)
+                d = e["mean"].mean(0) - start
+                print(f"  {row:9s} {e['mean'].mean():.2f} / {e['best'].mean():.2f} / {e['apd'].mean():.2f}; J "
+                      f"{e['mean'].mean() + APD_WEIGHT * e['apd'].mean():.2f}; {d.mean():+.2f} +- "
+                      f"{d.std(ddof=1) / len(d) ** 0.5:.2f}")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("stage", choices=("inpaint", "refine", "confirm", "summary"))
+    parser.add_argument("stage", choices=("inpaint", "refine", "confirm", "valid", "dposer", "dposer-confirm",
+                                          "summary"))
     parser.add_argument("--model", default=MODEL)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--occlusions", nargs="+", default=list(OCCLUSIONS), choices=list(OCCLUSIONS))
-    parser.add_argument("--trials", type=int, help="complete trials to reach (default: 30 inpaint, 60 refine)")
+    parser.add_argument("--trials", type=int,
+                        help="complete trials to reach (default: inpaint 30, refine 60, dposer 90)")
     parser.add_argument("--inpaint-trials", type=int, default=INPAINT_TRIALS, help="trials the later stages wait for")
     parser.add_argument("--refine-trials", type=int, default=REFINE_TRIALS, help="trials confirm waits for")
     parser.add_argument("--poses", type=int, default=POSES, help="fewer than 1000: a smoke test")
     args = parser.parse_args()
-    {"inpaint": study_inpaint, "refine": study_refine, "confirm": confirm, "summary": summary}[args.stage](args)
+    {"inpaint": study_inpaint, "refine": study_refine, "confirm": confirm, "valid": valid, "dposer": study_dposer,
+     "dposer-confirm": confirm_dposer, "summary": summary}[args.stage](args)
 
 
 if __name__ == "__main__":

@@ -45,3 +45,22 @@ def test_study_runs_the_known_points_first_and_resumes(tmp_path, monkeypatch):
     assert numbers == [0, 1, 2, 3, 4] and errors["a"].shape == (5, 2, 10)
     with pytest.raises(SystemExit):
         common.optimize("s", objective, 6, [], 2, {"model": "other"})
+
+
+def test_mesh_recovery_halves_the_batch_when_memory_is_short():
+    import torch
+    import hmr
+
+    row, sizes = object.__new__(hmr.Row), []
+    row.row, row.together = "cascade_sds", 9
+
+    def batch(p, m, seed):
+        sizes.append((seed, m))
+        if m > 4:
+            raise torch.cuda.OutOfMemoryError("short")
+        return {key: np.arange(seed, seed + m)[:, None] * np.ones((1, 3)) for key in hmr.METRICS}
+
+    row.batch = batch
+    errors = row.fit({}, 9)
+    assert sizes == [(0, 9), (0, 4), (4, 4), (8, 1)] and row.together == 4
+    assert (errors["pa_mpjpe"][:, 0] == np.arange(9)).all()  # every noise draw once

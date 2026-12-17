@@ -13,7 +13,9 @@ import torch
 ROTATIONS = "~/data/AMASS_rotations_posedflow_c10"
 FILES = [f"{completion.MODEL}/model.json", f"{completion.MODEL}/weights_ema.pt", f"{ROTATIONS}/PoseDFlow_test.pt",
          f"{ROTATIONS}/PoseDFlow_train.pt", "~/Documents/PoseDFlow/examples/smplx_vert_segmentation.json",
-         "~/data/body_models/smplx/SMPLX_NEUTRAL.npz", f"{hmr.MODEL}/model.json", f"{hmr.MODEL}/weights_ema.pt",
+         "~/data/body_models/smplx/SMPLX_NEUTRAL.npz", f"{hmr.S10}/model.json", f"{hmr.S10}/weights_ema.pt",
+         f"{hmr.DPOSER}/model.json", f"{hmr.DPOSER}/weights_ema.pt", f"{completion.VALID}/PoseDFlow_valid.pt",
+         "~/data/experiments/denoising/sequences.pt", "~/data/experiments/denoising/smpl_mean_params.npz",
          hmr.MEAN_PARAMS, hmr.BEND_POSE, hmr.DPOSER_NORMALIZER]
 
 
