@@ -54,7 +54,13 @@ nothing but the time: N > K needs smc.
 The camera translation stays that of the camera stage (as in every body stage here). The root orientation, the shape
 and the joints the prior does not have (the toes of a 19-joint model) are frozen while exploring; while refining they
 join the data step, with the prior |beta|^2 / 2 on the shape and none on the others (Gauss-Newton: more blocks of the
-same step; adam: Adam steps with lr). The result of a particle is x0_tilde of the last step, with its posterior score
+same step; adam: Adam steps with lr). Two options change what moves (Gauss-Newton only, off by default; first used in
+explore/hmr/anneal_free.sh):
+    joint: root and shape join the data step from the first step on, while the pose is still loose (as in SDS and
+       D-Flow, which move them with the pose from the start); the toes still wait for refining;
+    free_transl: the camera translation joins the data step while refining, without a prior (unit damping, as the
+       root; in m). The weight of the keypoints stays at the depth of the camera stage.
+The result of a particle is x0_tilde of the last step, with its posterior score
 S = L / (2 sigma_y^2) + |beta|^2 / 2 - log p(x) (log p exact, RSGM.log_prob), by which the particles of an image are
 chosen (hp.hmr.anneal.choose).
 
@@ -109,6 +115,8 @@ class AnnealSettings:
     explore_particles: Optional[int] = None  # N per image while exploring, with smc; None: particles
     smc: bool = False  # weight and resample the particles of an image while exploring
     explore_repeats: int = 1  # passes per exploring step
+    joint: bool = False  # root and shape move while exploring too
+    free_transl: bool = False  # the camera translation moves while refining
 
 
 def anneal_times(model: RSGM, steps: int, schedule: str, start_at: Optional[float] = None) -> torch.Tensor:
@@ -182,6 +190,8 @@ def anneal(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, root: torch
     s = settings
     if s.data_step not in DATA_STEPS:
         raise ValueError(f"data_step must be one of {DATA_STEPS}, got {s.data_step}.")
+    if s.data_step == "adam" and (s.joint or s.free_transl):
+        raise ValueError("joint and free_transl need a Gauss-Newton data step (tweedie or isotropic).")
     if s.explore_repeats < 1:
         raise ValueError(f"explore_repeats must be at least 1, got {s.explore_repeats}.")
     explorers = s.explore_particles or s.particles
@@ -202,25 +212,29 @@ def anneal(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, root: torch
     tau, focal, center = transl.to(dtype), focal.to(dtype), center.to(dtype)
     depth = (tau[:, 2] / focal / UNIT) ** 2
     until = s.explore_until if s.explore_until is not None else s.sigma_data
-    # root [n, 3, 3], shape [n, 10], toes [n, len(rest), 3, 3]: frozen while exploring
-    state = dict(root=roma.rotvec_to_rotmat(root.to(dtype)), betas=betas.to(dtype).clone(), toes=start[:, rest].clone())
+    # what the prior of the pose does not cover: root [n, 3, 3], shape [n, 10], toes [n, len(rest), 3, 3], camera [n, 3]
+    state = dict(root=roma.rotvec_to_rotmat(root.to(dtype)), betas=betas.to(dtype).clone(),
+                 toes=start[:, rest].clone(), transl=tau.clone())
+    exploring_moves = ("root", "betas") if s.joint else ()
+    refining_moves = ("root", "betas") + (("toes",) if rest else ()) + (("transl",) if s.free_transl else ())
 
-    def residual(own_pose, root_m, shape, toes, copies=1):
-        """Pixel residuals [copies * n, 25, 2]; own_pose, root_m, shape and toes with copies * n rows."""
+    def residual(own_pose, root_m, shape, toes, shift, copies=1):
+        """Pixel residuals [copies * n, 25, 2]; own_pose, root_m, shape, toes and shift (the translation) with
+        copies * n rows."""
         rep = (lambda v: v.repeat(copies, *[1] * (v.dim() - 1))) if copies > 1 else (lambda v: v)
         pose = rep(start).clone()
         pose[:, own] = own_pose
         if rest:
             pose[:, rest] = toes
         joints = body(root_m, pose, shape)
-        return project(joints + rep(tau)[:, None], rep(focal), rep(center)) - rep(k2d)
+        return project(joints + shift[:, None], rep(focal), rep(center)) - rep(k2d)
 
     def data_loss(e):
         """L [n] of the pixel residuals e [n, 25, 2]."""
         return (weight * gmof(e, s.sigma).sum(-1)).sum(-1) * depth
 
     def loss_of(own_pose):
-        return data_loss(residual(own_pose, state["root"], state["betas"], state["toes"]))
+        return data_loss(residual(own_pose, *(state[key] for key in ("root", "betas", "toes", "transl"))))
 
     if s.data_step == "adam":
         root_v = root.to(dtype).detach().clone().requires_grad_(True)
@@ -236,7 +250,7 @@ def anneal(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, root: torch
         with torch.enable_grad():
             for _ in range(s.inner):
                 toes = roma.rotvec_to_rotmat(toes_v) if rest else None
-                e = residual(exp_frame(x0_hat, delta), roma.rotvec_to_rotmat(root_v), betas_v, toes)
+                e = residual(exp_frame(x0_hat, delta), roma.rotvec_to_rotmat(root_v), betas_v, toes, tau)
                 objective = data_loss(e) / (2 * s.sigma_y ** 2) + delta.pow(2).sum((-1, -2)) / (2 * r2)
                 if refine:
                     objective = objective + 0.5 * betas_v.pow(2).sum(-1)
@@ -250,29 +264,34 @@ def anneal(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, root: torch
                      toes=roma.rotvec_to_rotmat(toes_v.detach()) if rest else state["toes"])
         return delta.detach()
 
-    def gauss_newton(x, u, precision, refine):
+    def gauss_newton(x, u, precision, moves):
         """v* [n, 3J] of the data step from v = u, x0 = x exp(v), and its objective [n] (float64); x [n, J, 3, 3], u
-        [n, 3J], precision [n, 3J, 3J] (float64). While refining, the root, shape and toes of `state` are moved with
-        it."""
-        d = dp + (3 + 10 + 3 * nr if refine else 0)
+        [n, 3J], precision [n, 3J, 3J] (float64). The entries of `state` named in moves are moved with it."""
+        at, d = {}, dp  # the coordinates of every moved entry
+        for key in moves:
+            size = dict(root=3, betas=10, toes=3 * nr, transl=3)[key]
+            at[key], d = slice(d, d + size), d + size
         v = u.clone()
 
         def unpack(p, base):
-            xb, root_b, shape_b, toes_b = base
+            xb, root_b, shape_b, toes_b, transl_b = base
             own_pose = exp_frame(xb, p[:, :dp].reshape(len(p), -1, 3))
-            if refine:
-                root_b = root_b @ roma.rotvec_to_rotmat(p[:, dp:dp + 3])
-                shape_b = shape_b + p[:, dp + 3:dp + 13]
-                if nr:
-                    toes_b = toes_b @ roma.rotvec_to_rotmat(p[:, dp + 13:].reshape(len(p), nr, 3))
-            return own_pose, root_b, shape_b, toes_b
+            if "root" in at:
+                root_b = root_b @ roma.rotvec_to_rotmat(p[:, at["root"]])
+            if "betas" in at:
+                shape_b = shape_b + p[:, at["betas"]]
+            if "toes" in at:
+                toes_b = toes_b @ roma.rotvec_to_rotmat(p[:, at["toes"]].reshape(len(p), nr, 3))
+            if "transl" in at:
+                transl_b = transl_b + p[:, at["transl"]]
+            return own_pose, root_b, shape_b, toes_b, transl_b
 
         def objective(p, base):
-            own_pose, root_b, shape_b, toes_b = unpack(p, base)
+            moved = unpack(p, base)
             dv = (p[:, :dp] - u).double()
-            f = data_loss(residual(own_pose, root_b, shape_b, toes_b)).double() / (2 * s.sigma_y ** 2)
+            f = data_loss(residual(*moved)).double() / (2 * s.sigma_y ** 2)
             f = f + 0.5 * (dv[:, None] @ precision @ dv[..., None])[:, 0, 0]
-            return f + 0.5 * shape_b.pow(2).sum(-1).double() if refine else f
+            return f + 0.5 * moved[2].pow(2).sum(-1).double() if "betas" in at else f
 
         def jacobian(p, base, chunk=32):
             """d residual / d p [n, 50, d] by forward-mode AD, the batch repeated once per coordinate of p."""
@@ -291,7 +310,7 @@ def anneal(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, root: torch
 
         with torch.no_grad():
             for _ in range(s.gn_iters):
-                base = (x, state["root"], state["betas"], state["toes"])
+                base = (x, state["root"], state["betas"], state["toes"], state["transl"])
                 p = torch.zeros(n, d, device=device, dtype=dtype)
                 p[:, :dp] = v
                 e = residual(*unpack(p, base)).reshape(n, 50).double()
@@ -302,14 +321,12 @@ def anneal(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, root: torch
                 grad = torch.einsum("nkd,nk->nd", jac, w * e) / s.sigma_y ** 2
                 hess[:, :dp, :dp] += precision
                 grad[:, :dp] += (precision @ (v - u).double()[..., None])[..., 0]
-                if refine:  # root and toes: no prior, a unit damping; shape: N(0, I)
-                    hess.diagonal(dim1=1, dim2=2)[:, dp:] += 1.0
-                    grad[:, dp + 3:dp + 13] += state["betas"].double()
+                hess.diagonal(dim1=1, dim2=2)[:, dp:] += 1.0  # shape: N(0, I); the others: no prior, a unit damping
+                if "betas" in at:
+                    grad[:, at["betas"]] += state["betas"].double()
                 step = -torch.linalg.solve(hess, grad).to(dtype)
                 turns = [step[:, :dp].reshape(n, -1, 3).norm(dim=-1)]
-                if refine:
-                    turns.append(step[:, dp:dp + 3].norm(dim=-1, keepdim=True))
-                    turns.append(step[:, dp + 13:].reshape(n, nr, 3).norm(dim=-1))
+                turns += [step[:, at[key]].reshape(n, -1, 3).norm(dim=-1) for key in ("root", "toes") if key in at]
                 biggest = torch.cat(turns, 1).max(1).values
                 step = step * (s.max_turn / biggest.clamp_min(1e-12)).clamp(max=1.0)[:, None]
                 best, share = objective(p, base), torch.zeros(n, device=device, dtype=torch.float64)
@@ -319,9 +336,8 @@ def anneal(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, root: torch
                     best = torch.minimum(f, best)
                 p = p + share.to(dtype)[:, None] * step
                 v = p[:, :dp]
-                if refine:
-                    own_pose, root_b, shape_b, toes_b = unpack(p, base)
-                    state.update(root=root_b, betas=shape_b, toes=toes_b)
+                if at:
+                    state.update(zip(("root", "betas", "toes", "transl"), unpack(p, base)[1:]))
         return v, best
 
     times = anneal_times(model, s.steps, s.schedule, s.start_at)
@@ -355,7 +371,7 @@ def anneal(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, root: torch
                 field = model.score(x, t)
             precision = torch.eye(dp, dtype=torch.float64, device=device).expand(n, dp, dp) / r2
         u = (s_t * field).reshape(n, dp)
-        v, objective = gauss_newton(x, u, precision, refine)
+        v, objective = gauss_newton(x, u, precision, refining_moves if refine else exploring_moves)
         turned = (v - u).reshape(n, -1, 3).norm(dim=-1).mean(-1)
         return exp_frame(x, u.reshape(n, -1, 3)), exp_frame(x, v.reshape(n, -1, 3)), turned, objective, eigen
 
@@ -387,14 +403,14 @@ def anneal(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, root: torch
                 log_weight = torch.where(ess < explorers / 2, torch.zeros_like(log_weight), log_weight)
                 potential = potential.gather(0, picked)
             images = n // explorers
-            x0 = x0[(picked * images + torch.arange(images, device=device)).reshape(-1)]
+            rows = (picked * images + torch.arange(images, device=device)).reshape(-1)
+            x0, state = x0[rows], {key: value[rows] for key, value in state.items()}
             if trace is not None:
                 trace[-1].update(ess=ess.cpu(), ancestors=picked.cpu())
-            if last and count < explorers:  # the other rows of an image hold the same input and frozen state
+            if last and count < explorers:  # the other rows of an image hold the same input
                 n = count * images
                 k2d, conf, weight, depth, start, tau, focal, center = (
                     a[:n] for a in (k2d, conf, weight, depth, start, tau, focal, center))
-                state = {key: value[:n] for key, value in state.items()}
         if refine:
             noise = roma.rotmat_to_rotvec(x0_hat.transpose(-1, -2) @ x)  # the network's estimate, -u
             x = exp_frame(x0, (s_next / s_t) ** 0.5 * noise)
@@ -409,7 +425,7 @@ def anneal(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, root: torch
         pose[:, rest] = state["toes"]
     score = loss / (2 * s.sigma_y ** 2) + 0.5 * state["betas"].pow(2).sum(-1) - log_p
     out = dict(root=roma.rotmat_to_rotvec(state["root"]), body_pose=roma.rotmat_to_rotvec(pose).reshape(n, 63),
-               betas=state["betas"], transl=tau)
+               betas=state["betas"], transl=state["transl"])
     return {**{k: v.to(root.dtype) for k, v in out.items()}, "loss": loss, "log_p": log_p, "score": score}
 
 

@@ -9,6 +9,8 @@ The runs on the 66 images so far (files in ~/data/experiments/hmr/valid3dpw/, lo
     anneal_sub66_k8_tweedie.pt  (defaults)                       the second setting, the Tweedie covariance
     anneal_sub66_k8_tweedie_y005.pt  --sigma-y 0.05             the second with a tighter fit to the keypoints
 
+    anneal_free/{base,joint,transl}.pt  what moves when; run by anneal_free.sh, read by anneal_free.py (its own rule)
+
 The rule, fixed before the first run and kept for the second: on the 66 images (every 5th), the particle chosen by S
 must have a mean PA-MPJPE below 74.26 mm, the one-start mean of fact_RDW D-Flow on the same images (seeds 0 to 2); then
 the same setting runs on the other 264 images (--rest), and only then on EHF, once. If it fails, the design may be
@@ -65,6 +67,8 @@ def main():
     parser.add_argument("--start-at", type=float, help="sqrt(s) of the start, from the mean pose (None: t = 1)")
     parser.add_argument("--data-step", choices=["tweedie", "isotropic", "adam"], default=AnnealSettings.data_step)
     parser.add_argument("--sigma-y", type=float, default=AnnealSettings.sigma_y)
+    parser.add_argument("--joint", action="store_true", help="root and shape move while exploring too")
+    parser.add_argument("--free-transl", action="store_true", help="the camera translation moves while refining")
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
@@ -86,7 +90,7 @@ def main():
     model = load_model(path, device=args.device, weights=weights)
     start = initial(data, body, "theirs", MEAN_PARAMS, None)
     settings = AnnealSettings(steps=args.steps, start_at=args.start_at, data_step=args.data_step,
-                              sigma_y=args.sigma_y)
+                              sigma_y=args.sigma_y, joint=args.joint, free_transl=args.free_transl)
     print(settings, f"{n} images x {k} particles", flush=True)
     fitter = AnnealFitter(body, FitSettings(camera_lr=0.1), model, settings)
     torch.manual_seed(args.seed)

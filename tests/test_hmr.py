@@ -242,11 +242,13 @@ def test_systematic_resampling_follows_the_weights():
 
 
 def _toy_anneal(**options):
-    """anneal on a toy body of 2 images (25 points, each turned by one joint), `rows` particles each."""
+    """anneal on a toy body of 2 images (25 points, each turned by one joint), `rows` particles each, from the start
+    `root` [1, 3] and the true camera moved by `shift` [1, 3]."""
     from hp.hmr.anneal import AnnealSettings, anneal
     from hp.models.rsgm import RSGM
 
     rows, images = options.pop("rows"), 2
+    root, shift = options.pop("root", torch.zeros(1, 3)), options.pop("shift", torch.zeros(1, 3))
     torch.manual_seed(0)
     model = RSGM(19, hidden=(32, 32)).eval()
 
@@ -258,11 +260,12 @@ def _toy_anneal(**options):
     truth = roma.rotvec_to_rotmat(0.5 * torch.randn(images, 21, 3))
     pixels = project(body(torch.eye(3).expand(images, 3, 3), truth, None) + tau[:, None], focal, center)
     keypoints = torch.cat([pixels, torch.ones(images, 25, 1)], -1)
-    start = (keypoints, torch.zeros(images, 3), torch.zeros(images, 63), torch.zeros(images, 10), tau, focal, center)
+    start = (keypoints, root.expand(images, 3), torch.zeros(images, 63), torch.zeros(images, 10), tau + shift, focal,
+             center)
     torch.manual_seed(1)
     trace = []
     out = anneal(model, body, *(a.repeat(rows, *[1] * (a.dim() - 1)) for a in start),
-                 AnnealSettings(steps=12, gn_iters=1, data_step="isotropic", **options), trace)
+                 AnnealSettings(**{**dict(steps=12, gn_iters=1, data_step="isotropic"), **options}), trace)
     return out, trace
 
 
@@ -302,3 +305,31 @@ def test_anneal_refuses_settings_that_do_nothing():
         _toy_anneal(rows=8, particles=2, explore_particles=8, smc=True, start_at=0.3)  # no exploring step
     with pytest.raises(ValueError):
         _toy_anneal(rows=1, explore_repeats=0)
+
+
+def test_anneal_moves_the_root_and_the_camera_only_when_asked():
+    turned = torch.tensor([[0.0, 0.3, 0.0]])  # the start root is off by 0.3 rad, the start camera by 0.2 m
+
+    def moved(**options):
+        out, trace = _toy_anneal(rows=1, root=turned, shift=torch.tensor([[0.2, 0.0, 0.0]]), **options)
+        explored = [step["root"] for step in trace if not step["refine"]]
+        root = max(float((r - turned).norm(dim=-1).max()) for r in explored)
+        return root > 1e-4, bool((out["transl"] != torch.tensor([0.2, 0.0, 5.0])).any()), out["loss"].mean()
+
+    root, camera, base = moved()
+    assert not root and not camera  # the root is frozen while exploring, the camera always
+    root, camera, _ = moved(joint=True)
+    assert root and not camera
+    root, camera, loss = moved(free_transl=True)
+    assert not root and camera and loss < base
+    with pytest.raises(ValueError):
+        _toy_anneal(rows=1, joint=True, data_step="adam")
+
+
+def test_anneal_resamples_the_root_with_its_particle():
+    # explore_until 0: the last exploring step is the last step, so the result is the drawn particles themselves
+    out, trace = _toy_anneal(rows=8, particles=2, explore_particles=8, smc=True, joint=True, explore_until=0.0)
+    roots, ancestors = trace[-1]["root"].reshape(8, 2, 3), trace[-1]["ancestors"]
+    assert roots.std(0).max() > 1e-3  # every particle has its own root
+    drawn = torch.stack([roots[ancestors[:, i], i] for i in range(2)], 1).reshape(4, 3)
+    assert torch.allclose(out["root"], drawn, atol=1e-5)
