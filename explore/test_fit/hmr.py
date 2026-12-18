@@ -1,10 +1,12 @@
 """Test-fit of mesh recovery on EHF: the settings of SDS and of D-Flow for RSGM s10 and for the expert cascade of the
-completion studies and, as a control with the same budget, of SDS for DPoser, fitted on the test.
+completion studies and, as controls with the same budget, of SDS for DPoser and of D-Flow for PoseD-Flow's own model,
+fitted on the test.
 AN EXPERIMENT ON THE TEST IMAGES (common.py), never a choice for the main tables.
 
     python explore/test_fit/hmr.py fit --row rsgm_sds --device cuda:0
     python explore/test_fit/hmr.py confirm --row rsgm_sds --device cuda:0
     python explore/test_fit/hmr.py summary
+    sh explore/test_fit/run_control.sh posedflow 1    (fit and confirm of posedflow_dflow on one GPU)
 
 Protocol "theirs" of scripts/evaluate_hmr.py (ViTPose keypoints, fitting from scratch, their weights), all 100 images
 of EHF. One noise draw of one setting moves the mean PA-MPJPE by about 1 mm, as much as the settings do, and EHF has
@@ -18,9 +20,12 @@ cascade_sds    trial 18 of study cascade   as rsgm_sds
 cascade_dflow  trial 18 of study cascade   as rsgm_dflow
 dposer_sds     DPoser, retrained on their  its own SMPLify prior                    as rsgm_sds, in DPoser's times
                full data
+posedflow_dflow  PoseD-Flow's PoseRFM      its own D-Flow (FlowPrior, Euler, 100)   as rsgm_dflow
+               (their checkpoint)
 
 First the points that exist: the authors' settings (trial 0) and the best trials of the studies on 3DPW and, for SDS,
-on synthetic keypoints; for the cascade the best trials of the rows of s10 here (2026-12-16). confirm: trial 0 and the
+on synthetic keypoints; for the cascade the best trials of the rows of s10 here (2026-12-16), and for PoseD-Flow, which
+has no study of its own, the same points as for the cascade (2026-12-18). confirm: trial 0 and the
 TOP trials with CONFIRM_SEEDS fresh noise draws; the fitted number is that of the fresh draws.
 """
 import argparse
@@ -38,8 +43,9 @@ from hp.hmr.body import SMPLX
 from hp.hmr.ehf import EHF, initial, load_ehf, score
 from hp.hmr.fit import DFlowFitter, DFlowSettings, Fitter, FitSettings
 from hp.hmr.priors import DPoserPrior, RSGMPrior, dposer_time, one_step_denoise
-from hp.models.dflow import ScorePrior
+from hp.models.dflow import FlowPrior, ScorePrior
 from hp.models.io import load_model
+from hp.models.posedflow import PoseDFlowPretrained
 
 KEYPOINTS = "~/data/ehf/posedflow_zip/data/ehf/EHF_keypoints/vitpose_keypoints/predictions"
 IMAGES = "~/data/ehf/EHF"
@@ -49,7 +55,9 @@ DPOSER_NORMALIZER = "~/data/pretrained/dposer/github/data/body_data/body_normali
 S10 = "~/data/experiments/factorial/rsgm_posedflow_fact_RDW_s10/run_0001"
 CASCADE = "~/data/experiments/regularization/cascade/trials/trial_0018/composite"
 DPOSER = "~/data/experiments/full/dposer_posedflow_s10/run_0001"
-MODELS = {"rsgm_sds": S10, "rsgm_dflow": S10, "cascade_sds": CASCADE, "cascade_dflow": CASCADE, "dposer_sds": DPOSER}
+POSEDFLOW = "~/data/posedflow_ckpt/checkpoints/epoch-009_step-0_loss-0.0000.ckpt"  # as scripts/evaluate_hmr.py
+MODELS = {"rsgm_sds": S10, "rsgm_dflow": S10, "cascade_sds": CASCADE, "cascade_dflow": CASCADE, "dposer_sds": DPOSER,
+          "posedflow_dflow": POSEDFLOW}
 MPVPE_WEIGHT = 0.2  # mm per mm
 TOP, CONFIRM_SEEDS, CONFIRM_FROM = 5, 9, 1000
 METRICS = ("pa_mpjpe", "pa_mpvpe", "pck50", "mpjpe")
@@ -86,6 +94,7 @@ FIRST = {
                       dict(lr=0.031338466011123146, running=47.25617480671924, guess=0.9733031074781051),  # s10, 29
                       dict(lr=0.028262739203812448, running=15.67751029892026, guess=0.9963425713507975)],  # s10, 34
 }
+FIRST["posedflow_dflow"] = FIRST["cascade_dflow"]  # their settings (lr 0.1, running 50, w 0.75), then those of s10
 
 
 class TimedDPoserPrior(DPoserPrior):
@@ -130,8 +139,11 @@ class Row:
         self.body = SMPLX(device=device)
         self.start = initial(self.data, self.body, "theirs", MEAN_PARAMS, BEND_POSE)
         path = Path(MODELS[row]).expanduser()
-        self.model = load_model(path, device=device,
-                                weights="weights_ema" if (path / "weights_ema.pt").is_file() else "weights")
+        if row == "posedflow_dflow":
+            self.model = PoseDFlowPretrained(path, weights="ema").to(device)
+        else:
+            self.model = load_model(path, device=device,
+                                    weights="weights_ema" if (path / "weights_ema.pt").is_file() else "weights")
         self.together = TOGETHER[kind(row)]
         if kind(row) == "sds":
             self.std = torch.load(Path(DPOSER_NORMALIZER).expanduser(), map_location="cpu",
@@ -140,7 +152,10 @@ class Row:
     def fitter(self, p: dict, seed: int) -> Fitter:
         iters = dict(camera_iters=3, body_iters=2) if self.quick else {}
         if kind(self.row) == "dflow":
-            prior = ScorePrior(self.model, 100, sampler="euler", schedule="uniform", guess_weight=p["guess"])
+            if self.row == "posedflow_dflow":
+                prior = FlowPrior(self.model, 100, guess_weight=p["guess"])
+            else:
+                prior = ScorePrior(self.model, 100, sampler="euler", schedule="uniform", guess_weight=p["guess"])
             dflow = DFlowSettings(running_weight=p["running"], **(dict(iters=2) if self.quick else {}))
             return DFlowFitter(self.body, prior, FitSettings(lr=p["lr"], camera_lr=0.1, **iters), dflow, seed)
         times = (p["t_hi"], p["ratio"] * p["t_hi"])
