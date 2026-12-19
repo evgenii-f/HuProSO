@@ -322,6 +322,8 @@ def test_anneal_moves_the_root_and_the_camera_only_when_asked():
     assert root and not camera
     root, camera, loss = moved(free_transl=True)
     assert not root and camera and loss < base
+    assert not moved(free_transl=True, explore_until=0.0)[1]  # exploring steps only: the camera waits for refining
+    assert moved(free_transl=True, joint=True, explore_until=0.0)[1]  # both: it moves while exploring too
     with pytest.raises(ValueError):
         _toy_anneal(rows=1, joint=True, data_step="adam")
 
@@ -333,3 +335,36 @@ def test_anneal_resamples_the_root_with_its_particle():
     assert roots.std(0).max() > 1e-3  # every particle has its own root
     drawn = torch.stack([roots[ancestors[:, i], i] for i in range(2)], 1).reshape(4, 3)
     assert torch.allclose(out["root"], drawn, atol=1e-5)
+
+
+def test_anneal_ignores_the_joints_it_is_told_to():
+    from hp.hmr.anneal import AnnealSettings, anneal
+    from hp.models.rsgm import RSGM
+
+    model = RSGM(19, hidden=(32, 32)).eval()
+
+    def body(root, pose, betas):
+        return torch.cat([pose[..., 0], pose[:, :4, :, 1]], 1) * 0.5 @ root.transpose(-1, -2)
+
+    tau, focal, center = torch.tensor([[0.0, 0.0, 5.0]]), torch.full((1,), 1000.0), torch.full((1, 2), 500.0)
+    torch.manual_seed(0)
+    keypoints = torch.cat([500 + 50 * torch.randn(1, 25, 2), torch.ones(1, 25, 1)], -1)
+    moved = keypoints.clone()
+    moved[:, 8, :2] += 300.0
+
+    def fit(points, ignored):
+        torch.manual_seed(1)
+        return anneal(model, body, points, torch.zeros(1, 3), torch.zeros(1, 63), torch.zeros(1, 10), tau, focal,
+                      center, AnnealSettings(steps=6, gn_iters=1, data_step="isotropic", ignored=ignored))
+
+    assert torch.equal(fit(keypoints, (8,))["body_pose"], fit(moved, (8,))["body_pose"])
+    assert not torch.equal(fit(keypoints, ())["body_pose"], fit(moved, ())["body_pose"])
+
+
+def test_anneal_sampling_stays_off_the_minimum():
+    out, _ = _toy_anneal(rows=8, free_transl=True)
+    drawn, _ = _toy_anneal(rows=8, free_transl=True, sample=True)
+    assert torch.isfinite(drawn["score"]).all() and torch.isfinite(drawn["transl"]).all()
+    assert drawn["loss"].mean() > out["loss"].mean()  # a draw of the posterior does not sit at its minimum
+    with pytest.raises(ValueError):
+        _toy_anneal(rows=1, sample=True, gn_iters=0)

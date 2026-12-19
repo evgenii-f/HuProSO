@@ -59,7 +59,15 @@ explore/hmr/anneal_free.sh):
     joint: root and shape join the data step from the first step on, while the pose is still loose (as in SDS and
        D-Flow, which move them with the pose from the start); the toes still wait for refining;
     free_transl: the camera translation joins the data step while refining, without a prior (unit damping, as the
-       root; in m). The weight of the keypoints stays at the depth of the camera stage.
+       root; in m). The weight of the keypoints stays at the depth of the camera stage;
+    both: root, shape and camera move from the first step on.
+With the camera free the fit comes closer to the detected keypoints than the true body is (3DPW: 3.8 against 20 px
+per joint), which the next two options address (first used in explore/hmr/anneal_free.py):
+    ignored: OpenPose joints left out of the data term besides IGNORED, e.g. (8,): MidHip, the mean of the detected
+       hips, lies 7% of the body's height below the pelvis of SMPL-X on 3DPW;
+    sample: the data step draws its result from its Laplace approximation, N(minimum, H^-1) with H the Gauss-Newton
+       Hessian of the objective at the last iteration (all moved coordinates together), instead of taking the
+       minimum, at every step; the potential of smc stays the minimum.
 The result of a particle is x0_tilde of the last step, with its posterior score
 S = L / (2 sigma_y^2) + |beta|^2 / 2 - log p(x) (log p exact, RSGM.log_prob), by which the particles of an image are
 chosen (hp.hmr.anneal.choose).
@@ -115,8 +123,10 @@ class AnnealSettings:
     explore_particles: Optional[int] = None  # N per image while exploring, with smc; None: particles
     smc: bool = False  # weight and resample the particles of an image while exploring
     explore_repeats: int = 1  # passes per exploring step
-    joint: bool = False  # root and shape move while exploring too
+    joint: bool = False  # root and shape (and the camera, with free_transl) move while exploring too
     free_transl: bool = False  # the camera translation moves while refining
+    ignored: tuple = ()  # OpenPose joints left out of the data term besides IGNORED
+    sample: bool = False  # the data step draws from its Laplace approximation instead of taking the minimum
 
 
 def anneal_times(model: RSGM, steps: int, schedule: str, start_at: Optional[float] = None) -> torch.Tensor:
@@ -192,6 +202,8 @@ def anneal(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, root: torch
         raise ValueError(f"data_step must be one of {DATA_STEPS}, got {s.data_step}.")
     if s.data_step == "adam" and (s.joint or s.free_transl):
         raise ValueError("joint and free_transl need a Gauss-Newton data step (tweedie or isotropic).")
+    if s.sample and (s.data_step == "adam" or s.gn_iters < 1):
+        raise ValueError("sample needs a Gauss-Newton data step with gn_iters >= 1.")
     if s.explore_repeats < 1:
         raise ValueError(f"explore_repeats must be at least 1, got {s.explore_repeats}.")
     explorers = s.explore_particles or s.particles
@@ -206,7 +218,7 @@ def anneal(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, root: torch
     rest = [j for j in range(21) if j not in own]
     dp, nr = 3 * len(own), len(rest)
     k2d, conf = keypoints[..., :2].to(dtype), keypoints[..., 2].to(dtype).clone()
-    conf[:, IGNORED] = 0.0
+    conf[:, IGNORED + list(s.ignored)] = 0.0
     weight = conf ** 2
     start = roma.rotvec_to_rotmat(body_pose.reshape(n, 21, 3).to(dtype))
     tau, focal, center = transl.to(dtype), focal.to(dtype), center.to(dtype)
@@ -215,8 +227,9 @@ def anneal(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, root: torch
     # what the prior of the pose does not cover: root [n, 3, 3], shape [n, 10], toes [n, len(rest), 3, 3], camera [n, 3]
     state = dict(root=roma.rotvec_to_rotmat(root.to(dtype)), betas=betas.to(dtype).clone(),
                  toes=start[:, rest].clone(), transl=tau.clone())
-    exploring_moves = ("root", "betas") if s.joint else ()
-    refining_moves = ("root", "betas") + (("toes",) if rest else ()) + (("transl",) if s.free_transl else ())
+    camera = ("transl",) if s.free_transl else ()
+    exploring_moves = ("root", "betas") + camera if s.joint else ()
+    refining_moves = ("root", "betas") + (("toes",) if rest else ()) + camera
 
     def residual(own_pose, root_m, shape, toes, shift, copies=1):
         """Pixel residuals [copies * n, 25, 2]; own_pose, root_m, shape, toes and shift (the translation) with
@@ -338,6 +351,13 @@ def anneal(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, root: torch
                 v = p[:, :dp]
                 if at:
                     state.update(zip(("root", "betas", "toes", "transl"), unpack(p, base)[1:]))
+        if s.sample:  # p of the last iteration + H^-1/2 z, H = C C^T: the draw is C^-T z
+            chol = torch.linalg.cholesky(hess)
+            z = torch.randn(n, d, 1, device=device, dtype=torch.float64)
+            p = p + torch.linalg.solve_triangular(chol.transpose(-1, -2), z, upper=True)[..., 0].to(dtype)
+            v = p[:, :dp]
+            if at:
+                state.update(zip(("root", "betas", "toes", "transl"), unpack(p, base)[1:]))
         return v, best
 
     times = anneal_times(model, s.steps, s.schedule, s.start_at)
