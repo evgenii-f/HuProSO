@@ -98,6 +98,9 @@ def main():
     parser.add_argument("--scale", type=float, default=1.0, help="rsgm: factor of the prior energy")
     parser.add_argument("--lr", type=float, help="Adam lr (default: 0.01 for SDS, 0.1 for D-Flow)")
     parser.add_argument("--camera-lr", type=float, help="Adam lr of the camera stage (default: --lr)")
+    parser.add_argument("--pose-optimizer", choices=["adam", "riemannian"], default="adam",
+                        help="SDS priors: the optimizer of the body pose in stage 2 (riemannian: SO3Adam)")
+    parser.add_argument("--pose-lr", type=float, help="lr of --pose-optimizer riemannian (default: --lr)")
     parser.add_argument("--ode-steps", type=int, default=100, help="posedflow: Euler steps of the flow")
     parser.add_argument("--running-weight", type=float, default=50.0, help="D-Flow: weight of the running cost")
     parser.add_argument("--guess-weight", type=float, default=0.75, help="rsgm-dflow: start mix w (PoseD-Flow 0.75)")
@@ -125,7 +128,8 @@ def main():
     posterior = PosteriorSettings(sigma_y=args.sigma_y) if args.sigma_y is not None else None
     settings = FitSettings(lr=args.lr or (0.1 if dflow else 1e-2), camera_lr=args.camera_lr,
                            camera_iters=args.camera_iters,
-                           body_iters=args.body_iters or 100, flip=flip)
+                           body_iters=args.body_iters or 100, flip=flip, pose_optimizer=args.pose_optimizer,
+                           pose_lr=args.pose_lr)
     dflow_settings = DFlowSettings(iters=args.body_iters or 400, running_weight=args.running_weight) if dflow else None
     start = initial(ehf, body, args.protocol, MEAN_PARAMS, None if ehf.boxes is not None else BEND_POSE)
     keypoints = ehf.keypoints.to(args.device)

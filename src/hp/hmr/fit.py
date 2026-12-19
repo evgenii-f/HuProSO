@@ -9,6 +9,9 @@ Stage 2 (len(weights) stages of body_iters steps, one Adam for all of them, lr):
     mean over the batch of  sum_j c_j^2 sum_xy gmof(proj(J_j) - k_j, sigma)
                             + pose_w^2 E_p + angle_w^2 E_a + shape_w^2 |beta|^2
 with the weights of the stage. E_a is SMPLify's angle prior of elbows and knees on the axis-angle coordinates.
+pose_optimizer "riemannian": the body pose of stage 2 is kept as rotations R and moved by SO3Adam (PoseD-Flow's
+RiemannianAdam, hp.models.dflow.SO3Adam: R <- R exp(-pose_lr m / (sqrt(v) + eps)), one second moment per joint), the
+gradient taken at R exp(hat(delta)), delta = 0; root and shape keep Adam with lr. The loss is the same.
 
 Side view: where the shoulders of the keypoints are closer than side_view px, the body stage is run a second time from
 the root orientation turned by 180 degrees about y, and the run with the smaller reprojection loss is kept. flip
@@ -45,6 +48,8 @@ class FitSettings:
     depth_weight: float = 100.0
     side_view: float = 25.0  # px
     flip: str = "batch"  # batch (theirs) | image | none
+    pose_optimizer: str = "adam"  # body pose of stage 2: adam (theirs, per axis-angle coordinate) | riemannian
+    pose_lr: Optional[float] = None  # lr of the riemannian body pose (SO3Adam); None: lr
 
 
 def gmof(x: torch.Tensor, sigma: float) -> torch.Tensor:
@@ -116,15 +121,26 @@ class Fitter:
 
     def _body_stage(self, k2d, conf, root, body_pose, betas, transl, focal, center) -> dict:
         s = self.settings
+        if s.pose_optimizer not in ("adam", "riemannian"):
+            raise ValueError(f"Unknown pose_optimizer '{s.pose_optimizer}'. Use 'adam' or 'riemannian'.")
+        riemannian = s.pose_optimizer == "riemannian"
         root = root.detach().clone().requires_grad_(True)
-        body_pose = body_pose.detach().clone().requires_grad_(True)
+        body_pose = body_pose.detach().clone().requires_grad_(not riemannian)
         betas = betas.detach().clone().requires_grad_(True)
-        optimizer = torch.optim.Adam([body_pose, betas, root], lr=s.lr, betas=(0.9, 0.999))
+        if riemannian:
+            rot = roma.rotvec_to_rotmat(body_pose.reshape(len(body_pose), -1, 3))
+            pose_optimizer = SO3Adam(rot, s.pose_lr or s.lr, betas=(0.9, 0.999))
+            optimizer = torch.optim.Adam([betas, root], lr=s.lr, betas=(0.9, 0.999))
+        else:
+            optimizer = torch.optim.Adam([body_pose, betas, root], lr=s.lr, betas=(0.9, 0.999))
         stages = len(s.pose_weights)
         total = stages * s.body_iters
         for stage in range(stages):
             pose_w, shape_w, angle_w = s.pose_weights[stage], s.shape_weights[stage], s.angle_weights[stage]
             for i in range(s.body_iters):
+                if riemannian:  # the pose at rot exp(hat(delta)), delta = 0: the gradient in the tangent space at rot
+                    delta = torch.zeros(*rot.shape[:2], 3, device=rot.device, dtype=rot.dtype, requires_grad=True)
+                    body_pose = roma.rotmat_to_rotvec(exp_frame(rot, delta)).reshape(len(rot), -1)
                 _, _, joints = self.body(root, body_pose, betas, torch.zeros_like(transl))
                 data = self.reprojection(joints, transl, k2d, conf, focal, center)
                 prior = self.prior.energy(body_pose, stage * s.body_iters + i, total)
@@ -133,7 +149,11 @@ class Fitter:
                 optimizer.zero_grad()
                 loss.backward()
                 optimizer.step()
+                if riemannian:
+                    rot = pose_optimizer.step(rot, delta.grad)
         with torch.no_grad():
+            if riemannian:
+                body_pose = roma.rotmat_to_rotvec(rot).reshape(len(rot), -1)
             _, _, joints = self.body(root, body_pose, betas, torch.zeros_like(transl))
             reprojection = self.reprojection(joints, transl, k2d, conf, focal, center)
         return {"root": root.detach(), "body_pose": body_pose.detach(), "betas": betas.detach(),
