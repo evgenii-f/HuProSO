@@ -21,7 +21,8 @@ SPLITS = ("valid", "test")
 class UsageError(ValueError):
     """A wrong combination of flags or an unknown model: scripts/evaluate.py reports it as a usage error."""
 
-DFLOW_KEYS = ("lr", "running_weight", "steps")  # D-Flow: arguments of completion.run(); the other keys go to the prior
+DFLOW_KEYS = ("lr", "running_weight", "steps", "optimizer")  # D-Flow: arguments of completion.run(); the
+# other keys go to the prior
 
 
 def add_model_arguments(parser: argparse.ArgumentParser) -> None:
@@ -137,8 +138,8 @@ def method_settings(settings: Optional[str] = None, assignments: Iterable[str] =
 def run_spec(path: str, weights: Optional[str] = None, method: Optional[str] = None,
              settings: Optional[dict] = None, default_method: str = "dflow") -> dict:
     """The spec of a run folder or a PoseD-Flow .ckpt with a method and its settings, as the rows of the registry
-    hold them: for D-Flow lr, running_weight and steps under "dflow" and the rest under "prior"; for the other methods
-    all under "prior"."""
+    hold them: for D-Flow lr, running_weight, steps and optimizer under "dflow" and the rest under "prior"; for the
+    other methods all under "prior"."""
     spec = {"posedflow": path} if str(path).endswith(".ckpt") else {"run": path}
     if weights and "run" in spec:
         spec["weights"] = weights

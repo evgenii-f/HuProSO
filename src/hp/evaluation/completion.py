@@ -136,12 +136,15 @@ def summary(m: Dict[str, np.ndarray]) -> Dict[str, float]:
 
 def run(model, gt: torch.Tensor, occlusion: str, k: int = 10, steps: Optional[int] = None, ode_steps: int = 100,
         lr: float = 0.1, running_weight: float = 1e-3, batch: int = BATCH, together: bool = False,
-        progress: bool = True, prior: Optional[dict] = None, method: str = "dflow") -> torch.Tensor:
+        progress: bool = True, prior: Optional[dict] = None, method: str = "dflow",
+        optimizer: str = "adam") -> torch.Tensor:
     """Completions [N, K, 21, 3, 3] of the poses gt [N, 21, 3, 3] by D-Flow on `model` (hp.models.dflow); hypothesis
     k starts from torch.manual_seed(k) in every batch, as theirs. together=True: the K hypotheses of `batch` poses in
     one batch of K * batch (fewer, larger GPU calls; the hypotheses are independent all the same, as Adam works per
-    coordinate), from torch.manual_seed(first pose of the batch): other random draws than theirs. prior: options of
-    the D-Flow prior (hp.models.dflow.prior_of), e.g. the ODE of RSGM: dict(sampler="heun", schedule="edm", ode_steps=25).
+    coordinate and RiemannianAdam per joint), from torch.manual_seed(first pose of the batch): other random draws than
+    theirs. optimizer: of D-Flow, "adam" (per coordinate) or "riemannian" (PoseD-Flow's RiemannianAdam). prior:
+    options of the D-Flow prior (hp.models.dflow.prior_of), e.g. the ODE of RSGM: dict(sampler="heun", schedule="edm",
+    ode_steps=25).
     method="dposer": DPoser's own optimization (hp.models.score_completion) instead of D-Flow, for DPoser or, on
     SO(3), for RSGM; prior then holds the options of the optimization (e.g. dict(t_max=0.025, t_min=0.003, lr=0.02)),
     and steps, ode_steps, lr and running_weight do not apply. method="inpaint": the reverse process of RSGM or DPoser
@@ -165,14 +168,15 @@ def run(model, gt: torch.Tensor, occlusion: str, k: int = 10, steps: Optional[in
             b = len(observed)
             torch.manual_seed(start)
             filled = complete(prior, observed.repeat(k, 1, 1, 1), visible[joints], steps or STEPS.get(occlusion, 200), lr,
-                              running_weight)  # [k * b], hypothesis-major
+                              running_weight, optimizer)  # [k * b], hypothesis-major
             out[start:start + b][:, :, joints] = filled.view(k, b, *filled.shape[1:]).transpose(0, 1).float().cpu()
             if progress:
                 print(f"\r  {occlusion}: poses {start + b} / {len(gt)}", end="", flush=True)
             continue
         for h in range(k):
             torch.manual_seed(h)
-            filled = complete(prior, observed, visible[joints], steps or STEPS.get(occlusion, 200), lr, running_weight)
+            filled = complete(prior, observed, visible[joints], steps or STEPS.get(occlusion, 200), lr, running_weight,
+                              optimizer)
             out[start:start + batch, h][:, joints] = filled.float().cpu()
             if progress:
                 print(f"\r  {occlusion}: poses {start + len(observed)} / {len(gt)}, hypothesis {h + 1} / {k}", end="", flush=True)
