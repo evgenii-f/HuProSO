@@ -237,20 +237,34 @@ def riemannian_adam_dflow(prior, loss_fn: Callable[[torch.Tensor], torch.Tensor]
     bias corrections of Adam and the moments carried over unchanged (their transp is the identity). Their weight
     decay adds wd x to dL/dx, whose skew(x^T x) = 0: it has no effect and is left out. Rotation priors only."""
     x = start.detach().clone()
-    m = torch.zeros(*x.shape[:2], 3, device=x.device, dtype=x.dtype)
-    v = torch.zeros(*x.shape[:2], 1, device=x.device, dtype=x.dtype)
+    optimizer = SO3Adam(x, lr, betas, eps)
     x1 = None
     with torch.enable_grad():
-        for step in range(1, steps + 1):
-            delta = torch.zeros_like(m).requires_grad_(True)
+        for _ in range(steps):
+            delta = torch.zeros(*x.shape[:2], 3, device=x.device, dtype=x.dtype).requires_grad_(True)
             x1, running = prior.generate(exp_frame(x, delta))
             (g,) = torch.autograd.grad(loss_fn(x1) + running_weight * running, delta)
-            s = g / 2
-            m = betas[0] * m + (1 - betas[0]) * s
-            v = betas[1] * v + (1 - betas[1]) * 2 * s.pow(2).sum(-1, keepdim=True)
-            direction = (m / (1 - betas[0] ** step)) / ((v / (1 - betas[1] ** step)).sqrt() + eps)
-            x = exp_frame(x, -lr * direction).detach()
+            x = optimizer.step(x, g)
     return x1.detach()
+
+
+class SO3Adam:
+    """Their RiemannianAdam on SO3Power as a step: given the rotations x [B, J, 3, 3] and the gradient g [B, J, 3] of
+    the loss in the coordinates x exp(hat(delta)) at delta = 0, returns the next x (see riemannian_adam_dflow)."""
+
+    def __init__(self, x: torch.Tensor, lr: float = 0.1, betas=(0.9, 0.999), eps: float = 1e-8):
+        self.lr, self.betas, self.eps, self.count = lr, betas, eps, 0
+        self.m = torch.zeros(*x.shape[:2], 3, device=x.device, dtype=x.dtype)
+        self.v = torch.zeros(*x.shape[:2], 1, device=x.device, dtype=x.dtype)
+
+    def step(self, x: torch.Tensor, g: torch.Tensor) -> torch.Tensor:
+        b1, b2 = self.betas
+        self.count += 1
+        s = g / 2
+        self.m = b1 * self.m + (1 - b1) * s
+        self.v = b2 * self.v + (1 - b2) * 2 * s.pow(2).sum(-1, keepdim=True)
+        direction = (self.m / (1 - b1 ** self.count)) / ((self.v / (1 - b2 ** self.count)).sqrt() + self.eps)
+        return exp_frame(x.detach(), -self.lr * direction).detach()
 
 
 def complete(prior, observed: torch.Tensor, visible: torch.Tensor, steps: int = 200, lr: float = 0.1,

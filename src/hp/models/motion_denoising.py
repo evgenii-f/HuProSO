@@ -35,7 +35,7 @@ import roma
 import torch
 
 from hp.models import igso3
-from hp.models.dflow import DPoserPrior, dflow, geodesic_loss
+from hp.models.dflow import DPoserPrior, SO3Adam, dflow, geodesic_loss
 from hp.models.rsgm import RSGM, exp_frame
 from hp.models.score_completion import _angle2, rsgm_denoise
 
@@ -142,7 +142,7 @@ def dposer_denoise(body_model, noisy: torch.Tensor, init: torch.Tensor, prior=No
                    joints: Optional[Sequence[int]] = None, iterations: int = 3, steps_per_iter: int = 60,
                    t_max: float = 0.25, t_min: float = 0.05, lr: float = 0.03, sds_weight: float = 1.0,
                    temp_weight: float = 1.0, data_decay: float = 1.0, final_steps: int = 0,
-                   post_smooth: float = 0.0) -> torch.Tensor:
+                   post_smooth: float = 0.0, optimizer: str = "adam") -> torch.Tensor:
     """Poses [S, T, 21, 3, 3] of noisy joints [S, T, 22, 3] by DPoser's optimization; init [S, T, 63] the start
     (axis-angle); prior: a DPoser (hp.models.dposer) of the body joints `joints` (None: all 21), an RSGM (the prior
     term on SO(3)^J as rsgm_complete: IGSO(3) noise of Brownian time s(t), RSGM's Tweedie step, squared angles; t in
@@ -152,12 +152,25 @@ def dposer_denoise(body_model, noisy: torch.Tensor, init: torch.Tensor, prior=No
     temporal 10 (1 + i) temp_weight, data 100 / (1 + i^2)^data_decay (data_decay 1: DPoser's decay, 0: constant).
     Adam does not see a common factor of all terms, so only their ratios (and lr) matter. final_steps: steps after the
     last iteration without the prior term, at the weights of the last iteration (0: none, as DPoser). post_smooth:
-    the sigma (frames) of smooth_poses on the result (0: none, as DPoser's default)."""
+    the sigma (frames) of smooth_poses on the result (0: none, as DPoser's default).
+
+    optimizer: "adam" (DPoser's: Adam per coordinate of the axis-angle pose) or "riemannian": the pose kept as
+    rotations R [S T, 21, 3, 3], the gradient taken in the coordinates R exp(hat(delta)) at delta = 0 and the step
+    R <- R exp(-lr m / (sqrt(v) + eps)) of SO3Adam (PoseD-Flow's RiemannianAdam: one second moment per joint, so a
+    joint turns by about lr / sqrt(2) per step, against up to sqrt(3) lr per joint for Adam per coordinate). The body
+    model still gets the axis-angle of R exp(hat(delta)); every term is the same as with Adam."""
     s, t = noisy.shape[:2]
     device = noisy.device if prior is None else prior.device
     noisy = noisy.to(device, torch.float32)
-    pose = init.reshape(s * t, 63).to(device, torch.float32).clone().requires_grad_(True)
-    optimizer = torch.optim.Adam([pose], lr, betas=(0.9, 0.999))
+    if optimizer not in ("adam", "riemannian"):
+        raise ValueError(f"Unknown optimizer '{optimizer}'. Use 'adam' or 'riemannian'.")
+    riemannian = optimizer == "riemannian"
+    pose = init.reshape(s * t, 63).to(device, torch.float32).clone().requires_grad_(not riemannian)
+    if riemannian:
+        rot = roma.rotvec_to_rotmat(pose.view(-1, 21, 3)).detach()
+        optimizer = SO3Adam(rot, lr, betas=(0.9, 0.999))
+    else:
+        optimizer = torch.optim.Adam([pose], lr, betas=(0.9, 0.999))
     total = iterations * steps_per_iter
     schedule = [(it, i) for it in range(iterations) for i in range(steps_per_iter)]
     schedule += [(iterations - 1, None)] * final_steps  # i None: no prior term
@@ -165,6 +178,9 @@ def dposer_denoise(body_model, noisy: torch.Tensor, init: torch.Tensor, prior=No
     with torch.enable_grad():
         for step, (it, i) in enumerate(schedule):
             losses = []
+            if riemannian:  # the pose at rot exp(hat(delta)), delta = 0: the gradient in the tangent space at rot
+                delta = torch.zeros(s * t, 21, 3, device=device, dtype=rot.dtype, requires_grad=True)
+                pose = roma.rotmat_to_rotvec(exp_frame(rot, delta)).reshape(s * t, 63)
             if i is None:
                 pass
             elif isinstance(prior, RSGM):  # the same on SO(3)^J (rsgm_complete): squared angles, RSGM's times
@@ -194,8 +210,12 @@ def dposer_denoise(body_model, noisy: torch.Tensor, init: torch.Tensor, prior=No
             temporal = (v[:, :-1] - v[:, 1:]).norm(dim=-1).mean((1, 2)).sum()
             data = (out.Jtr[:, :BODY_JOINTS].view(s, t, BODY_JOINTS, 3) - noisy).norm(dim=-1).mean((1, 2)).sum()
             losses += [10.0 * (1 + it) * temp_weight * temporal, 100.0 / (1 + it * it) ** data_decay * data]
+            if riemannian:
+                (g,) = torch.autograd.grad(torch.stack(losses).sum(), delta)
+                rot = optimizer.step(rot, g)
+                continue
             optimizer.zero_grad()
             torch.stack(losses).sum().backward()
             optimizer.step()
-    out = roma.rotvec_to_rotmat(pose.detach().view(s, t, 21, 3))
+    out = rot.view(s, t, 21, 3, 3) if riemannian else roma.rotvec_to_rotmat(pose.detach().view(s, t, 21, 3))
     return smooth_poses(out, post_smooth) if post_smooth > 0 else out
