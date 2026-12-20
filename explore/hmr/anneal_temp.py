@@ -56,8 +56,9 @@ def main():
     assert all(r["images"] == images for r in runs.values()), "other images"
     for name, r in runs.items():
         s = r["settings"]
-        assert not s["free_transl"], f"{name}: camera free"
-        assert tuple(s["ignored"]) == ((8,) if name.startswith("n") else ()), f"{name}: MidHip {s['ignored']}"
+        ignored = tuple(s.get("ignored", ()))  # runs older than the option have neither key
+        assert not s.get("free_transl", False), f"{name}: camera free"
+        assert ignored == ((8,) if name.startswith("n") else ()), f"{name}: MidHip {ignored}"
     data = take(full, images)
     fits = {name: {key: r["fitted"][key].reshape(r["particles"], len(images), -1).float() for key in FIT}
             for name, r in runs.items()}
