@@ -99,6 +99,8 @@ def main():
     parser.add_argument("--free-transl", action="store_true", help="the camera translation moves while refining")
     parser.add_argument("--ignore-midhip", action="store_true", help="MidHip out of the data term")
     parser.add_argument("--sample", action="store_true", help="the data step draws from its Laplace approximation")
+    parser.add_argument("--temperature", type=float, default=AnnealSettings.temperature,
+                        help="std of the exploring noise in units of sqrt(s)")
     parser.add_argument("--clean", action="store_true", help="keypoints of the ground-truth body (diagnostic)")
     parser.add_argument("--smc", type=int, metavar="N", help="N exploring particles per image, weighted and "
                         "resampled; --particles of them refine")
@@ -127,6 +129,7 @@ def main():
     settings = AnnealSettings(steps=args.steps, start_at=args.start_at, data_step=args.data_step,
                               sigma_y=args.sigma_y, joint=args.joint, free_transl=args.free_transl,
                               ignored=(8,) if args.ignore_midhip else (), sample=args.sample,
+                              temperature=args.temperature,
                               **(dict(smc=True, explore_particles=args.smc, particles=k) if args.smc else {}))
     print(settings, f"{n} images x {k} particles", flush=True)
     fitter = AnnealFitter(body, FitSettings(camera_lr=0.1), model, settings)

@@ -68,6 +68,11 @@ per joint), which the next two options address (first used in explore/hmr/anneal
     sample: the data step draws its result from its Laplace approximation, N(minimum, H^-1) with H the Gauss-Newton
        Hessian of the objective at the last iteration (all moved coordinates together), instead of taking the
        minimum, at every step; the potential of smc stays the minimum.
+One option scales the fresh noise of the exploring steps (off by default; first used in explore/hmr/anneal_temp.sh):
+    temperature T: eps is IGSO(3) noise of T^2 s(t_next) instead of s(t_next) (at small s the std times T, as
+       reduced-temperature sampling in Glow and S_noise of EDM), while the network is still asked at s(t_next);
+       T < 1 draws the particles closer to the mode the network sees, T = 0 leaves only the start to tell them
+       apart. The repeats use it too.
 The result of a particle is x0_tilde of the last step, with its posterior score
 S = L / (2 sigma_y^2) + |beta|^2 / 2 - log p(x) (log p exact, RSGM.log_prob), by which the particles of an image are
 chosen (hp.hmr.anneal.choose).
@@ -127,6 +132,7 @@ class AnnealSettings:
     free_transl: bool = False  # the camera translation moves while refining
     ignored: tuple = ()  # OpenPose joints left out of the data term besides IGNORED
     sample: bool = False  # the data step draws from its Laplace approximation instead of taking the minimum
+    temperature: float = 1.0  # the std of the fresh noise of the exploring steps, in units of sqrt(s(t_next))
 
 
 def anneal_times(model: RSGM, steps: int, schedule: str, start_at: Optional[float] = None) -> torch.Tensor:
@@ -373,6 +379,12 @@ def anneal(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, root: torch
         log_weight = torch.zeros(explorers, n // explorers, device=device, dtype=torch.float64)
         potential = torch.zeros_like(log_weight)
 
+    def fresh(level):
+        """The fresh noise of an exploring step at the noise level `level`, scaled by the temperature."""
+        if s.temperature == 0:
+            return torch.zeros(n, len(own), 3, device=device, dtype=dtype)
+        return _igso3_noise(model, s.temperature ** 2 * level, (n, len(own))).to(dtype)
+
     def denoise_and_fit(x, t, s_t, refine):
         """One pass at the time t: x0_hat, x0_tilde [n, J, 3, 3], the mean turn of the data step [n], its objective
         [n] (None for adam) and the eigenvalues of I + s H (tweedie)."""
@@ -400,7 +412,7 @@ def anneal(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, root: torch
         refine = step >= exploring
         for again in range(1 if refine else s.explore_repeats):
             if again:
-                x = exp_frame(x0, _igso3_noise(model, s_t, (n, len(own))).to(dtype))
+                x = exp_frame(x0, fresh(s_t))
             x0_hat, x0, turned, objective, eigen = denoise_and_fit(x, t, s_t, refine)
         if trace is not None:
             with torch.no_grad():
@@ -435,7 +447,7 @@ def anneal(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, root: torch
             noise = roma.rotmat_to_rotvec(x0_hat.transpose(-1, -2) @ x)  # the network's estimate, -u
             x = exp_frame(x0, (s_next / s_t) ** 0.5 * noise)
         else:
-            x = exp_frame(x0, _igso3_noise(model, s_next, (n, len(own))).to(dtype))
+            x = exp_frame(x0, fresh(s_next))
     with torch.no_grad():
         loss = loss_of(x0)
         log_p = model.log_prob(x0)

@@ -368,3 +368,15 @@ def test_anneal_sampling_stays_off_the_minimum():
     assert drawn["loss"].mean() > out["loss"].mean()  # a draw of the posterior does not sit at its minimum
     with pytest.raises(ValueError):
         _toy_anneal(rows=1, sample=True, gn_iters=0)
+
+
+def test_anneal_temperature_scales_the_exploring_noise():
+    def spread(out):  # the mean angle between the particles of an image and their first one, rad
+        pose = roma.rotvec_to_rotmat(out["body_pose"].reshape(8, 2, 21, 3))
+        return roma.rotmat_geodesic_distance(pose, pose[:1]).mean()
+
+    hot, _ = _toy_anneal(rows=8, start_at=1.0)
+    same, _ = _toy_anneal(rows=8, start_at=1.0, temperature=1.0)
+    cold, _ = _toy_anneal(rows=8, start_at=1.0, temperature=0.0)
+    assert torch.equal(hot["body_pose"], same["body_pose"])
+    assert torch.isfinite(cold["score"]).all() and spread(cold) < spread(hot)
