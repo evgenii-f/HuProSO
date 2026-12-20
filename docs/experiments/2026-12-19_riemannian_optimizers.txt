@@ -1,0 +1,41 @@
+
+Mesh recovery, 3DPW validation, 330 images, s10 SDS trial 35, seeds 0-2 (mm)
+
+| pose optimizer | PA-MPJPE, mean over seeds (sd) | MPJPE | PCK@50 | - Adam, paired over images [95%] |
+|---|---|---|---|---|
+| Adam (trial 35) | 80.66 (0.39) | 157.60 | 38.91 |  |
+| SO3Adam lr 0.00968 | 80.51 (0.38) | 158.83 | 37.83 | -0.14 [-1.24, +1.05] |
+| SO3Adam lr 0.01936 | 81.07 (0.46) | 156.43 | 39.38 | +0.41 [-0.11, +0.97] |
+| SO3Adam lr 0.03871 | 82.49 (0.21) | 158.32 | 38.40 | +1.84 [+0.11, +3.37] |
+
+Denoising, validation, 200 chunks, s10's tuned settings, SO3Adam - Adam [95%] (mm)
+
+| noise | f | lr | MPJPE SO3Adam / Adam | MPVPE SO3Adam / Adam | d MPJPE | d MPVPE |
+|---|---|---|---|---|---|---|
+| 40mm | 0.5 | 0.0506 | 15.52 / 15.49 | 31.44 / 31.19 | +0.03 [+0.01, +0.05] | +0.25 [+0.17, +0.32] |
+| 40mm | 1 | 0.1013 | 15.47 / 15.49 | 31.18 / 31.19 | -0.03 [-0.04, -0.01] | -0.01 [-0.05, +0.03] |
+| 40mm | 2 | 0.2025 | 15.51 / 15.49 | 31.13 / 31.19 | +0.02 [-0.01, +0.04] | -0.06 [-0.17, +0.05] |
+| 100mm | 0.5 | 0.0517 | 27.79 / 27.67 | 49.10 / 48.17 | +0.12 [+0.07, +0.16] | +0.93 [+0.75, +1.11] |
+| 100mm | 1 | 0.1034 | 27.62 / 27.67 | 47.95 / 48.17 | -0.05 [-0.08, -0.02] | -0.22 [-0.42, -0.01] |
+| 100mm | 2 | 0.2067 | 27.67 / 27.67 | 47.90 / 48.17 | -0.00 [-0.09, +0.08] | -0.26 [-0.88, +0.36] |
+
+Completion, PoseD-Flow's validation poses (posedflow_c10), 1000 poses, K = 10 (MPVPE mm, APD cm)
+
+| row | left_leg | legs | arms | trunk | mean | best of 10 | APD |
+|---|---|---|---|---|---|---|---|
+| PoseD-Flow their protocol, Adam | 87.02 | 107.63 | 112.47 | 42.29 | 87.35 | 56.06 | 4.77 |
+| PoseD-Flow their protocol, RiemannianAdam | 85.12 | 105.35 | 110.66 | 42.36 | 85.87 | 52.90 | 5.06 |
+| RDW b0 s10 dflow t53, RiemannianAdam | 92.26 | 111.27 | 117.30 | 47.26 | 92.02 | 53.90 | 5.80 |
+| RDW b0 s10 dflow t53 lr x2.45, RiemannianAdam | 89.25 | 107.92 | 116.83 | 45.24 | 89.81 | 55.65 | 5.11 |
+| RDW b0 s10 dflow t53, Adam (Optuna trial 53, lr 0.0882) | 87.37 | 107.43 | 115.70 | 45.51 | 89.00 | 54.53 | 5.16 |
+
+PoseD-Flow, RiemannianAdam - Adam, paired over the 1000 poses [95%]: mean -1.48 [-2.02, -0.97], best of 10 -3.16 [-3.74, -2.59], APD +0.29
+
+The Adam trials of the study near these APD values (mean MPVPE mm at APD cm):
+  t52: 87.28 at 4.58
+  t39: 88.46 at 4.79
+  t5: 116.72 at 4.84
+  t49: 90.25 at 5.01
+  t14: 103.24 at 5.08
+  t53: 89.00 at 5.16
+  t24: 95.45 at 6.03
