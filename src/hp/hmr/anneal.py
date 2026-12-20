@@ -96,10 +96,40 @@ from hp.hmr.fit import Fitter, gmof
 from hp.hmr.posterior import UNIT
 from hp.hmr.priors import joints_of
 from hp.models.inpainting import _igso3_noise
-from hp.models.rsgm import RSGM, exp_frame
+from hp.models.rsgm import RSGM
 from hp.models.score_completion import rsgm_denoise
 
 DATA_STEPS = ("tweedie", "isotropic", "adam")
+LINE = (1.0, 0.5, 0.25)  # the cuts of a Gauss-Newton step that its line search tries
+JACOBIAN_ROWS = 1 << 17  # at most this many rows (copies of the batch) in one forward-mode pass of the body model
+_HAT = {}  # (device, dtype) -> [3, 9]: v @ _HAT is hat(v) flattened
+
+
+def rodrigues(v: torch.Tensor) -> torch.Tensor:
+    """exp(hat(v)) [..., 3, 3] of rotation vectors v [..., 3]: I + a hat(v) + b hat(v)^2 with a = sin(t) / t and
+    b = (1 - cos t) / t^2 = 2 (sin(t / 2) / t)^2 of the angle t (no cancellation), and their series below t = 1e-3,
+    so that values and tangents stay finite at 0 (forward and backward AD, vmap). The rotation of
+    roma.rotvec_to_rotmat in about a quarter of its operations, which the data step runs thousands of times."""
+    key = (v.device, v.dtype)
+    if key not in _HAT:
+        hat = torch.zeros(3, 3, 3, dtype=v.dtype)
+        for i, (j, k) in enumerate(((1, 2), (2, 0), (0, 1))):  # hat(e_i): +1 at (k, j), -1 at (j, k)
+            hat[i, k, j], hat[i, j, k] = 1.0, -1.0
+        _HAT[key] = hat.reshape(3, 9).to(v.device)
+    t2 = (v * v).sum(-1)[..., None, None]
+    small = t2 < 1e-6
+    t = torch.where(small, torch.ones_like(t2), t2).sqrt()
+    a = torch.where(small, 1 - t2 / 6, torch.sin(t) / t)
+    half = torch.sin(0.5 * t) / t
+    b = torch.where(small, 0.5 - t2 / 24, 2 * half * half)
+    k = (v @ _HAT[key]).reshape(*v.shape[:-1], 3, 3)
+    return torch.eye(3, device=v.device, dtype=v.dtype) + a * k + b * (k @ k)
+
+
+def exp_frame(x: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """x @ exp(hat(v)) for rotations x [..., 3, 3] and tangent coordinates v [..., 3] (hp.models.rsgm.exp_frame by
+    rodrigues)."""
+    return x @ rodrigues(v)
 
 
 @dataclass
@@ -237,20 +267,21 @@ def anneal(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, root: torch
     exploring_moves = ("root", "betas") + camera if s.joint else ()
     refining_moves = ("root", "betas") + (("toes",) if rest else ()) + camera
 
+    place = torch.tensor([(own + rest).index(j) for j in range(21)], device=device)  # [own, rest] -> the 21 joints
+
+    def rep(v, copies):
+        return v.repeat(copies, *[1] * (v.dim() - 1)) if copies > 1 else v
+
     def residual(own_pose, root_m, shape, toes, shift, copies=1):
         """Pixel residuals [copies * n, 25, 2]; own_pose, root_m, shape, toes and shift (the translation) with
         copies * n rows."""
-        rep = (lambda v: v.repeat(copies, *[1] * (v.dim() - 1))) if copies > 1 else (lambda v: v)
-        pose = rep(start).clone()
-        pose[:, own] = own_pose
-        if rest:
-            pose[:, rest] = toes
+        pose = (torch.cat([own_pose, toes], 1) if rest else own_pose)[:, place]
         joints = body(root_m, pose, shape)
-        return project(joints + shift[:, None], rep(focal), rep(center)) - rep(k2d)
+        return project(joints + shift[:, None], rep(focal, copies), rep(center, copies)) - rep(k2d, copies)
 
-    def data_loss(e):
-        """L [n] of the pixel residuals e [n, 25, 2]."""
-        return (weight * gmof(e, s.sigma).sum(-1)).sum(-1) * depth
+    def data_loss(e, copies=1):
+        """L [copies * n] of the pixel residuals e [copies * n, 25, 2]."""
+        return (rep(weight, copies) * gmof(e, s.sigma).sum(-1)).sum(-1) * rep(depth, copies)
 
     def loss_of(own_pose):
         return data_loss(residual(own_pose, *(state[key] for key in ("root", "betas", "toes", "transl"))))
@@ -296,44 +327,48 @@ def anneal(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, root: torch
             xb, root_b, shape_b, toes_b, transl_b = base
             own_pose = exp_frame(xb, p[:, :dp].reshape(len(p), -1, 3))
             if "root" in at:
-                root_b = root_b @ roma.rotvec_to_rotmat(p[:, at["root"]])
+                root_b = root_b @ rodrigues(p[:, at["root"]])
             if "betas" in at:
                 shape_b = shape_b + p[:, at["betas"]]
             if "toes" in at:
-                toes_b = toes_b @ roma.rotvec_to_rotmat(p[:, at["toes"]].reshape(len(p), nr, 3))
+                toes_b = toes_b @ rodrigues(p[:, at["toes"]].reshape(len(p), nr, 3))
             if "transl" in at:
                 transl_b = transl_b + p[:, at["transl"]]
             return own_pose, root_b, shape_b, toes_b, transl_b
 
-        def objective(p, base):
-            moved = unpack(p, base)
-            dv = (p[:, :dp] - u).double()
-            f = data_loss(residual(*moved)).double() / (2 * s.sigma_y ** 2)
-            f = f + 0.5 * (dv[:, None] @ precision @ dv[..., None])[:, 0, 0]
-            return f + 0.5 * moved[2].pow(2).sum(-1).double() if "betas" in at else f
+        def value(e, shape, p, copies=1):
+            """The objective [copies * n] (float64) of the residuals e [copies * n, 25, 2] at the points p, the copies
+            of the batch one after another, with the shape `shape` of p."""
+            dv = (p[:, :dp] - rep(u, copies)).double().reshape(copies, n, dp)
+            f = data_loss(e, copies).double() / (2 * s.sigma_y ** 2)
+            f = f + 0.5 * (dv[..., None, :] @ precision @ dv[..., None]).reshape(-1)
+            return f + 0.5 * shape.pow(2).sum(-1).double() if "betas" in at else f
 
-        def jacobian(p, base, chunk=32):
-            """d residual / d p [n, 50, d] by forward-mode AD, the batch repeated once per coordinate of p."""
-            blocks = []
+        def linearize(p, base):
+            """The residuals [n, 25, 2] at p and d residual / d p [n, 50, d], by forward-mode AD: the batch repeated
+            once per coordinate of p, in as few passes of the body model as JACOBIAN_ROWS allows."""
+            chunk, blocks = max(1, min(d, JACOBIAN_ROWS // n)), []
             for lo in range(0, d, chunk):
                 c = min(chunk, d - lo)
-                copies = tuple(b.repeat(c, *[1] * (b.dim() - 1)) for b in base)
+                copies = tuple(rep(b, c) for b in base)
                 tangent = torch.zeros(c, n, d, device=device, dtype=dtype)
                 index = torch.arange(c, device=device)
                 tangent[index, :, lo + index] = 1.0
                 with fwAD.dual_level():
-                    dual = fwAD.make_dual(p.repeat(c, 1), tangent.reshape(c * n, d))
-                    e = residual(*unpack(dual, copies), copies=c)
-                    blocks.append(fwAD.unpack_dual(e).tangent.reshape(c, n, 50))
-            return torch.cat(blocks).permute(1, 2, 0)
+                    dual = fwAD.make_dual(rep(p, c), tangent.reshape(c * n, d))
+                    e = fwAD.unpack_dual(residual(*unpack(dual, copies), copies=c))
+                    blocks.append(e.tangent.reshape(c, n, 50))
+                    if not lo:
+                        at_p = e.primal[:n]
+            return at_p, torch.cat(blocks).permute(1, 2, 0)
 
         with torch.no_grad():
             for _ in range(s.gn_iters):
                 base = (x, state["root"], state["betas"], state["toes"], state["transl"])
                 p = torch.zeros(n, d, device=device, dtype=dtype)
                 p[:, :dp] = v
-                e = residual(*unpack(p, base)).reshape(n, 50).double()
-                jac = jacobian(p, base).double()
+                at_p, jac = linearize(p, base)
+                e, jac = at_p.reshape(n, 50).double(), jac.double()
                 w = (weight[..., None] * depth[:, None, None]).expand(n, 25, 2).reshape(n, 50).double()
                 w = w * s.sigma ** 4 / (s.sigma ** 2 + e ** 2) ** 2  # GMoF by reweighting
                 hess = torch.einsum("nkd,nk,nke->nde", jac, w, jac) / s.sigma_y ** 2
@@ -343,14 +378,17 @@ def anneal(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, root: torch
                 hess.diagonal(dim1=1, dim2=2)[:, dp:] += 1.0  # shape: N(0, I); the others: no prior, a unit damping
                 if "betas" in at:
                     grad[:, at["betas"]] += state["betas"].double()
-                step = -torch.linalg.solve(hess, grad).to(dtype)
+                step = -torch.linalg.solve_ex(hess, grad)[0].to(dtype)  # no error check: no sync with the host
                 turns = [step[:, :dp].reshape(n, -1, 3).norm(dim=-1)]
                 turns += [step[:, at[key]].reshape(n, -1, 3).norm(dim=-1) for key in ("root", "toes") if key in at]
                 biggest = torch.cat(turns, 1).max(1).values
                 step = step * (s.max_turn / biggest.clamp_min(1e-12)).clamp(max=1.0)[:, None]
-                best, share = objective(p, base), torch.zeros(n, device=device, dtype=torch.float64)
-                for a in (1.0, 0.5, 0.25):
-                    f = objective(p + a * step, base)
+                shape = (lambda q, b: b + q[:, at["betas"]]) if "betas" in at else (lambda q, b: b)
+                best = value(at_p, shape(p, state["betas"]), p)
+                share = torch.zeros(n, device=device, dtype=torch.float64)
+                tries = torch.cat([p + a * step for a in LINE])  # all cuts in one pass of the body model
+                moved = unpack(tries, tuple(rep(b, len(LINE)) for b in base))
+                for a, f in zip(LINE, value(residual(*moved, copies=len(LINE)), moved[2], tries, len(LINE)).view(-1, n)):
                     share = torch.where(f < best, a, share)
                     best = torch.minimum(f, best)
                 p = p + share.to(dtype)[:, None] * step

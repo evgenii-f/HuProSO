@@ -12,6 +12,9 @@ validation set (the cost of a procedure does not depend on the images; the test 
 The clock is read after torch.cuda.synchronize(). Nothing is chosen here; it measures cost only.
 
     CUDA_VISIBLE_DEVICES=0 PYTHONPATH=src python explore/hmr/speed.py --device cuda:0 --out ~/data/experiments/hmr/speed/ws1_gpu0.json
+The anneal again after its code was made faster (explore/hmr/anneal_equivalence.py), as in the tests (800 rows) and
+with all 100 images in one batch (3200), run by explore/hmr/anneal_equivalence.sh:
+    python explore/hmr/speed.py --rows anneal_k8 anneal_k1 --anneal-rows 3200 --device cuda:0 --out ~/data/experiments/hmr/speed/ws1_gpu0_fast_3200.json
     PYTHONPATH=src python explore/hmr/speed.py --device cpu --limit 2 --single 1 --quick --out /tmp/speed_smoke.json  # smoke
 """
 import argparse
@@ -50,8 +53,9 @@ def sync(device):
 class Row:
     """One procedure: fit(data) -> (fitted rows, particles per image)."""
 
-    def __init__(self, name, body, device, quick):
+    def __init__(self, name, body, device, quick, anneal_rows=ANNEAL_ROWS):
         self.name, self.body, self.device, self.quick = name, body, device, quick
+        self.anneal_rows = anneal_rows
         if name.startswith("anneal"):
             particles = 8 if name == "anneal_k8" else 1
             options = {**CHOSEN["smc_t050"][1], "particles": particles}
@@ -80,7 +84,7 @@ class Row:
     def fit(self, data, warm=False):
         """Fitted rows of data (particle-major for the anneal), batched as in the tests."""
         fitter = self.fitter(warm)
-        size = max(1, ANNEAL_ROWS // self.settings.explore_particles) if self.name.startswith("anneal") else len(data)
+        size = max(1, self.anneal_rows // self.settings.explore_particles) if self.name.startswith("anneal") else len(data)
         parts = []
         for lo in range(0, len(data), size):
             images = list(range(lo, min(lo + size, len(data))))
@@ -113,6 +117,8 @@ def main():
     parser.add_argument("--limit", type=int, default=100, help="first n images in the batch run")
     parser.add_argument("--single", type=int, default=3, help="images timed one at a time")
     parser.add_argument("--quick", action="store_true", help="a few iterations only (smoke test of the code)")
+    parser.add_argument("--anneal-rows", type=int, default=ANNEAL_ROWS,
+                        help="exploring rows per batch of the anneal (800: 25 images, as the EHF test)")
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
     out = Path(args.out).expanduser()
@@ -123,10 +129,10 @@ def main():
     body = SMPLX(device=args.device)
     gpu = torch.cuda.get_device_name(args.device) if args.device.startswith("cuda") else platform.processor()
     record = {"host": platform.node(), "gpu": gpu, "torch": torch.__version__, "images": len(data),
-              "quick": args.quick, "rows": {}}
+              "quick": args.quick, "anneal_rows": args.anneal_rows, "rows": {}}
     print(f"{record['host']}, {gpu}, torch {torch.__version__}, {len(data)} images", flush=True)
     for name in args.rows:
-        row = Row(name, body, args.device, args.quick)
+        row = Row(name, body, args.device, args.quick, args.anneal_rows)
         row.fit(take(data, [0]), warm=True)  # warm-up: kernels, caches
         seconds, peak, fits = timed(row, data, args.device)
         one = score(body, {key: v.reshape(-1, *v.shape[2:]) for key, v in fits.items()},

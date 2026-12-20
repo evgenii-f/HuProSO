@@ -380,3 +380,22 @@ def test_anneal_temperature_scales_the_exploring_noise():
     cold, _ = _toy_anneal(rows=8, start_at=1.0, temperature=0.0)
     assert torch.equal(hot["body_pose"], same["body_pose"])
     assert torch.isfinite(cold["score"]).all() and spread(cold) < spread(hot)
+
+
+def test_rodrigues_matches_roma_with_tangents_at_zero():
+    import torch.autograd.forward_ad as fwAD
+
+    from hp.hmr.anneal import rodrigues
+
+    torch.manual_seed(0)
+    v = torch.cat([torch.zeros(1, 3), 1e-5 * torch.randn(10, 3), 1e-3 * torch.randn(10, 3), torch.randn(100, 3)])
+    v = v.double()
+    assert torch.allclose(rodrigues(v), roma.rotvec_to_rotmat(v), atol=1e-12)
+    dv = torch.randn_like(v)
+    with fwAD.dual_level():
+        ours = fwAD.unpack_dual(rodrigues(fwAD.make_dual(v, dv))).tangent
+        theirs = fwAD.unpack_dual(roma.rotvec_to_rotmat(fwAD.make_dual(v, dv))).tangent
+    assert torch.allclose(ours, theirs, atol=1e-9)
+    grad = v.clone().requires_grad_(True)
+    rodrigues(grad).sum().backward()
+    assert torch.isfinite(grad.grad).all()

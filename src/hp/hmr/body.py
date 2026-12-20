@@ -86,33 +86,75 @@ class SMPLX:
         return torch.einsum("jv,bvc->bjc", self.j_regressor.to(vertices.dtype), vertices)
 
 
+KEPT = 25  # the joints the keypoints need: the body 0 ... 21, then jaw and eyes (at rest), which skin face vertices
+
+
 class KeypointBody:
-    """The OpenPose joints of SMPLX alone, from rotations: the same linear blend skinning on the skeleton and the 11
-    vertices the keypoints need instead of all 10475 (a fitting that never looks at the mesh)."""
+    """The OpenPose joints of SMPLX alone, from rotations: the same linear blend skinning as SMPLX, on the 25 joints
+    and the 11 vertices the keypoints need instead of all 55 and 10475 (a fitting that never looks at the mesh). The
+    hands carry no skinning weight and no pose blend shape on these vertices, and jaw and eyes stay at rest, so they
+    drop out exactly (checked here). The kinematic chain runs level by level of the tree (8 batched steps, not one
+    per joint), with parents known on the host: no device-to-host sync, which human_body_prior's lbs makes at every
+    joint (it indexes a Python list with a tensor)."""
 
     def __init__(self, body: SMPLX):
         from human_body_prior.body_model.lbs import blend_shapes, vertices2joints
 
-        m, v = body.model, torch.as_tensor(VERTEX_JOINTS, device=body.device)
+        m, device = body.model, body.device
+        v = torch.as_tensor(VERTEX_JOINTS, device=device)
         template, shapes = m.init_v_template, m.shapedirs[..., :10]
-        self.template, self.shapes = template[:, v], shapes[v]
-        self.posedirs = m.posedirs.reshape(len(m.posedirs), -1, 3)[:, v].reshape(len(m.posedirs), -1)
-        self.weights = m.weights[v]
-        self.parents, self.regressor = m.kintree_table[0].long(), m.J_regressor
-        self.joints0 = vertices2joints(m.J_regressor, template)  # [1, 55, 3]
-        unit = blend_shapes(torch.eye(10, device=body.device, dtype=template.dtype), shapes)
-        self.joint_shapes = vertices2joints(m.J_regressor, unit)  # [10, 55, 3]
-        self.hands = roma.rotvec_to_rotmat(body.hands.reshape(30, 3))
-        self.device = body.device
+        weights = m.weights[v]  # [11, 55]
+        posedirs = m.posedirs.reshape(len(m.posedirs), -1, 3)[:, v]  # [9 * 54, 11, 3], joint-major
+        if weights[:, KEPT:].abs().max() > 0 or posedirs[9 * (KEPT - 1):].abs().max() > 0:
+            raise ValueError("the hands move the keypoint vertices of this model: KeypointBody does not apply.")
+        parents = [int(p) for p in m.kintree_table[0][:KEPT].tolist()]
+        depth = [0] * KEPT
+        for j in range(1, KEPT):
+            if not 0 <= parents[j] < j:
+                raise ValueError("the kinematic tree is not ordered parent first.")
+            depth[j] = depth[parents[j]] + 1
+        order = sorted(range(KEPT), key=lambda j: (depth[j], j))  # the joints level by level
+        at = {j: i for i, j in enumerate(order)}
+        starts = [depth.count(d) for d in range(max(depth) + 1)]
+        starts = [sum(starts[:d]) for d in range(len(starts) + 1)]  # level d is order[starts[d]:starts[d + 1]]
+        self.levels = []  # (first, last + 1) in `order`, and the parents' places in the level above
+        for d in range(1, max(depth) + 1):
+            places = [at[parents[order[i]]] - starts[d - 1] for i in range(starts[d], starts[d + 1])]
+            self.levels.append((starts[d], starts[d + 1], torch.tensor(places, device=device)))
+        self.order = torch.tensor(order, device=device)
+        self.back = torch.tensor([at[j] for j in range(KEPT)], device=device)  # level order -> joint order
+        self.parent = torch.tensor([max(p, 0) for p in parents], device=device)
+        self.has_parent = torch.tensor([[0.0]] + [[1.0]] * (KEPT - 1), device=device, dtype=template.dtype)
+        self.template, self.shapes = template[0, v], shapes[v]  # [11, 3], [11, 3, 10]
+        self.posedirs = posedirs[:9 * 21].reshape(9 * 21, -1)  # [189, 33]: the body joints 1 ... 21
+        self.weights = weights[:, order]  # [11, 25], level order
+        self.joints0 = vertices2joints(m.J_regressor, template)[:, :KEPT]  # [1, 25, 3]
+        unit = blend_shapes(torch.eye(10, device=device, dtype=template.dtype), shapes)
+        self.joint_shapes = vertices2joints(m.J_regressor, unit)[:, :KEPT]  # [10, 25, 3]
+        # the 25 keypoints in the output of __call__: the joints 0 ... 24, then the 11 vertices
+        self.pick = torch.tensor([i if i < 55 else KEPT + i - 55 for i in OPENPOSE_FROM_SMPLX], device=device)
+        self.device = device
 
     def __call__(self, root: torch.Tensor, body: torch.Tensor, betas: torch.Tensor) -> torch.Tensor:
         """OpenPose joints [B, 25, 3] without translation, of root [B, 3, 3], body [B, 21, 3, 3], betas [B, 10]."""
-        from human_body_prior.body_model.lbs import lbs
-
-        n = len(root)
-        face = torch.eye(3, device=root.device, dtype=root.dtype).expand(n, 3, 3, 3)  # jaw and eyes at rest
-        pose = torch.cat([root[:, None], body, face, self.hands.expand(n, -1, -1, -1)], 1)
-        joints = self.joints0 + torch.einsum("bk,kjc->bjc", betas, self.joint_shapes)
-        vertices, joints = lbs(betas, pose, self.template, self.shapes, self.posedirs, self.regressor,
-                               self.parents, self.weights, joints=joints, pose2rot=False, dtype=root.dtype)
-        return torch.cat([joints, vertices], 1)[:, OPENPOSE_FROM_SMPLX]
+        n, dtype = len(root), root.dtype
+        eye = torch.eye(3, device=root.device, dtype=dtype)
+        rot = torch.cat([root[:, None], body, eye.expand(n, KEPT - 22, 3, 3)], 1)  # jaw and eyes at rest
+        joints = self.joints0.to(dtype) + torch.einsum("bk,kjc->bjc", betas, self.joint_shapes.to(dtype))
+        offset = joints - joints[:, self.parent] * self.has_parent.to(dtype)  # to the parent; the root: its place
+        rot, offset = rot[:, self.order], offset[:, self.order]  # level order
+        turned, placed = [rot[:, :1]], [offset[:, :1]]  # the global rotation and position of each joint
+        for first, stop, places in self.levels:
+            parent_rot, parent_pos = turned[-1][:, places], placed[-1][:, places]
+            turned.append(parent_rot @ rot[:, first:stop])
+            placed.append(parent_pos + (parent_rot @ offset[:, first:stop, :, None])[..., 0])
+        turned, placed = torch.cat(turned, 1), torch.cat(placed, 1)  # [B, 25, 3, 3], [B, 25, 3]
+        shift = placed - (turned @ joints[:, self.order, :, None])[..., 0]  # the rigid motion of each joint
+        weights = self.weights.to(dtype)
+        skin_rot = torch.einsum("vj,bjkl->bvkl", weights, turned)
+        skin_shift = torch.einsum("vj,bjk->bvk", weights, shift)
+        pose_feature = (body - eye).reshape(n, -1)
+        rest = (self.template.to(dtype) + torch.einsum("bl,vkl->bvk", betas, self.shapes.to(dtype))
+                + (pose_feature @ self.posedirs.to(dtype)).reshape(n, -1, 3))
+        vertices = (skin_rot @ rest[..., None])[..., 0] + skin_shift
+        return torch.cat([placed[:, self.back], vertices], 1)[:, self.pick]
