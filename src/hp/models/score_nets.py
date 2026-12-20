@@ -28,6 +28,19 @@ Every component can be switched off, for the ablation of what makes the network 
 With everything off (time_in="input", time_embed="scalar", residual, norm and zero_init off, dropout 0) it is a plain
 MLP of 1 + 2 B layers with the level at the input, as RSGM's net="mlp".
 (Which level, log s or t, is RSGM's choice: its net_level.)
+
+mp=True: the magnitude-preserving network of EDM2 (Karras et al. 2024, "Analyzing and Improving the Training Dynamics
+of Diffusion Models"; ported from NVlabs/edm2, training/networks_edm2.py), for the configuration of fact_RDW (the
+level at the input, no norm, the input in the first layer only):
+  - MPLinear: no bias; the weight of every output unit is kept on the unit sphere (forced weight normalization: in
+    training each forward pass first writes normalize(w) back into the parameter, so Adam's step is followed by a
+    projection back onto the product of spheres) and used as w / |w| * gain / sqrt(fan_in) times sqrt(fan_in), i.e.
+    a unit-norm row: the output keeps the scale of a unit-variance input;
+  - mp_silu(x) = silu(x) / 0.596 (unit variance for a unit-normal input);
+  - the residual h <- mp_sum(h, h1, 0.3) = (0.7 h + 0.3 h1) / sqrt(0.7^2 + 0.3^2) instead of h + h1;
+  - the input is cat(sqrt(3) features, level, 1) (rotation entries have rms 1/sqrt(3); the constant 1 stands in for
+    the biases), and the output is MPLinear(h) times a learned gain that starts at 0 (EDM2's out_gain).
+Weight decay must be 0 with it (the norm of the weights is fixed), see hp.training.trainer.
 """
 import math
 
@@ -42,6 +55,37 @@ def timestep_embedding(levels: torch.Tensor, dim: int, max_positions: int = 10_0
     angles = levels.float()[:, None] * freqs[None, :]
     emb = torch.cat([torch.sin(angles), torch.cos(angles)], dim=1)
     return nn.functional.pad(emb, (0, 1)) if dim % 2 else emb
+
+
+def normalize(w: torch.Tensor, eps: float = 1e-4) -> torch.Tensor:
+    """Every row of w [out, in] scaled to rms 1 (norm sqrt(in)), as EDM2's normalize."""
+    norm = torch.linalg.vector_norm(w, dim=1, keepdim=True, dtype=torch.float32)
+    norm = torch.add(eps, norm, alpha=math.sqrt(1 / w.shape[1]))
+    return w / norm.to(w.dtype)
+
+
+def mp_silu(x: torch.Tensor) -> torch.Tensor:
+    return nn.functional.silu(x) / 0.596
+
+
+def mp_sum(a: torch.Tensor, b: torch.Tensor, t: float = 0.3) -> torch.Tensor:
+    return a.lerp(b, t) / math.sqrt((1 - t) ** 2 + t ** 2)
+
+
+class MPLinear(nn.Module):
+    """EDM2's MPConv for vectors: no bias, forced weight normalization in training, unit-norm rows in use."""
+
+    def __init__(self, width_in: int, width_out: int):
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(width_out, width_in))
+
+    def forward(self, x: torch.Tensor, gain=1.0) -> torch.Tensor:
+        w = self.weight.to(torch.float32)
+        if self.training:
+            with torch.no_grad():
+                self.weight.copy_(normalize(w))  # forced weight normalization
+        w = normalize(w) * (gain / math.sqrt(w.shape[1]))  # differentiable through the norm too, as EDM2
+        return x @ w.to(x.dtype).t()
 
 
 # The band of time_embed="fitted", in periods per unit of RSGM's level c = log(s) / 4 (net_level="log_s"). c runs from
@@ -88,8 +132,21 @@ class _Layer(nn.Module):
 class TimeResNet(nn.Module):
     def __init__(self, dim_in: int, dim_out: int, width: int = 1024, blocks: int = 2, embed: int = 256,
                  dropout: float = 0.0, time_in: str = "layers", time_embed: str = "sinusoidal", residual: bool = True,
-                 norm: bool = True, zero_init: bool = True, input_in: str = "first", input_embed: int = 128):
+                 norm: bool = True, zero_init: bool = True, input_in: str = "first", input_embed: int = 128,
+                 mp: bool = False):
         super().__init__()
+        self.mp = mp
+        if mp:  # the magnitude-preserving network (module doc)
+            if time_in != "input" or time_embed != "scalar" or norm or input_in != "first" or not residual:
+                raise ValueError("mp=True is made for time_in='input', time_embed='scalar', norm=False, "
+                                 "input_in='first' and residual=True (the configuration of fact_RDW).")
+            self.first = MPLinear(dim_in + 2, width)
+            self.blocks = nn.ModuleList(nn.ModuleList([MPLinear(width, width) for _ in range(2)])
+                                        for _ in range(blocks))
+            self.last = MPLinear(width, dim_out)
+            self.out_gain = nn.Parameter(torch.zeros([]))
+            self.dropout = nn.Dropout(dropout)
+            return
         if time_in not in ("layers", "input") or time_embed not in ("sinusoidal", "fitted", "scalar"):
             raise ValueError(f"time_in must be 'layers' or 'input', time_embed 'sinusoidal', 'fitted' or 'scalar'; "
                              f"got {time_in}, {time_embed}.")
@@ -112,6 +169,15 @@ class TimeResNet(nn.Module):
 
     def forward(self, features: torch.Tensor, level: torch.Tensor) -> torch.Tensor:
         """features [B, dim_in], level [B] (the noise level) -> [B, dim_out]."""
+        if self.mp:
+            ones = torch.ones_like(features[:, :1])
+            h = mp_silu(self.first(torch.cat([math.sqrt(3) * features, level[:, None].to(features.dtype), ones], 1)))
+            for block in self.blocks:
+                h1 = h
+                for layer in block:
+                    h1 = self.dropout(mp_silu(layer(h1)))
+                h = mp_sum(h, h1, 0.3)
+            return self.last(h, gain=self.out_gain)
         if self.time_embed == "fitted":  # of c = log(s) / 4 itself, at the frequencies FITTED_PERIODS
             temb = self.time(fitted_embedding(level, self.embed).to(features.dtype))
         elif self.time is not None:

@@ -257,6 +257,18 @@ ANISO.add("mace_g_x")
 ANISO_X.add("mace_g_x")
 # fact_RDW one step further along width, the strongest factor of the factorial for inpainting
 CONFIGS["fact_RDW_w2048"] = CONFIGS["fact_RDW"] + ["model.args.net_width=2048"]
+# EDM2's training (Karras et al. 2024; docs/experiments/2026-12-19_riemannian_optimizers.md, the EDM2 section):
+# fact_RDW_phema is fact_RDW as it is plus the post-hoc EMA (two power-function profiles, snapshots every 1000 steps),
+# to separate the EMA from the rest; edm2_RDW_lr<lr> is fact_RDW with the magnitude-preserving network (weights on the
+# unit sphere, no biases, mp_silu, mp_sum residuals, output gain), Adam (0.9, 0.99) without weight decay or clipping,
+# EDM2's inverse square root decay of the lr after 2000 steps with 150 steps of ramp-up (6.7% and 0.5% of the run, as
+# EDM2's 70k and 10 Mimg of its 1M steps) and the same post-hoc EMA. Run under ~/data/experiments/edm2.
+PHEMA = ["train.phema_stds=[0.05, 0.1]", "train.phema_every=1000"]
+CONFIGS["fact_RDW_phema"] = CONFIGS["fact_RDW"] + PHEMA
+EDM2 = ["model.args.net_mp=true", "train.optimizer=adam", "train.weight_decay=0.0", "train.adam_betas=[0.9, 0.99]",
+        "train.clip_grad_norm=null", "train.scheduler=isqrt", "train.lr_ref_steps=2000", "train.warmup_steps=150"]
+for lr in ("3e-3", "1e-2", "3e-2"):
+    CONFIGS[f"edm2_RDW_lr{lr}"] = CONFIGS["fact_RDW"] + EDM2 + PHEMA + [f"train.lr={lr}"]
 # The data-weighting study (explore/evaluation/data_weighting/rarity.py): the network of fact_RDW of the factorial
 # (abl_base with residual, dropout 0.1 and width 1024, data on the device), the poses drawn in proportion to their
 # rarity, softly (ESS 0.7 N) or strongly (ESS 0.4 N); the uniform baseline is fact_RDW_s10 of the factorial.

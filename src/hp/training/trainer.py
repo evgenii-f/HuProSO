@@ -13,6 +13,11 @@ the poses of a batch one by one on the CPU and copies them: the same sampling (e
 batch smaller), without the CPU in the loop, which otherwise is what a small network on a GPU waits for. tf32: the
 float32 matrix products of the network on cuda in TF32 (faster, with a 10-bit mantissa in the products).
 
+EDM2's training (Karras et al. 2024; hp.models.score_nets mp=True, hp.training.phema): adam_betas (EDM2: 0.9, 0.99),
+scheduler="isqrt" (lr / sqrt(max(step / lr_ref_steps, 1)) after warmup_steps of linear ramp-up) and the post-hoc EMA
+(phema_stds: the profiles kept, their snapshots saved every phema_every steps into <run>/phema; the EMA of any width is
+reconstructed afterwards by hp.training.phema). With a magnitude-preserving network the weight decay must be 0.
+
 sample_weights (with data_on_device): a file with a tensor [N] of non-negative weights, one per training pose in the
 order of the dataset; every pass draws N poses with replacement, pose i with probability w_i / sum w, instead of a
 permutation (docs/data_weighting.md). The loss is not reweighted: the model learns the weighted distribution.
@@ -40,6 +45,7 @@ STOP_FILE, STOP_FILE_EVERY = "STOP", 50
 
 from hp.models.base import PoseModel
 from hp.models.io import plain_build_args, save_model
+from hp.training.phema import SNAPSHOT, SNAPSHOTS, PowerFunctionEMA
 
 STATE_FILE = "train_state.pt"  # next to model.json and the weights: what is needed to go on training
 STATE_FORMAT = 1
@@ -47,7 +53,7 @@ METRIC_FILE = "metric.json"  # in a checkpoint: what it is ranked by, see TrainC
 CHECKPOINT = re.compile(r"checkpoint_(\d{6})")
 # settings of the optimization: they must not change when a run is resumed (the learning rate schedule depends on them)
 LOCKED = ("max_iterations", "batch_size", "lr", "optimizer", "weight_decay", "scheduler", "lr_step_fraction", "lr_gamma",
-          "warmup_steps", "clip_grad_norm", "ema_decay")
+          "warmup_steps", "clip_grad_norm", "ema_decay", "adam_betas", "lr_ref_steps", "phema_stds", "phema_every")
 OPTIMIZERS = {"adam": torch.optim.Adam, "adamw": torch.optim.AdamW, "radam": torch.optim.RAdam}
 DEFAULT_WEIGHT_DECAY = {"adam": 0.0, "adamw": 0.01, "radam": 0.0}  # the defaults of torch.optim.Adam, AdamW and RAdam
 
@@ -61,12 +67,16 @@ class TrainConfig:
     # adam: an L2 penalty added to the gradient; adamw: the weights shrink by lr * weight_decay every step.
     # None: the PyTorch default of the optimizer (adam 0, adamw 0.01); the config holds the resolved value afterwards
     weight_decay: Optional[float] = None
-    scheduler: str = "step"  # "step" as in the paper, "cosine" (decay to 0 after a linear warm-up), or "none"
+    scheduler: str = "step"  # "step" as in the paper, "cosine" (decay to 0 after a linear warm-up), "isqrt" (EDM2), or "none"
     lr_step_fraction: float = 0.7  # StepLR: the learning rate decays at multiples of this share of max_iterations
     lr_gamma: float = 0.5
-    warmup_steps: int = 0  # cosine: steps of the linear warm-up
+    warmup_steps: int = 0  # cosine, isqrt: steps of the linear warm-up
+    lr_ref_steps: int = 0  # isqrt: the lr is divided by sqrt(step / lr_ref_steps) after this step (0: constant)
+    adam_betas: Optional[List[float]] = None  # the betas of the Adam family; None: PyTorch's (0.9, 0.999)
     clip_grad_norm: Optional[float] = 1.0  # None: no clipping
     ema_decay: Optional[float] = None  # e.g. 0.999; None: no EMA
+    phema_stds: Optional[List[float]] = None  # post-hoc EMA (module doc), e.g. [0.05, 0.1]; None: none
+    phema_every: int = 1000  # steps between its snapshots
     valid_interval: int = 500
     checkpoint_every: int = 1000  # 0: only the final checkpoint
     keep_last: int = 3  # the newest checkpoints kept, the others are deleted unless they are among the best
@@ -95,7 +105,8 @@ def make_optimizer(parameters, config: "TrainConfig") -> torch.optim.Optimizer:
         raise ValueError(f"Unknown optimizer '{config.optimizer}'. Use {' or '.join(repr(k) for k in OPTIMIZERS)}.")
     if not config.weight_decay >= 0:
         raise ValueError(f"weight_decay must be >= 0, got {config.weight_decay}.")
-    return OPTIMIZERS[config.optimizer](parameters, lr=config.lr, weight_decay=config.weight_decay)
+    extra = {} if config.adam_betas is None else {"betas": tuple(config.adam_betas)}
+    return OPTIMIZERS[config.optimizer](parameters, lr=config.lr, weight_decay=config.weight_decay, **extra)
 
 
 @dataclass
@@ -238,6 +249,7 @@ class Trainer:
             file = folder / "weights_ema.pt" if (folder / "weights_ema.pt").is_file() else folder / "weights.pt"
             self.model.load_state_dict(torch.load(file, map_location=c.device, weights_only=True))
         self.ema = EMA(self.model, c.ema_decay) if c.ema_decay else None
+        self.phema = PowerFunctionEMA(self.model, c.phema_stds) if c.phema_stds else None
         self.optimizer = make_optimizer(self.model.parameters(), c)
         self.scheduler = None
         if c.scheduler == "step":
@@ -252,8 +264,15 @@ class Trainer:
                 return 0.5 * (1 + math.cos(math.pi * min(1.0, progress)))
 
             self.scheduler = torch.optim.lr_scheduler.LambdaLR(self.optimizer, factor)
+        elif c.scheduler == "isqrt":
+            def isqrt(step):  # EDM2's learning_rate_schedule, in steps
+                ramp = min(1.0, (step + 1) / c.warmup_steps) if c.warmup_steps else 1.0
+                decay = 1 / math.sqrt(max(step / c.lr_ref_steps, 1)) if c.lr_ref_steps else 1.0
+                return ramp * decay
+
+            self.scheduler = torch.optim.lr_scheduler.LambdaLR(self.optimizer, isqrt)
         elif c.scheduler != "none":
-            raise ValueError(f"Unknown scheduler '{c.scheduler}'. Use 'step', 'cosine' or 'none'.")
+            raise ValueError(f"Unknown scheduler '{c.scheduler}'. Use 'step', 'cosine', 'isqrt' or 'none'.")
         if c.sample_weights is not None and not c.data_on_device:
             raise ValueError("sample_weights needs data_on_device=true.")
         if c.data_on_device:
@@ -299,6 +318,8 @@ class Trainer:
                 self.scheduler.step()
             if self.ema:
                 self.ema.update(self.model)
+            if self.phema:
+                self.phema.update(self.model)
         return loss.detach()
 
     @torch.no_grad()
@@ -334,6 +355,7 @@ class Trainer:
             "optimizer": self.optimizer.state_dict(),
             "scheduler": self.scheduler.state_dict() if self.scheduler else None,
             "ema_updates": self.ema.updates if self.ema else None,
+            "phema": self.phema.state_dict() if self.phema else None,
             "history": asdict(self.history),
             "rng": _rng_state(self.config.device),
             "data_sizes": self._data_sizes(),
@@ -366,6 +388,10 @@ class Trainer:
                 raise ValueError(f"Cannot resume: {directory} holds no EMA weights, but ema_decay is set.")
             self.ema.model.load_state_dict(torch.load(directory / "weights_ema.pt", map_location=c.device, weights_only=True))
             self.ema.updates = state["ema_updates"]
+        if self.phema:
+            if state.get("phema") is None:
+                raise ValueError(f"Cannot resume: {directory} holds no post-hoc EMA, but phema_stds is set.")
+            self.phema.load_state_dict(state["phema"])
         self.optimizer.load_state_dict(state["optimizer"])
         if self.scheduler:
             self.scheduler.load_state_dict(state["scheduler"])
@@ -387,7 +413,9 @@ class Trainer:
                  if (self.run_dir / n).is_file()]
         if (self.run_dir / STATE_FILE).is_file() and read_state(self.run_dir)["step"] <= self.step:
             final = []  # the final state is the one resumed from (or older): nothing of it is abandoned
-        if not later and not final:
+        snaps = [p for p in (self.run_dir / SNAPSHOTS).glob("*.pt")
+                 if SNAPSHOT.fullmatch(p.name) and int(SNAPSHOT.fullmatch(p.name).group(1)) > self.step]
+        if not later and not final and not snaps:
             return
         target = self.run_dir / f"abandoned_after_{self.step:06d}"
         n = 1
@@ -397,6 +425,10 @@ class Trainer:
         target.mkdir()
         for path in later + final:
             shutil.move(str(path), str(target / path.name))
+        if snaps:
+            (target / SNAPSHOTS).mkdir()
+            for path in snaps:
+                shutil.move(str(path), str(target / SNAPSHOTS / path.name))
         logging.info(f"Resumed from step {self.step}: the later states of the run were moved to {target}.")
         self._write_status(finished=False)  # the run is unfinished again: it must not say so if this session dies
 
@@ -515,6 +547,8 @@ class Trainer:
                             logging.info(f"Step {step}: valid loss {valid_loss:.2f} | train loss {loss:.2f}")
                         if callback:
                             callback(step, valid_loss)
+                    if self.run_dir and self.phema and step % c.phema_every == 0:
+                        self.phema.save_snapshots(self.run_dir, step)
                     if self.run_dir and c.checkpoint_every and step % c.checkpoint_every == 0:
                         self.save_checkpoint(self._checkpoint_metric(validate=True))
                     # the stop must leave time for its checkpoint: as long as the last one took

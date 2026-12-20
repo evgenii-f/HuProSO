@@ -21,8 +21,12 @@ train:                           # the fields of hp.training.TrainConfig
   lr_step_fraction: 0.7
   lr_gamma: 0.5
   warmup_steps: 0
+  lr_ref_steps: 0                # isqrt (EDM2): lr / sqrt(step / lr_ref_steps) after this step
+  adam_betas: null               # null: PyTorch's (0.9, 0.999); EDM2: [0.9, 0.99]
   clip_grad_norm: 1.0
   ema_decay: null
+  phema_stds: null               # post-hoc EMA of EDM2 (hp.training.phema), e.g. [0.05, 0.1]
+  phema_every: 1000              # steps between its snapshots
   valid_interval: 500
   checkpoint_every: 1000
   keep_last: 3                   # the newest checkpoints kept (the others are deleted, unless they are among the best)
