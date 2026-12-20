@@ -30,6 +30,18 @@ grid time <= t_s and returns the state there as it is (noisy, the visible joints
 the pass at the first grid time <= t_r from `init`, taken as that state (not noised again). A pass stopped at t and
 resumed at t with the same random numbers is the whole pass.
 
+Twisted SMC (`particles` = P > 1; TDS, Wu et al. 2023, here on SO(3)^J): every hypothesis is a population of P
+particles that take the guided step above as the proposal q, with importance weights that make the population target
+p_theta(x_{0:T} | y) as P grows instead of the biased law of DPS. The twisting function is
+    p~_t(y | x_t) = exp(-sum_{j visible} d(x0_hat_j, y_j)^2 / (2 twist s_j(t)))
+(x0_hat the one-step denoising of the guidance, so it costs no extra network call), and per step
+    log w += log p_theta(x_next | x_t) - log q(x_next | x_t, y) + log p~_{t_next}(y | x_next) - log p~_t(y | x_t),
+the first two the Gaussian densities of the tangent step (same covariance beta dt, means apart by the guidance term).
+A population is resampled (systematic) when its effective sample size falls below P / 2; at the end the weight of a
+particle is its twist with x0_hat = x itself, and one particle per hypothesis is drawn by the weights. It replaces
+RePaint's repeats: P particles cost P network calls per step, as r = P repeats do. No replacement, repeats, stop /
+resume or circulation with it.
+
 At the end the visible joints are replaced by the observation. Replacement and guidance can be used alone or
 together; with neither, the result is an unconditional sample of the prior with the observed joints pasted in.
 """
@@ -77,17 +89,48 @@ def _noise(model: RSGM, s, joints: torch.Tensor, n: int) -> torch.Tensor:
     return _joint_noise(model, s[joints.cpu()], n)
 
 
-def _guidance(model: RSGM, x: torch.Tensor, t: torch.Tensor, y: torch.Tensor, vis: torch.Tensor):
-    """The score at x and the normalized gradient (tangent coordinates in the frame of x, [B, J, 3]) of the squared
-    geodesic error of the visible joints of the one-step denoising x0_hat, through the network."""
-    delta = torch.zeros(*x.shape[:2], 3, device=x.device, dtype=x.dtype, requires_grad=True)
-    with torch.enable_grad():
+def _guidance_terms(model: RSGM, x: torch.Tensor, t: torch.Tensor, y: torch.Tensor, vis: torch.Tensor,
+                    with_grad: bool = True, joint_weight: Optional[torch.Tensor] = None):
+    """The score at x, the normalized gradient (tangent coordinates in the frame of x, [B, J, 3]; None without
+    with_grad) of the squared geodesic error of the visible joints of the one-step denoising x0_hat, through the
+    network, and those squared errors per visible joint [B, J']. joint_weight [J']: the gradient of the weighted sum
+    of the errors instead, not normalized."""
+    delta = torch.zeros(*x.shape[:2], 3, device=x.device, dtype=x.dtype, requires_grad=with_grad)
+    with torch.set_grad_enabled(with_grad):
         xx = exp_frame(x, delta)
         score = model.score(xx, t)
         x0_hat = exp_frame(xx, model.joint_s(t)[..., None] * score)
-        loss = roma.rotmat_to_rotvec(x0_hat[:, vis].transpose(-1, -2) @ y[:, vis]).pow(2).sum((-1, -2))  # [B]
+        err = roma.rotmat_to_rotvec(x0_hat[:, vis].transpose(-1, -2) @ y[:, vis]).pow(2).sum(-1)  # [B, J']
+        if not with_grad:
+            return score, None, err
+        if joint_weight is not None:
+            (grad,) = torch.autograd.grad((err * joint_weight).sum(), delta)
+            return score.detach(), grad, err.detach()
+        loss = err.sum(-1)  # [B]
         (grad,) = torch.autograd.grad(loss.sum(), delta)
-    return score.detach(), grad / loss.detach().sqrt().clamp_min(1e-12)[:, None, None]
+    return score.detach(), grad / loss.detach().sqrt().clamp_min(1e-12)[:, None, None], err.detach()
+
+
+def _guidance(model: RSGM, x: torch.Tensor, t: torch.Tensor, y: torch.Tensor, vis: torch.Tensor):
+    """The score at x and the normalized gradient of _guidance_terms."""
+    score, grad, _ = _guidance_terms(model, x, t, y, vis)
+    return score, grad
+
+
+def systematic_resample(logw: torch.Tensor) -> torch.Tensor:
+    """Indices [n, P] into the P particles of every one of n populations, drawn by systematic resampling with the
+    weights softmax(logw [n, P]) (one uniform number per population)."""
+    n, p = logw.shape
+    cum = torch.softmax(logw, -1).cumsum(-1)
+    cum[:, -1] = 1.0
+    u = (torch.rand(n, 1, device=logw.device, dtype=cum.dtype) + torch.arange(p, device=logw.device)) / p
+    return torch.searchsorted(cum.contiguous(), u.contiguous()).clamp_max(p - 1)
+
+
+def ess(logw: torch.Tensor) -> torch.Tensor:
+    """The effective sample size [n] of the weights softmax(logw [n, P]) of every population."""
+    w = torch.softmax(logw, -1)
+    return 1.0 / w.pow(2).sum(-1)
 
 
 @torch.no_grad()
@@ -95,7 +138,8 @@ def rsgm_inpaint(model: RSGM, observed: torch.Tensor, visible: torch.Tensor, ste
                  schedule: str = "uniform", resample: int = 1, guidance: float = 0.0, replace: bool = True,
                  init: Optional[torch.Tensor] = None, resample_above: float = 0.0, resample_below: float = math.inf,
                  stop: Optional[float] = None, resume: Optional[float] = None, guidance_low: Optional[float] = None,
-                 guidance_below: float = 0.0, circulation: Optional[torch.Tensor] = None) -> torch.Tensor:
+                 guidance_below: float = 0.0, circulation: Optional[torch.Tensor] = None, particles: int = 1,
+                 twist: float = 1.0, proposal: str = "dps", trace: Optional[dict] = None) -> torch.Tensor:
     """Poses [B, J, 3, 3] that keep the visible joints (bool [J]) of `observed` [B, J, 3, 3] and fill the others by
     the reverse process of RSGM (see the module doc). steps: reverse steps from t = 1 to eps, on the grid `schedule`
     ("uniform" or "edm", RSGM.sample_times); resample: r of RePaint; guidance: the step size of the DPS term (0: none);
@@ -109,10 +153,24 @@ def rsgm_inpaint(model: RSGM, observed: torch.Tensor, visible: torch.Tensor, ste
     added field keeps every marginal of the process (non-reversible Langevin dynamics; the fields of different factors
     of SO(3)^J commute); the one-step denoising and the guidance use the score itself. A probe, isotropic models only.
     Network calls: resample per step with resample_above < t <= resample_below, one per other step (with a backward pass each when
-    guidance > 0); steps * resample by default (resample_calls)."""
+    guidance > 0); steps * resample by default (resample_calls). particles: P > 1 runs twisted SMC with P particles
+    per hypothesis (module doc; P calls per step), twist its width (the variance twist * s_j(t) of a visible joint's
+    error), proposal its step: "dps" the guided step above (guidance, guidance_low), "twist" TDS's own, the reverse
+    step with the drift beta (score + grad log p~_t) (guidance not used); trace: a dict that receives the times, the mean ESS / P before each step, the share of resampled
+    populations and the distinct ancestors per population at the end."""
+    if particles > 1:
+        if resample != 1 or replace or init is not None or stop is not None or resume is not None \
+                or circulation is not None:
+            raise ValueError("particles > 1 needs resample=1, replace=False and no init, stop, resume or circulation.")
+        if twist <= 0 or proposal not in ("dps", "twist"):
+            raise ValueError(f"twist must be > 0 and proposal 'dps' or 'twist', got {twist}, {proposal!r}.")
+        return _twisted_inpaint(model, observed, visible, steps, schedule, guidance, particles, twist, guidance_low,
+                                guidance_below, proposal, trace)
+    if particles < 1:
+        raise ValueError(f"particles must be >= 1, got {particles}.")
     if resample < 1 or steps < 1:
         raise ValueError(f"steps and resample must be >= 1, got {steps}, {resample}.")
-    if not replace and guidance <= 0:
+    if not replace and guidance <= 0 and particles == 1:
         raise ValueError("use replace=True, guidance > 0 or both: with neither the observation is not used.")
     if model.joint_axes is not None:
         raise NotImplementedError("rsgm_inpaint has no per-axis noise (joint_cov) yet.")
@@ -167,14 +225,92 @@ def rsgm_inpaint(model: RSGM, observed: torch.Tensor, visible: torch.Tensor, ste
     return torch.where(seen, y, x)
 
 
+def _twisted_inpaint(model: RSGM, observed: torch.Tensor, visible: torch.Tensor, steps: int, schedule: str,
+                     guidance: float, particles: int, twist: float, guidance_low: Optional[float],
+                     guidance_below: float, proposal: str, trace: Optional[dict]) -> torch.Tensor:
+    """rsgm_inpaint with twisted SMC (module doc): P = particles per hypothesis, the twist of width `twist`."""
+    if model.joint_axes is not None:
+        raise NotImplementedError("rsgm_inpaint has no per-axis noise (joint_cov) yet.")
+    device, dtype = model.device, model.dtype
+    n, joints = observed.shape[:2]
+    p = particles
+    y = observed.to(device, dtype).repeat_interleave(p, 0)  # particle k of hypothesis i at i * P + k
+    vis = visible.to(device)
+    seen = vis[None, :, None, None]
+    x = roma.random_rotmat(n * p * joints, device=device, dtype=dtype).reshape(n * p, joints, 3, 3)
+    times = model.sample_times(steps, schedule)
+    wdt = torch.float32 if device.type == "mps" else torch.float64  # the weights' precision (mps: no float64)
+    logw = torch.zeros(n, p, device=device, dtype=wdt)
+    twist_prev = torch.zeros(n, p, device=device, dtype=wdt)
+    ancestor = torch.arange(p, device=device).expand(n, p).clone()
+    rows = (torch.arange(n, device=device) * p)[:, None]
+    if trace is not None:
+        trace.update(t=[], ess=[], resampled=[])
+
+    def log_twist(err, s_vis):  # [n * P, J'] -> [n, P]
+        return (-(err.to(wdt) / (2 * twist * s_vis)).sum(-1)).reshape(n, p)
+
+    for i in range(steps):
+        t64, t_next64 = times[i], times[i + 1]
+        t = t64.to(device, dtype).expand(n * p)
+        dt = (t64 - t_next64).to(device, dtype)
+        if model.joint_scale is None:
+            beta = model.beta(t64).to(device, dtype)
+        else:
+            beta = model.joint_beta(t64.reshape(1))[0].to(device, dtype)[:, None]
+        s_vis = model.joint_s(t64.reshape(1).to(device, dtype))[0, vis].to(wdt)  # [J']
+        if proposal == "twist":  # grad of sum err / (2 twist s_j); the step adds -beta dt grad
+            weight = (1.0 / (2 * twist * s_vis)).to(dtype)
+            score, grad, err = _guidance_terms(model, x, t, y, vis, joint_weight=weight)
+        else:
+            zeta = guidance_low if guidance_low is not None and float(t64) <= guidance_below else guidance
+            score, grad, err = _guidance_terms(model, x, t, y, vis, with_grad=zeta > 0)
+        now = log_twist(err, s_vis)
+        logw = logw + now - twist_prev
+        twist_prev = now
+        e = ess(logw)
+        redo = e < p / 2
+        if trace is not None:
+            trace["t"].append(float(t64))
+            trace["ess"].append(float((e / p).mean()))
+            trace["resampled"].append(float(redo.float().mean()))
+        if bool(redo.any()):
+            idx = torch.where(redo[:, None], systematic_resample(logw), torch.arange(p, device=device))
+            flat = (rows + idx).reshape(-1)
+            x, score, twist_prev = x[flat], score[flat], twist_prev.reshape(-1)[flat].reshape(n, p)
+            grad = grad[flat] if grad is not None else None
+            ancestor = ancestor.gather(1, idx)
+            logw = torch.where(redo[:, None], torch.zeros_like(logw), logw)
+        noise = torch.sqrt(beta * dt) * torch.randn(n * p, joints, 3, device=device, dtype=dtype)
+        step = beta * score * dt + noise
+        shift = -beta * dt * grad if proposal == "twist" else (-zeta * grad if zeta > 0 else None)
+        if shift is not None:  # log p(step) - log q(step): Gaussians of covariance beta dt, means apart by the shift
+            v = noise + shift
+            logw = logw + ((noise.pow(2) - v.pow(2)) / (2 * beta * dt)).sum((-1, -2)).to(wdt).reshape(n, p)
+            step = step + shift
+        x = exp_frame(x, step)
+    # the end: the twist of x itself at the last time, then one particle per hypothesis by the weights
+    s_end = model.joint_s(times[-1].reshape(1).to(device, dtype))[0, vis].to(wdt)
+    err = roma.rotmat_to_rotvec(x[:, vis].transpose(-1, -2) @ y[:, vis]).pow(2).sum(-1)
+    logw = logw + log_twist(err, s_end) - twist_prev
+    pick = torch.multinomial(torch.softmax(logw, -1).float(), 1)  # [n, 1]
+    if trace is not None:
+        trace["ancestors"] = [len(set(a.tolist())) for a in ancestor.cpu()]
+        trace["ess_end"] = float((ess(logw) / p).mean())
+    x = x[(rows + pick).reshape(-1)]
+    return torch.where(seen, y[::p], x)
+
+
 def _first_step(times: torch.Tensor, at: Optional[float], default: int = 0) -> int:
     """The index of the first grid time <= at among the step times (default without one)."""
     return default if at is None else int((times[:-1] > at).sum())
 
 
 def resample_calls(model: RSGM, steps: int, schedule: str = "uniform", resample: int = 1,
-                   resample_above: float = 0.0, resample_below: float = math.inf) -> int:
+                   resample_above: float = 0.0, resample_below: float = math.inf, particles: int = 1) -> int:
     """The network calls per hypothesis of rsgm_inpaint with these settings."""
+    if particles > 1:
+        return steps * particles
     times = model.sample_times(steps, schedule)[:-1]
     above = int(((times > resample_above) & (times <= resample_below)).sum())
     return above * resample + (steps - above)

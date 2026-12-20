@@ -5,8 +5,8 @@ import torch
 
 from hp.evaluation.completion import OCCLUSIONS, run
 from hp.models.dposer import DPoser
-from hp.models.inpainting import (_dposer_guidance, _dposer_renoise, _guidance, dposer_inpaint, dposer_times,
-                                  resample_calls, rsgm_inpaint)
+from hp.models.inpainting import (_dposer_guidance, _dposer_renoise, _guidance, dposer_inpaint, dposer_times, ess,
+                                  resample_calls, rsgm_inpaint, systematic_resample)
 from hp.models.rsgm import RSGM, exp_frame
 
 
@@ -341,3 +341,75 @@ def test_with_per_joint_noise_the_hidden_joints_reach_the_point_mass(monkeypatch
     out = rsgm_inpaint(model, observed, visible, steps=200, schedule="edm", resample=2, guidance=0.05)
     assert angle(out[:, ~visible], target[:, ~visible].expand(3, -1, -1, -1)).max() < 0.01
     assert torch.allclose(out[:, visible], observed[:, visible])
+
+
+# ---- twisted SMC (particles > 1) ----
+
+def test_systematic_resampling_follows_the_weights():
+    torch.manual_seed(0)
+    sure = torch.tensor([[0.0, -1e9, -1e9, -1e9], [-1e9, -1e9, 0.0, -1e9]])
+    assert systematic_resample(sure).tolist() == [[0, 0, 0, 0], [2, 2, 2, 2]]
+    assert systematic_resample(torch.zeros(3, 5)).tolist() == [list(range(5))] * 3  # equal weights: each once
+    half = torch.log(torch.tensor([[0.5, 0.25, 0.25, 0.0]]))
+    assert sorted(systematic_resample(half)[0].tolist()) == [0, 0, 1, 2]
+    assert torch.allclose(ess(torch.zeros(2, 4)), torch.tensor([4.0, 4.0]))
+
+
+@pytest.mark.parametrize("proposal", ["dps", "twist"])
+def test_twisted_inpainting_keeps_the_visible_joints_and_gives_rotations(proposal):
+    gt = roma.random_rotmat(2 * 21).view(2, 21, 3, 3)
+    pred = run(small_rsgm(), gt, "arms", k=2, method="inpaint", progress=False,
+               prior=dict(steps=5, guidance=0.1, replace=False, particles=3, twist=0.5, proposal=proposal))
+    visible = [j for j in range(21) if j not in OCCLUSIONS["arms"]]
+    assert pred.shape == (2, 2, 21, 3, 3)
+    assert torch.allclose(pred[:, :, visible], gt[:, None, visible].expand(2, 2, len(visible), 3, 3), atol=1e-5)
+    assert (pred.transpose(-1, -2) @ pred - torch.eye(3)).abs().max() < 1e-4
+    hidden = list(OCCLUSIONS["arms"])
+    assert angle(pred[:, 0, hidden], pred[:, 1, hidden]).mean() > 1e-3
+
+
+def test_twisted_inpainting_calls_the_network_once_per_step_for_all_particles(monkeypatch):
+    model = small_rsgm()
+    batches = []
+    real = model.score
+    monkeypatch.setattr(model, "score", lambda x, t: batches.append(len(x)) or real(x, t))
+    observed = roma.random_rotmat(2 * 19).view(2, 19, 3, 3)
+    rsgm_inpaint(model, observed, torch.arange(19) < 5, steps=4, guidance=0.1, replace=False, particles=3)
+    assert batches == [6] * 4
+    assert resample_calls(model, 4, particles=3) == 12
+
+
+def test_with_a_flat_twist_and_no_guidance_the_weights_stay_equal():
+    """twist -> infinity makes p~ = 1 and guidance 0 makes q = p: every weight stays 1, nothing is resampled."""
+    model = small_rsgm()
+    observed = roma.random_rotmat(2 * 19).view(2, 19, 3, 3)
+    trace = {}
+    torch.manual_seed(0)
+    rsgm_inpaint(model, observed, torch.arange(19) < 5, steps=6, replace=False, particles=4, twist=1e12, trace=trace)
+    assert trace["ess"] == pytest.approx([1.0] * 6)
+    assert trace["resampled"] == [0.0] * 6 and trace["ancestors"] == [4, 4]
+
+
+def test_a_sharp_twist_resamples_and_a_wide_one_does_not():
+    """The one-step denoisings of the particles differ, so a sharp twist (small variance) makes the weights unequal
+    and resamples, and the populations lose ancestors; a wide one hardly does."""
+    model = small_rsgm()
+    observed = roma.random_rotmat(4 * 19).view(4, 19, 3, 3)
+    visible = torch.arange(19) < 10
+    sharp, wide = {}, {}
+    for twist, trace in ((1e-3, sharp), (1e6, wide)):
+        torch.manual_seed(0)
+        rsgm_inpaint(model, observed, visible, steps=20, schedule="edm", guidance=0.05, replace=False, particles=8,
+                     twist=twist, trace=trace)
+    assert max(sharp["resampled"]) > 0 and min(sharp["ancestors"]) < 8
+    assert min(wide["ess"]) > min(sharp["ess"])
+
+
+def test_twisted_inpainting_rejects_what_it_does_not_combine_with():
+    model = small_rsgm()
+    observed = roma.random_rotmat(19).view(1, 19, 3, 3)
+    visible = torch.arange(19) < 5
+    for bad in (dict(resample=2), dict(replace=True), dict(twist=0.0), dict(stop=0.5), dict(proposal='x')):
+        with pytest.raises(ValueError):
+            rsgm_inpaint(model, observed, visible, steps=3, guidance=0.1, particles=2,
+                         **{"replace": False, **bad})
