@@ -21,6 +21,15 @@ Fixed before the first run:
     the other half; the mean over all 100 images is the number of the anneal.
 EHF shows one person, so the halves do not test the transfer to other people.
 
+One setting more, outside the cross-fitting, chosen on the 3DPW validation set with the camera frozen
+(explore/hmr/anneal_temp.py, confirmed on the other 264 images by explore/hmr/anneal_confirm.py), with MidHip kept
+in the data term as in every other row (the user's choice of 2026-12-20; on validation MidHip out gave about
+-0.3 mm, within noise), and run on EHF once:
+    smc_t050     smc with the exploring noise at temperature 0.5
+Its answer is the Karcher mean, and the mean weighted by softmax(log p / 10) over the particles of an image (T_w
+chosen on validation); both are reported, next to smc (temperature 1) and the stored rows.
+    sh explore/hmr/anneal_ehf.sh ~/data/experiments/hmr/anneal_ehf smc_t050
+
 run writes <out>/<setting>_s<seed>.pt (per particle the fits, metrics, S; the metrics of the Karcher mean) and refuses
 to overwrite. --valid <file> (with --limit n) runs on a validation set instead: for timing.
 """
@@ -50,6 +59,8 @@ MODEL = "~/data/experiments/factorial/rsgm_posedflow_fact_RDW_s10/run_0001"
 SMC = dict(particles=8, explore_particles=32, smc=True)
 SETTINGS = {"base": (8, {}), "k32": (32, {}), "smc": (8, SMC), "repeats": (8, dict(explore_repeats=3)),
             "smc_repeats": (8, dict(**SMC, explore_repeats=3))}  # name: (particles that come back, AnnealSettings)
+CHOSEN = {"smc_t050": (8, dict(**SMC, temperature=0.5))}  # chosen on validation, not in the cross-fitting
+WEIGHT = 10.0  # T_w of the weighted mean, chosen on validation
 SEEDS = (0, 1, 2)
 STORED = "~/data/experiments/hmr"
 REFERENCES = {"fact_RDW SDS": "rsgm_rdw_s10", "fact_RDW D-Flow": "rsgm_rdw_s10_dflow", "PoseD-Flow": "posedflow"}
@@ -85,7 +96,7 @@ def run(args):
     data = load_valid(args.valid) if args.valid else load_ehf(KEYPOINTS, IMAGES)
     data = data.take(args.limit) if args.limit else data
     rotation = [0.0, 0.0, 0.0] if args.valid else EHF_ROTATION
-    k, options = SETTINGS[args.setting]
+    k, options = {**SETTINGS, **CHOSEN}[args.setting]
     settings = AnnealSettings(**options)
     n, explorers = len(data), settings.explore_particles or k
     body = SMPLX(device=args.device)
@@ -179,13 +190,39 @@ def table(args):
     print("and each setting minus base")
     for name in list(errors)[1:]:
         print(f"  {name:18s} {interval((errors[name] - errors['base']).mean(0))}")
+    singles = {name: stack(found, "particles", "pa_mpjpe").mean((0, 1)) for name, found in runs.items()}
+    for name in CHOSEN:
+        if not all((folder / f"{name}_s{seed}.pt").exists() for seed in SEEDS):
+            print(f"\n{name}: not run")
+            continue
+        found = [torch.load(folder / f"{name}_s{seed}.pt", map_location="cpu", weights_only=True) for seed in SEEDS]
+        assert all(r["names"] == data.names for r in found), "other images"
+        means = {key: stack(found, "karcher", key) for key in ("pa_mpjpe", "pa_mpvpe", "pck50", "mpjpe")}
+        single = stack(found, "particles", "pa_mpjpe")
+        weighted = []
+        for r in found:
+            fits = {key: r["fits"][key].float() for key in FIT}
+            weights = torch.softmax(r["fits"]["log_p"].double() / WEIGHT, 0)
+            weighted.append({key: v.double().numpy() for key, v in score(body, mean_fit(fits, weights), data).items()})
+        w = {key: np.stack([m[key] for m in weighted]) for key in weighted[0]}
+        print(f"\n{name} (chosen on validation, run once; not in the cross-fitting)\n{head}")
+        line(name, single.mean(), means, np.mean([r["minutes"] for r in found]))
+        line(f"{name}, weights {WEIGHT:g}", float("nan"), w, float("nan"))
+        print("paired differences over the images (mm, mean [95% interval])")
+        print(f"  {name} - smc: Karcher {interval((means['pa_mpjpe'] - errors['smc']).mean(0))}, one fit "
+              f"{interval(single.mean((0, 1)) - singles['smc'])}")
+        print(f"  weighted - plain: {interval((w['pa_mpjpe'] - means['pa_mpjpe']).mean(0))}")
+        for label, (one, mean) in references.items():
+            print(f"  {label:18s} weighted minus one start {interval(w['pa_mpjpe'].mean(0) - one)}, minus the Karcher "
+                  f"mean of 3 starts {interval(w['pa_mpjpe'].mean(0) - mean)}; one fit minus one start "
+                  f"{interval(single.mean((0, 1)) - one)}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     commands = parser.add_subparsers(dest="command", required=True)
     p = commands.add_parser("run")
-    p.add_argument("--setting", choices=list(SETTINGS), required=True)
+    p.add_argument("--setting", choices=list(SETTINGS) + list(CHOSEN), required=True)
     p.add_argument("--seed", type=int, required=True)
     p.add_argument("--device", default="cpu")
     p.add_argument("--rows", type=int, default=800, help="exploring particles per batch")
