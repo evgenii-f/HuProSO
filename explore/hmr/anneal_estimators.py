@@ -47,12 +47,18 @@ GROUPS = {"pelvis, hips": [0, 1, 2], "knees": [4, 5], "ankles": [7, 8], "feet": 
           "wrists": [20, 21]}  # SMPL body joints
 
 
-def karcher(rot: torch.Tensor, iterations: int = 50) -> torch.Tensor:
-    """The Karcher mean over the first axis of rotation matrices [K, ..., 3, 3] -> [..., 3, 3]."""
+def karcher(rot: torch.Tensor, iterations: int = 50, weights: torch.Tensor = None) -> torch.Tensor:
+    """The Karcher mean over the first axis of rotation matrices [K, ..., 3, 3] -> [..., 3, 3]; weights [K, N]
+    (rot [K, N, ...]) make it the weighted mean, normalised over K (None: equal weights)."""
     rot = rot.double()
-    m = roma.special_procrustes(rot.mean(0))
+    if weights is None:
+        average = lambda v: v.mean(0)
+    else:
+        w = weights.double() / weights.double().sum(0, keepdim=True)
+        average = lambda v: (w.reshape(*w.shape, *[1] * (v.dim() - w.dim())) * v).sum(0)
+    m = roma.special_procrustes(average(rot))
     for _ in range(iterations):
-        step = roma.rotmat_to_rotvec(m.transpose(-1, -2).unsqueeze(0) @ rot).mean(0)
+        step = average(roma.rotmat_to_rotvec(m.transpose(-1, -2).unsqueeze(0) @ rot))
         m = m @ roma.rotvec_to_rotmat(step)
         if step.norm(dim=-1).max() < 1e-10:
             break

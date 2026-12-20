@@ -62,12 +62,19 @@ def take(data: EHF, rows: list) -> EHF:
                cut(data.vertices), cut(data.joints), cut(data.boxes))
 
 
-def mean_fit(fits: dict) -> dict:
-    """The Karcher mean of K fits per image: root [K, N, 3], body_pose [K, N, 63], betas [K, N, 10] -> [N, ...]."""
+def mean_fit(fits: dict, weights: torch.Tensor = None) -> dict:
+    """The Karcher mean of K fits per image: root [K, N, 3], body_pose [K, N, 63], betas [K, N, 10] -> [N, ...];
+    weights [K, N] make it the weighted mean (betas with the same weights), e.g. softmax(log p / T, 0) (first used
+    in explore/hmr/anneal_temp.py)."""
     k, n = fits["body_pose"].shape[:2]
     turn = lambda v, joints: roma.rotmat_to_rotvec(karcher(roma.rotvec_to_rotmat(
-        v.reshape(k, n, joints, 3).double()))).reshape(n, 3 * joints).float()
-    return dict(root=turn(fits["root"], 1), body_pose=turn(fits["body_pose"], 21), betas=fits["betas"].mean(0))
+        v.reshape(k, n, joints, 3).double()), weights=weights)).reshape(n, 3 * joints).float()
+    if weights is None:
+        betas = fits["betas"].mean(0)
+    else:
+        w = (weights.double() / weights.double().sum(0, keepdim=True))[..., None]
+        betas = (w * fits["betas"].double()).sum(0).float()
+    return dict(root=turn(fits["root"], 1), body_pose=turn(fits["body_pose"], 21), betas=betas)
 
 
 def run(args):
