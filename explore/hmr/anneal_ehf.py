@@ -64,6 +64,7 @@ WEIGHT = 10.0  # T_w of the weighted mean, chosen on validation
 SEEDS = (0, 1, 2)
 STORED = "~/data/experiments/hmr"
 REFERENCES = {"fact_RDW SDS": "rsgm_rdw_s10", "fact_RDW D-Flow": "rsgm_rdw_s10_dflow", "PoseD-Flow": "posedflow"}
+OTHERS = {"DPoser (ours, s10)": "dposer_ours_s10", "DPoser-X": "dposer_x", "no prior": "no_prior"}  # SDS rows, shown
 FIT = ("root", "body_pose", "betas")
 
 
@@ -216,6 +217,19 @@ def table(args):
             print(f"  {label:18s} weighted minus one start {interval(w['pa_mpjpe'].mean(0) - one)}, minus the Karcher "
                   f"mean of 3 starts {interval(w['pa_mpjpe'].mean(0) - mean)}; one fit minus one start "
                   f"{interval(single.mean((0, 1)) - one)}")
+        # one fit against one start, every metric: a particle at random against one start of a stored row
+        keys = ("pa_mpjpe", "pa_mpvpe", "pck50", "mpjpe")
+        mine = {key: stack(found, "particles", key).mean((0, 1)) for key in keys}
+        print(f"\none fit (mean over seeds and particles) against one start (mean over seeds)\n{'':24s} "
+              + " ".join(f"{key:>9s}" for key in keys))
+        print(f"{name + ', one particle':24s} " + " ".join(f"{mine[key].mean():9.2f}" for key in keys))
+        for label, row_name in {**REFERENCES, **OTHERS}.items():
+            row = load_row(STORED, [row_name])
+            assert row.images == data.names, label
+            theirs = {key: np.asarray(row.metrics[key], dtype=float).mean(0) for key in keys}
+            print(f"{label:24s} " + " ".join(f"{theirs[key].mean():9.2f}" for key in keys)
+                  + "   one fit minus one start: " + ", ".join(f"{key} {interval(mine[key] - theirs[key])}"
+                                                          for key in ("pa_mpvpe", "mpjpe")))
 
 
 def main():

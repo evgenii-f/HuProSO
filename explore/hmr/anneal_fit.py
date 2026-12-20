@@ -158,6 +158,8 @@ def main():
     by_prior = error[(-log_p).argmin(0), cols]
     calls = f"{k * settings.steps} network calls" if settings.data_step != "tweedie" else \
         f"{k * settings.steps} score Jacobians (jacfwd, {3 * model.num_joints} directions each)"
+    if settings.smc:  # the explorers run the exploring steps: more than the line above counts
+        calls += f", plus {settings.explore_particles - k} more particles in each exploring step"
     print(f"\n{minutes:.1f} min; per image {calls} (+ the judge: {k} likelihoods of {model.likelihood_steps} "
           f"midpoint steps)")
     print(f"\n{'PA-MPJPE (mm), 3DPW validation':38s} {'mean':>7s} {'by S':>7s} {'reproj':>7s} {'-log p':>7s} "
