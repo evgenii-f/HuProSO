@@ -15,6 +15,11 @@ q(x_t^visible | y) is exact: the observed rotations noised by IGSO(3) of time s(
                   (x <- x exp(IGSO(3) noise of s(t) - s(t_next)), the forward Brownian motion), so that the hidden
                   joints adapt to the visible ones (RePaint with jump length 1); `resample_above` = t_c > 0 does so
                   only at the steps with t > t_c (one pass below: there the visible joints are nearly fixed already)
+    corrector:    a repeat (a step to t_next and the noise back to t) is a geodesic Langevin step at the level t,
+                  x <- x exp(beta dt score + sqrt(2 beta dt) z) with the guidance term, of step size beta dt. With
+                  `corrector` = c != 1 the repeats but the last are such moves of step size c beta dt: the reverse
+                  step's drift, guidance and noise and the noise back to t all scaled by c (c = 1: RePaint as it is).
+                  The last repeat is the step to t_next as before (predictor-corrector, Song et al. 2021)
     guidance:     the reverse step is moved by -guidance * grad / sqrt(loss) of the loss sum over the visible joints of
                   d(x0_hat, y)^2, x0_hat = x_t exp(s(t) score(x_t, t)) the one-step denoising (Tweedie on SO(3)),
                   the gradient taken through the network in the tangent coordinates of x_t (DPS, Chung et al. 2023,
@@ -38,8 +43,12 @@ p_theta(x_{0:T} | y) as P grows instead of the biased law of DPS. The twisting f
     log w += log p_theta(x_next | x_t) - log q(x_next | x_t, y) + log p~_{t_next}(y | x_next) - log p~_t(y | x_t),
 the first two the Gaussian densities of the tangent step (same covariance beta dt, means apart by the guidance term).
 A population is resampled (systematic) when its effective sample size falls below P / 2; at the end the weight of a
-particle is its twist with x0_hat = x itself, and one particle per hypothesis is drawn by the weights. It replaces
-RePaint's repeats: P particles cost P network calls per step, as r = P repeats do. No replacement, repeats, stop /
+particle is its twist with x0_hat = x itself, and one particle per hypothesis is drawn by the weights. P particles cost
+P network calls per step, as r = P repeats do. With `resample` = r > 1 as well, RePaint's repeats are the move of a
+resample-move SMC: at a step with repeats, the weights are updated and the population resampled first, then every
+particle makes r - 1 guided steps each noised back to t, and then the weighted step; the move is taken to keep the
+twisted target at t (a heuristic: RePaint's repeat does so only approximately), so it changes no weight, and the
+twist of the next step is compared with the twist after the move. r * P calls per such step. No replacement, stop /
 resume or circulation with it.
 
 At the end the visible joints are replaced by the observation. Replacement and guidance can be used alone or
@@ -139,7 +148,8 @@ def rsgm_inpaint(model: RSGM, observed: torch.Tensor, visible: torch.Tensor, ste
                  init: Optional[torch.Tensor] = None, resample_above: float = 0.0, resample_below: float = math.inf,
                  stop: Optional[float] = None, resume: Optional[float] = None, guidance_low: Optional[float] = None,
                  guidance_below: float = 0.0, circulation: Optional[torch.Tensor] = None, particles: int = 1,
-                 twist: float = 1.0, proposal: str = "dps", trace: Optional[dict] = None) -> torch.Tensor:
+                 twist: float = 1.0, proposal: str = "dps", trace: Optional[dict] = None,
+                 corrector: float = 1.0) -> torch.Tensor:
     """Poses [B, J, 3, 3] that keep the visible joints (bool [J]) of `observed` [B, J, 3, 3] and fill the others by
     the reverse process of RSGM (see the module doc). steps: reverse steps from t = 1 to eps, on the grid `schedule`
     ("uniform" or "edm", RSGM.sample_times); resample: r of RePaint; guidance: the step size of the DPS term (0: none);
@@ -157,15 +167,19 @@ def rsgm_inpaint(model: RSGM, observed: torch.Tensor, visible: torch.Tensor, ste
     per hypothesis (module doc; P calls per step), twist its width (the variance twist * s_j(t) of a visible joint's
     error), proposal its step: "dps" the guided step above (guidance, guidance_low), "twist" TDS's own, the reverse
     step with the drift beta (score + grad log p~_t) (guidance not used); trace: a dict that receives the times, the mean ESS / P before each step, the share of resampled
-    populations and the distinct ancestors per population at the end."""
+    populations and the distinct ancestors per population at the end. corrector: c, the step size of the repeats but
+    the last as Langevin moves at t, in units of the reverse step's beta dt (module doc; 1: RePaint)."""
+    if corrector <= 0 or (corrector != 1.0 and particles > 1):
+        raise ValueError(f"corrector must be > 0, and 1 with particles > 1, got {corrector}.")
     if particles > 1:
-        if resample != 1 or replace or init is not None or stop is not None or resume is not None \
+        if resample < 1 or replace or init is not None or stop is not None or resume is not None \
                 or circulation is not None:
-            raise ValueError("particles > 1 needs resample=1, replace=False and no init, stop, resume or circulation.")
+            raise ValueError("particles > 1 needs resample >= 1, replace=False and no init, stop, resume or "
+                             "circulation.")
         if twist <= 0 or proposal not in ("dps", "twist"):
             raise ValueError(f"twist must be > 0 and proposal 'dps' or 'twist', got {twist}, {proposal!r}.")
         return _twisted_inpaint(model, observed, visible, steps, schedule, guidance, particles, twist, guidance_low,
-                                guidance_below, proposal, trace)
+                                guidance_below, proposal, trace, resample, resample_above, resample_below)
     if particles < 1:
         raise ValueError(f"particles must be >= 1, got {particles}.")
     if resample < 1 or steps < 1:
@@ -207,6 +221,7 @@ def rsgm_inpaint(model: RSGM, observed: torch.Tensor, visible: torch.Tensor, ste
         repeats = resample if resample_above < float(t64) <= resample_below else 1
         zeta = guidance_low if guidance_low is not None and float(t64) <= guidance_below else guidance
         for r in range(repeats):
+            c = corrector if r < repeats - 1 else 1.0  # the moves at t, then the step to t_next
             if replace and n_vis:
                 x[:, vis] = exp_frame(y[:, vis], _noise(model, s_t, vis.cpu(), n))
             if zeta > 0:
@@ -214,12 +229,13 @@ def rsgm_inpaint(model: RSGM, observed: torch.Tensor, visible: torch.Tensor, ste
             else:
                 score = model.score(x, t)
             drift = score if circulation is None else score + torch.einsum("ij,bjk->bik", circulation, score)
-            step = beta * drift * dt + torch.sqrt(beta * dt) * torch.randn(n, joints, 3, device=device, dtype=dtype)
+            step = c * beta * drift * dt + torch.sqrt(c * beta * dt) * torch.randn(n, joints, 3, device=device,
+                                                                                   dtype=dtype)
             if zeta > 0:
-                step = step - zeta * grad
+                step = step - c * zeta * grad
             x = exp_frame(x, step)
-            if r < repeats - 1:  # back from t_next to t by the forward Brownian motion
-                x = exp_frame(x, _noise(model, s_t - s_next, everyone, n))
+            if r < repeats - 1:  # back from t_next to t by the forward Brownian motion (c times as long)
+                x = exp_frame(x, _noise(model, c * (s_t - s_next), everyone, n))
     if last < steps:  # stopped: the state at times[last] as it is
         return x
     return torch.where(seen, y, x)
@@ -227,8 +243,10 @@ def rsgm_inpaint(model: RSGM, observed: torch.Tensor, visible: torch.Tensor, ste
 
 def _twisted_inpaint(model: RSGM, observed: torch.Tensor, visible: torch.Tensor, steps: int, schedule: str,
                      guidance: float, particles: int, twist: float, guidance_low: Optional[float],
-                     guidance_below: float, proposal: str, trace: Optional[dict]) -> torch.Tensor:
-    """rsgm_inpaint with twisted SMC (module doc): P = particles per hypothesis, the twist of width `twist`."""
+                     guidance_below: float, proposal: str, trace: Optional[dict], resample: int = 1,
+                     resample_above: float = 0.0, resample_below: float = math.inf) -> torch.Tensor:
+    """rsgm_inpaint with twisted SMC (module doc): P = particles per hypothesis, the twist of width `twist`, the
+    repeats `resample` as the move (resample_above < t <= resample_below)."""
     if model.joint_axes is not None:
         raise NotImplementedError("rsgm_inpaint has no per-axis noise (joint_cov) yet.")
     device, dtype = model.device, model.dtype
@@ -247,6 +265,8 @@ def _twisted_inpaint(model: RSGM, observed: torch.Tensor, visible: torch.Tensor,
     if trace is not None:
         trace.update(t=[], ess=[], resampled=[])
 
+    everyone = torch.ones(joints, dtype=torch.bool)
+
     def log_twist(err, s_vis):  # [n * P, J'] -> [n, P]
         return (-(err.to(wdt) / (2 * twist * s_vis)).sum(-1)).reshape(n, p)
 
@@ -255,16 +275,23 @@ def _twisted_inpaint(model: RSGM, observed: torch.Tensor, visible: torch.Tensor,
         t = t64.to(device, dtype).expand(n * p)
         dt = (t64 - t_next64).to(device, dtype)
         if model.joint_scale is None:
-            beta = model.beta(t64).to(device, dtype)
+            beta, s_t, s_next = model.beta(t64).to(device, dtype), model.s(t64), model.s(t_next64)
         else:
             beta = model.joint_beta(t64.reshape(1))[0].to(device, dtype)[:, None]
+            s_t, s_next = model.joint_s(t64.reshape(1))[0], model.joint_s(t_next64.reshape(1))[0]
         s_vis = model.joint_s(t64.reshape(1).to(device, dtype))[0, vis].to(wdt)  # [J']
-        if proposal == "twist":  # grad of sum err / (2 twist s_j); the step adds -beta dt grad
-            weight = (1.0 / (2 * twist * s_vis)).to(dtype)
-            score, grad, err = _guidance_terms(model, x, t, y, vis, joint_weight=weight)
-        else:
-            zeta = guidance_low if guidance_low is not None and float(t64) <= guidance_below else guidance
-            score, grad, err = _guidance_terms(model, x, t, y, vis, with_grad=zeta > 0)
+        zeta = guidance_low if guidance_low is not None and float(t64) <= guidance_below else guidance
+        weight = (1.0 / (2 * twist * s_vis)).to(dtype)  # proposal "twist": grad of sum err / (2 twist s_j)
+
+        def terms(x):
+            if proposal == "twist":
+                return _guidance_terms(model, x, t, y, vis, joint_weight=weight)
+            return _guidance_terms(model, x, t, y, vis, with_grad=zeta > 0)
+
+        def shift_of(grad):  # the guided part of the step (None: none)
+            return -beta * dt * grad if proposal == "twist" else (-zeta * grad if zeta > 0 else None)
+
+        score, grad, err = terms(x)
         now = log_twist(err, s_vis)
         logw = logw + now - twist_prev
         twist_prev = now
@@ -281,9 +308,17 @@ def _twisted_inpaint(model: RSGM, observed: torch.Tensor, visible: torch.Tensor,
             grad = grad[flat] if grad is not None else None
             ancestor = ancestor.gather(1, idx)
             logw = torch.where(redo[:, None], torch.zeros_like(logw), logw)
+        repeats = resample if resample_above < float(t64) <= resample_below else 1
+        for _ in range(repeats - 1):  # the move: RePaint's repeats, no weights
+            step = beta * score * dt + torch.sqrt(beta * dt) * torch.randn(n * p, joints, 3, device=device, dtype=dtype)
+            shift = shift_of(grad)
+            x = exp_frame(x, step if shift is None else step + shift)
+            x = exp_frame(x, _noise(model, s_t - s_next, everyone, n * p))
+            score, grad, err = terms(x)
+            twist_prev = log_twist(err, s_vis)
         noise = torch.sqrt(beta * dt) * torch.randn(n * p, joints, 3, device=device, dtype=dtype)
         step = beta * score * dt + noise
-        shift = -beta * dt * grad if proposal == "twist" else (-zeta * grad if zeta > 0 else None)
+        shift = shift_of(grad)
         if shift is not None:  # log p(step) - log q(step): Gaussians of covariance beta dt, means apart by the shift
             v = noise + shift
             logw = logw + ((noise.pow(2) - v.pow(2)) / (2 * beta * dt)).sum((-1, -2)).to(wdt).reshape(n, p)
@@ -308,12 +343,10 @@ def _first_step(times: torch.Tensor, at: Optional[float], default: int = 0) -> i
 
 def resample_calls(model: RSGM, steps: int, schedule: str = "uniform", resample: int = 1,
                    resample_above: float = 0.0, resample_below: float = math.inf, particles: int = 1) -> int:
-    """The network calls per hypothesis of rsgm_inpaint with these settings."""
-    if particles > 1:
-        return steps * particles
+    """The network calls per hypothesis of rsgm_inpaint with these settings (particles: P of twisted SMC)."""
     times = model.sample_times(steps, schedule)[:-1]
     above = int(((times > resample_above) & (times <= resample_below)).sum())
-    return above * resample + (steps - above)
+    return (above * resample + (steps - above)) * particles
 
 
 # ---- the same for DPoser: the reverse sub-VP SDE in its z-scored axis-angle space ----

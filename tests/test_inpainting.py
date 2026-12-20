@@ -83,6 +83,40 @@ def test_resample_above_zero_is_the_default():
     assert torch.equal(a, b)
 
 
+def test_a_corrector_of_one_is_repainting_as_it_was():
+    model = small_rsgm()
+    observed = roma.random_rotmat(2 * 19).view(2, 19, 3, 3)
+    visible = torch.arange(19) < 5
+    runs = []
+    for extra in ({}, dict(corrector=1.0)):
+        torch.manual_seed(0)
+        runs.append(rsgm_inpaint(model, observed, visible, steps=4, resample=3, guidance=0.1, replace=False, **extra))
+    assert torch.equal(*runs)
+
+
+def test_a_corrector_scales_the_moves_at_t_but_not_the_last_step(monkeypatch):
+    """corrector c: the noise back to t of every move is c times as long, the calls stay r per step, and with the same
+    random numbers the result changes."""
+    import hp.models.inpainting as inp
+
+    model = small_rsgm()
+    observed = roma.random_rotmat(2 * 19).view(2, 19, 3, 3)
+    visible = torch.arange(19) < 5
+    back = {1.0: [], 2.5: []}
+    real = inp._noise
+    out = {}
+    for c in back:
+        monkeypatch.setattr(inp, "_noise", lambda m, s, j, n, c=c: back[c].append(float(s)) or real(m, s, j, n))
+        torch.manual_seed(0)
+        out[c] = rsgm_inpaint(model, observed, visible, steps=4, resample=3, guidance=0.1, replace=False, corrector=c)
+    assert len(back[1.0]) == len(back[2.5]) == 4 * 2  # two moves per step
+    assert back[2.5] == pytest.approx([2.5 * s for s in back[1.0]])
+    assert not torch.allclose(out[1.0], out[2.5])
+    for bad in (dict(corrector=0.0), dict(corrector=2.0, particles=2)):
+        with pytest.raises(ValueError):
+            rsgm_inpaint(model, observed, visible, steps=3, guidance=0.1, replace=False, **bad)
+
+
 def test_resample_below_repeats_only_the_steps_in_the_window(monkeypatch):
     model = small_rsgm()
     calls = []
@@ -379,6 +413,22 @@ def test_twisted_inpainting_calls_the_network_once_per_step_for_all_particles(mo
     assert resample_calls(model, 4, particles=3) == 12
 
 
+def test_repeats_with_particles_call_the_network_r_times_per_step_above_t_c(monkeypatch):
+    """resample = r with particles: the move of r - 1 repeats, then the weighted step, r calls of n * P poses at the
+    steps above resample_above, one below."""
+    model = small_rsgm()
+    batches = []
+    real = model.score
+    monkeypatch.setattr(model, "score", lambda x, t: batches.append(len(x)) or real(x, t))
+    observed = roma.random_rotmat(2 * 19).view(2, 19, 3, 3)
+    times = model.sample_times(4, "uniform")
+    above = float(times[2])  # steps 0 and 1 above
+    pred = rsgm_inpaint(model, observed, torch.arange(19) < 5, steps=4, guidance=0.1, replace=False, particles=3,
+                        resample=3, resample_above=above)
+    assert batches == [6] * 8 and pred.shape == observed.shape
+    assert resample_calls(model, 4, resample=3, resample_above=above, particles=3) == 24
+
+
 def test_with_a_flat_twist_and_no_guidance_the_weights_stay_equal():
     """twist -> infinity makes p~ = 1 and guidance 0 makes q = p: every weight stays 1, nothing is resampled."""
     model = small_rsgm()
@@ -388,6 +438,10 @@ def test_with_a_flat_twist_and_no_guidance_the_weights_stay_equal():
     rsgm_inpaint(model, observed, torch.arange(19) < 5, steps=6, replace=False, particles=4, twist=1e12, trace=trace)
     assert trace["ess"] == pytest.approx([1.0] * 6)
     assert trace["resampled"] == [0.0] * 6 and trace["ancestors"] == [4, 4]
+    trace = {}
+    rsgm_inpaint(model, observed, torch.arange(19) < 5, steps=6, replace=False, particles=4, twist=1e12, resample=3,
+                 trace=trace)  # the move changes no weight either
+    assert trace["ess"] == pytest.approx([1.0] * 6) and trace["ancestors"] == [4, 4]
 
 
 def test_a_sharp_twist_resamples_and_a_wide_one_does_not():
@@ -409,7 +463,7 @@ def test_twisted_inpainting_rejects_what_it_does_not_combine_with():
     model = small_rsgm()
     observed = roma.random_rotmat(19).view(1, 19, 3, 3)
     visible = torch.arange(19) < 5
-    for bad in (dict(resample=2), dict(replace=True), dict(twist=0.0), dict(stop=0.5), dict(proposal='x')):
+    for bad in (dict(resample=0), dict(replace=True), dict(twist=0.0), dict(stop=0.5), dict(proposal='x')):
         with pytest.raises(ValueError):
             rsgm_inpaint(model, observed, visible, steps=3, guidance=0.1, particles=2,
                          **{"replace": False, **bad})
