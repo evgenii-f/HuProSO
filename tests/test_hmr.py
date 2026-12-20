@@ -269,6 +269,45 @@ def _toy_anneal(**options):
     return out, trace
 
 
+def test_select_top_keeps_the_particles_with_the_lowest_objective():
+    out, trace = _toy_anneal(rows=8, particles=2, explore_particles=8, smc=True, select_top=2, select_every=2)
+    assert out["body_pose"].shape == (4, 63) and torch.isfinite(out["score"]).all()
+    explored = [step for step in trace if not step["refine"]]
+    for i, step in enumerate(explored):
+        ancestors, last = step["ancestors"], i == len(explored) - 1
+        if last or i % 2 == 1:  # 2 parents per image, the 2 lowest objectives, each copied alike
+            lowest = step["objective"].reshape(8, 2).argsort(0)[:2]
+            assert (ancestors[:2].sort(0).values == lowest.sort(0).values).all()
+            assert (ancestors == ancestors[:2].repeat(len(ancestors) // 2, 1)).all()
+        else:  # no selection between the selecting steps
+            assert (ancestors == torch.arange(8)[:, None].expand(8, 2)).all()
+
+
+def test_crossover_swaps_chains_only_where_the_objective_falls():
+    _, trace = _toy_anneal(rows=8, particles=2, explore_particles=8, smc=True, crossover_every=1)
+    explored = [step for step in trace if not step["refine"]]
+    assert all(step["swapped"].shape == (5,) for step in explored)
+    assert any(step["swapped"].sum() > 0 for step in explored)
+    for step in explored:
+        assert (step["objective"] <= step["fitted"] * (1 + 1e-5) + 1e-6).all()
+    # one particle per image: its own angles are the only candidates, and their objective is that of the data step
+    _, alone = _toy_anneal(rows=1, smc=True, crossover_every=1)
+    for step in alone:
+        if not step["refine"]:
+            assert step["swapped"].sum() == 0
+            assert torch.allclose(step["objective"], step["fitted"], rtol=1e-4, atol=1e-6)
+
+
+def test_selection_options_need_smc():
+    for options in (dict(select_top=2), dict(crossover_every=1)):
+        with pytest.raises(ValueError):
+            _toy_anneal(rows=8, particles=8, **options)
+    with pytest.raises(ValueError):
+        _toy_anneal(rows=8, particles=2, explore_particles=8, smc=True, select_top=9)
+    with pytest.raises(ValueError):
+        _toy_anneal(rows=8, particles=2, explore_particles=8, smc=True, select_top=2, weight_power=0.5)
+
+
 def test_anneal_resamples_the_explorers_of_an_image():
     out, trace = _toy_anneal(rows=8, particles=2, explore_particles=8, smc=True)
     assert out["body_pose"].shape == (4, 63) and torch.isfinite(out["score"]).all()  # 2 particles x 2 images

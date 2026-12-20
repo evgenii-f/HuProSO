@@ -49,7 +49,18 @@ The search, options of the exploring steps only (off by default; first used on E
     explore_repeats r: each exploring step is done r times at its noise level, with x0_tilde noised back to s(t) in
        between (RePaint's repeats, only at high noise as in the completion task). The weights use the last repeat;
     weight_power lambda (smc): the log weight grows by lambda (F(previous time) - F(this time)); below 1 it tempers
-       weights that otherwise pick one parent for all N after the first exploring step (one traced 3DPW image).
+       weights that otherwise pick one parent for all N after the first exploring step (one traced 3DPW image);
+    select_top k (smc): instead of the weights, every select_every-th exploring step keeps the k particles of an image
+       with the lowest F, each N / k times (the fresh noise then sets the copies apart), and the last exploring step
+       keeps the K lowest: greedy selection, the limit of a large lambda with resampling on a schedule (best-of-N or
+       beam search over the denoising path);
+    crossover_every r (smc): every r-th exploring step, before the selection, each particle takes, one kinematic chain
+       after another (CHAINS: torso and head, then the legs and the arms), the angles of that chain from the particle
+       of its image that lowers its F most, or keeps its own. F of a child is the particle's own data-step objective
+       at the child, the prior's part with the particle's u and Sigma_t (the donor's angles in the particle's tangent
+       coordinates, the principal logarithm), so a swap is taken only if it fits the keypoints better by more than it
+       leaves what the prior expects of this particle: a jump of one limb to another basin of the reprojection, which
+       the local Gauss-Newton step cannot make. The noise of the next step starts from the child.
 A cascade of noise-level experts (hp.models.band.MultiBandRSGM with hard switches, blend 1) is taken as it is: at
 each time the network that has all the weight gives the score and its Jacobian (torch.func cannot trace the cascade's
 choice of rows), so its experts act where s(t) is below their edges, in the refining steps.
@@ -105,6 +116,9 @@ from hp.models.rsgm import RSGM
 from hp.models.score_completion import rsgm_denoise
 
 DATA_STEPS = ("tweedie", "isotropic", "adam")
+# the kinematic chains of the 21 body joints (SMPL order, pelvis left out), in the order crossover takes them: spine,
+# neck and head; left and right hip, knee, ankle, foot; left and right collar, shoulder, elbow, wrist
+CHAINS = ((2, 5, 8, 11, 14), (0, 3, 6, 9), (1, 4, 7, 10), (12, 15, 17, 19), (13, 16, 18, 20))
 LINE = (1.0, 0.5, 0.25)  # the cuts of a Gauss-Newton step that its line search tries
 JACOBIAN_ROWS = 1 << 17  # at most this many rows (copies of the batch) in one forward-mode pass of the body model
 _HAT = {}  # (device, dtype) -> [3, 9]: v @ _HAT is hat(v) flattened
@@ -169,6 +183,9 @@ class AnnealSettings:
     sample: bool = False  # the data step draws from its Laplace approximation instead of taking the minimum
     temperature: float = 1.0  # the std of the fresh noise of the exploring steps, in units of sqrt(s(t_next))
     weight_power: float = 1.0  # smc: lambda, the factor of the potential's change in the log weights
+    select_top: int = 0  # smc: 0 weights and resamples; k keeps the k particles of an image with the lowest F
+    select_every: int = 1  # select_top: every r-th exploring step (and the last)
+    crossover_every: int = 0  # smc: 0 off; r: chains swapped between the particles of an image every r-th step
 
 
 def anneal_times(model: RSGM, steps: int, schedule: str, start_at: Optional[float] = None) -> torch.Tensor:
@@ -252,8 +269,8 @@ def anneal(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, root: torch
     With smc the B rows are particle-major, row p * M + i the particle p of image i of M, N particles per image, and
     K * M rows come back, ordered the same way; the rows of an image must have the same input.
     trace: a list that gets one dict per step (time, sqrt(s), whether refining, the loss of x0_hat and of x0_tilde,
-    the mean turn of the data step per joint, x0_tilde, the root and, for tweedie, the eigenvalues of I + s H), for
-    diagnostics."""
+    the mean turn of the data step per joint, x0_tilde, the root, for tweedie the eigenvalues of I + s H, the data
+    step's objective F before and after crossover and the share of particles that took each chain), for diagnostics."""
     if model.joint_axes is not None:
         raise NotImplementedError("anneal has no per-axis noise (joint_cov).")
     if model.joint_scale is not None:
@@ -277,6 +294,13 @@ def anneal(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, root: torch
         raise ValueError("explore_particles needs smc: without it the extra particles change nothing.")
     if s.weight_power <= 0 or (s.weight_power != 1 and not s.smc):
         raise ValueError(f"weight_power must be positive and needs smc, got {s.weight_power} (smc {s.smc}).")
+    if (s.select_top or s.crossover_every) and not s.smc:
+        raise ValueError("select_top and crossover_every need smc: the particles of an image interact.")
+    if not 0 <= s.select_top <= explorers or s.select_every < 1 or s.crossover_every < 0:
+        raise ValueError(f"select_top {s.select_top} (at most {explorers}), select_every {s.select_every}, "
+                         f"crossover_every {s.crossover_every}.")
+    if s.select_top and s.weight_power != 1:
+        raise ValueError("select_top uses no weights: leave weight_power at 1.")
     n, own, dtype, device = len(keypoints), joints_of(model), model.dtype, model.device
     rest = [j for j in range(21) if j not in own]
     dp, nr = 3 * len(own), len(rest)
@@ -452,13 +476,13 @@ def anneal(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, root: torch
 
     def denoise_and_fit(x, t, s_t, refine):
         """One pass at the time t: x0_hat, x0_tilde [n, J, 3, 3], the mean turn of the data step [n], its objective
-        [n] (None for adam) and the eigenvalues of I + s H (tweedie)."""
+        [n] (None for adam), the eigenvalues of I + s H (tweedie) and the data step's (u, v* [n, 3J], precision)."""
         r2 = s_t / (1 + s_t / s.sigma_data ** 2)
         if s.data_step == "adam":
             with torch.no_grad():
                 x0_hat = rsgm_denoise(model, x, t)
             delta = adam_step(x0_hat, r2, refine)
-            return x0_hat, exp_frame(x0_hat, delta), delta.norm(dim=-1).mean(-1), None, None
+            return x0_hat, exp_frame(x0_hat, delta), delta.norm(dim=-1).mean(-1), None, None, None
         eigen = None
         if s.data_step == "tweedie":
             field, jac = score_jacobian(model, x, t)
@@ -470,7 +494,39 @@ def anneal(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, root: torch
         u = (s_t * field).reshape(n, dp)
         v, objective = gauss_newton(x, u, precision, refining_moves if refine else exploring_moves)
         turned = (v - u).reshape(n, -1, 3).norm(dim=-1).mean(-1)
-        return exp_frame(x, u.reshape(n, -1, 3)), exp_frame(x, v.reshape(n, -1, 3)), turned, objective, eigen
+        return (exp_frame(x, u.reshape(n, -1, 3)), exp_frame(x, v.reshape(n, -1, 3)), turned, objective, eigen,
+                (u, v, precision))
+
+    chains = [torch.tensor([own.index(j) for j in chain if j in own], device=device) for chain in CHAINS]
+
+    def crossover(x, fit):
+        """x0_tilde [n, J, 3, 3] and F [n] (float64) after the chain swaps of crossover_every, and the share of the
+        particles that took a chain from another, per chain; fit = (u, v*, precision) of the data step at x."""
+        u, v, precision = fit
+        images = n // explorers
+        donors = exp_frame(x, v.reshape(n, -1, 3))  # x0_tilde before any swap: [n, J, 3, 3]
+        v = v.reshape(n, -1, 3).clone()
+        # the row of donor d for the particle in row b (copy d of the batch): d * images + b % images
+        rows = (torch.arange(explorers, device=device)[:, None] * images
+                + torch.arange(n, device=device)[None] % images).reshape(-1)
+        moved = (state["root"], state["betas"], state["toes"], state["transl"])
+        copies = tuple(rep(a, explorers) for a in moved)
+        taken, f_now = [], None
+        for chain in chains:
+            child = rep(v, explorers).clone()  # [explorers * n, J, 3]
+            chain_x = rep(x[:, chain], explorers)
+            child[:, chain] = roma.rotmat_to_rotvec(chain_x.transpose(-1, -2) @ donors[rows][:, chain])
+            e = residual(exp_frame(rep(x, explorers), child), *copies, copies=explorers)
+            f = data_loss(e, explorers).double().reshape(explorers, n) / (2 * s.sigma_y ** 2)
+            dv = (child.reshape(explorers, n, dp) - u).double()
+            f = f + 0.5 * torch.einsum("cnd,nde,cne->cn", dv, precision, dv)
+            if s.joint:
+                f = f + 0.5 * state["betas"].pow(2).sum(-1).double()
+            pick = f.argmin(0)  # [n]; the particle's own angles are among the candidates
+            v = child.reshape(explorers, n, -1, 3)[pick, torch.arange(n, device=device)]
+            f_now = f[pick, torch.arange(n, device=device)]
+            taken.append((pick != torch.arange(n, device=device) // images).double().mean())
+        return exp_frame(x, v), f_now, torch.stack(taken)
 
     for step, (t64, s_t, s_next) in enumerate(zip(times[:-1], levels[:-1], levels[1:])):
         t = t64.to(device, dtype).expand(n)
@@ -478,32 +534,44 @@ def anneal(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, root: torch
         for again in range(1 if refine else s.explore_repeats):
             if again:
                 x = exp_frame(x0, fresh(s_t))
-            x0_hat, x0, turned, objective, eigen = denoise_and_fit(x, t, s_t, refine)
+            x0_hat, x0, turned, objective, eigen, fit = denoise_and_fit(x, t, s_t, refine)
+        swapped, fitted = None, objective
+        if s.smc and not refine and s.crossover_every and (step + 1) % s.crossover_every == 0:
+            x0, objective, swapped = crossover(x, fit)
         if trace is not None:
             with torch.no_grad():
                 trace.append(dict(t=float(t64), sqrt_s=s_t ** 0.5, refine=refine, loss_hat=loss_of(x0_hat).cpu(),
                                   loss=loss_of(x0).cpu(), delta=turned.cpu(), pose=x0.cpu(),
                                   root=roma.rotmat_to_rotvec(state["root"]).cpu(),
-                                  eigen=None if eigen is None else eigen.float().cpu()))
+                                  eigen=None if eigen is None else eigen.float().cpu(),
+                                  swapped=None if swapped is None else swapped.cpu(),
+                                  objective=None if objective is None else objective.cpu(),
+                                  fitted=None if fitted is None else fitted.cpu()))
         if s.smc and not refine:
             now = objective.reshape(explorers, -1)
-            log_weight, potential = log_weight + s.weight_power * (potential - now), now
-            weight_now = torch.softmax(log_weight, 0)
-            ess = 1 / weight_now.pow(2).sum(0)  # [M]
             last = step == exploring - 1
             count = s.particles if last else explorers
             picked = torch.arange(explorers, device=device)[:, None].expand(explorers, n // explorers)
-            if last:
-                picked = systematic(log_weight, count)
+            if s.select_top:  # the lowest F, no weights
+                ess = None
+                if last or (step + 1) % s.select_every == 0:
+                    keep = s.particles if last else s.select_top
+                    picked = now.argsort(0)[torch.arange(count, device=device) % keep]
             else:
-                picked = torch.where(ess < explorers / 2, systematic(log_weight, count), picked)
-                log_weight = torch.where(ess < explorers / 2, torch.zeros_like(log_weight), log_weight)
-                potential = potential.gather(0, picked)
+                log_weight, potential = log_weight + s.weight_power * (potential - now), now
+                weight_now = torch.softmax(log_weight, 0)
+                ess = 1 / weight_now.pow(2).sum(0)  # [M]
+                if last:
+                    picked = systematic(log_weight, count)
+                else:
+                    picked = torch.where(ess < explorers / 2, systematic(log_weight, count), picked)
+                    log_weight = torch.where(ess < explorers / 2, torch.zeros_like(log_weight), log_weight)
+                    potential = potential.gather(0, picked)
             images = n // explorers
             rows = (picked * images + torch.arange(images, device=device)).reshape(-1)
             x0, state = x0[rows], {key: value[rows] for key, value in state.items()}
             if trace is not None:
-                trace[-1].update(ess=ess.cpu(), ancestors=picked.cpu())
+                trace[-1].update(ess=None if ess is None else ess.cpu(), ancestors=picked.cpu())
             if last and count < explorers:  # the other rows of an image hold the same input
                 n = count * images
                 k2d, conf, weight, depth, start, tau, focal, center = (
