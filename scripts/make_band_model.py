@@ -64,6 +64,20 @@ def make_multi(base: Path, experts: list, edges: list, blend: float = 1.0):
     return model.eval()
 
 
+def make_with_base(composite: Path, base: Path):
+    """The rsgm_multiband of `composite` with its base network replaced by that of `base`: the same experts, edges
+    and blend. Below the last edge only the experts answer, so nothing of the old base is used."""
+    spec = json.loads((composite / MANIFEST).read_text())["build_args"]
+    if spec.get("name") != "rsgm_multiband":
+        raise ValueError(f"{composite} is not an rsgm_multiband ({spec.get('name')!r}).")
+    args = build_args(base)
+    model = build_model("rsgm_multiband", args["num_joints"], experts=spec["experts"], edges=spec["edges"],
+                        blend=spec["blend"], **{k: v for k, v in args.items() if k not in ("name", "num_joints")})
+    state = weights(base) | {k: v for k, v in weights(composite).items() if k.startswith("experts.")}
+    model.load_state_dict(state)
+    return model.eval()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--base", required=True, type=Path, help="run folder of the base RSGM (all t)")

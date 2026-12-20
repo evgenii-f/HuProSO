@@ -267,8 +267,22 @@ PHEMA = ["train.phema_stds=[0.05, 0.1]", "train.phema_every=1000"]
 CONFIGS["fact_RDW_phema"] = CONFIGS["fact_RDW"] + PHEMA
 EDM2 = ["model.args.net_mp=true", "train.optimizer=adam", "train.weight_decay=0.0", "train.adam_betas=[0.9, 0.99]",
         "train.clip_grad_norm=null", "train.scheduler=isqrt", "train.lr_ref_steps=2000", "train.warmup_steps=150"]
-for lr in ("3e-3", "1e-2", "3e-2"):
+EDM2_LRS = ("3e-3", "1e-2", "3e-2", "1e-1")  # 1e-1: the grid extended, 3e-2 was its edge
+for lr in EDM2_LRS:
     CONFIGS[f"edm2_RDW_lr{lr}"] = CONFIGS["fact_RDW"] + EDM2 + PHEMA + [f"train.lr={lr}"]
+# EDM2 phase 2 (explore/evaluation/rsgm_optimizers/edm2.py): experts fine-tuned from E (the chosen post-hoc EMA of an
+# edm2_RDW run, copied to edm2/E) as kx123's were from s10. 10k steps on the bands of kx_e1-e3 (kx, seed 10) or of
+# log_bands(3) (g3, seed 11, those of the control g3_1024x2_d01_s11), with EDM2's optimizer and schedule, starting
+# at half of E's final lr (kx123's experts: 5e-4 against fact_RDW's final 1e-3). edm2_E<lr of E>_{kx_e,g3_}<band>,
+# --run-root ~/data/experiments/edm2/experts
+EDM2_E = ["train.init_weights=~/data/experiments/edm2/E", "train.max_iterations=10000"]
+KX_BANDS = [(0.002, 0.009), (0.004, 0.03), (0.013, 0.09)]  # those of kx_e1, kx_e2, kx_e3
+for lr in EDM2_LRS:
+    for _band, _ranges in (("kx_e", KX_BANDS), ("g3_", log_bands(3)[1])):
+        for _i, (_lo, _hi) in enumerate(_ranges, 1):
+            CONFIGS[f"edm2_E{lr}_{_band}{_i}"] = CONFIGS["fact_RDW"] + EDM2 + EDM2_E + [
+                f"model.args.loss_t_min={_lo}", f"model.args.loss_t_max={_hi}",
+                f"train.lr={float(lr) / (30000 / 2000) ** 0.5 / 2:.3g}"]
 # The data-weighting study (explore/evaluation/data_weighting/rarity.py): the network of fact_RDW of the factorial
 # (abl_base with residual, dropout 0.1 and width 1024, data on the device), the poses drawn in proportion to their
 # rarity, softly (ESS 0.7 N) or strongly (ESS 0.4 N); the uniform baseline is fact_RDW_s10 of the factorial.
