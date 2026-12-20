@@ -8,7 +8,7 @@ puts the three networks side by side and proposes the one to try.
 
 ## Summary
 
-Updated 2026-12-03 (sections 6-27). Validation numbers only, except the tests of sections 26 and 27.
+Updated 2026-12-20 (sections 6-28). Validation numbers only, except the tests of sections 26 and 27.
 
 - **Skip connections or LayerNorm in the score network remove the drift of SDS at the smallest noise** and improve the
   hybrid (DPoser's optimization with the RSGM denoiser) by 15-17 mm on the legs and 10-14 mm on the arms over a plain
@@ -116,6 +116,10 @@ Updated 2026-12-03 (sections 6-27). Validation numbers only, except the tests of
 - **The pairs are neutral in generation and in motion denoising too** (section 22): by the rule neither gain nor harm
   at beta 0 or 3.3 (harness changes of at most 0.12 deg, log-likelihood -0.06 to -0.13 nats, MPJPE within 0.05 mm; two
   seeds, validation). "Not better" was not "worse", and the pairs stay closed, since they cost a larger input.
+- **The pairs checked again on V4 (section 28, 2026-12-19, negative):** on the validation we trust now and at the
+  current settings of every protocol, 0 of 6 rules pass in either seed (inpainting, D-Flow, denoising at two noise
+  levels, mesh recovery with SDS and D-Flow). The closest, D-Flow, is 0.25-0.48 mm lower in the mean against a
+  threshold of 1.0 mm, with a network 2.4 times slower. The closure holds.
 - **Take-away of the input line (harmonics, pairs, graphs; sections 18-21): closed.** No richer input improved the
   completion protocol; the limit we see is generalization at small noise, not the input, and neither the denoising loss
   nor the diagnostics (phase, hybrid) predicts the protocol. The list is in section 21.
@@ -1969,6 +1973,52 @@ What it does not show: one seed per cell; one setting (t34) for stage 2 and the 
 of validation (the labels are missing); whether a validation taken from other data (for example held-out training
 sequences of everyday motion) would predict the test, which needs all models retrained without it.
 
+## 28. 2026-12-19: The pairs checked again on V4 and at the current settings (negative)
+
+Sections 20 and 22 closed `local+pairs` on PoseD-Flow's validation poses (87% HDM05), which later turned out to miss or
+invert gains that the test shows (`docs/noise_expert_plan.md`, the V4 calibration). The same models at beta 0 went
+through the validation we trust now and through every protocol at its current settings.
+
+**Setup.** Models: controls `factorial/rsgm_posedflow_fact_RDW_s1{0,1}` (s10 is the RSGM row of the paper), pairs
+`pairs/rsgm_posedflow_fact_RDW_s1{0,1}` (section 20). Completion on V4 (250 poses each of HumanEva, HDM05, SFU and
+MoSh, 1000 poses, K = 10): inpainting at t14 and t91r5 (the points of s10's V4 front that rule B uses) and D-Flow at
+t53 of `rsgm_dflow_mean_apd_rdw_b0`. Motion denoising: the best trials of `rsgm_rdw_weights_{40,100}mm` unchanged,
+200 validation chunks, all four models computed fresh. Mesh recovery: 3DPW validation, 330 images, seeds 0-2, SDS
+trial 35 and the tuned D-Flow of s10. Generation was not run again (section 22). Rules, written before the runs (pairs
+minus the control of the same seed, both seeds must agree): inpainting S (rule B) lower by more than 0.5 mm at t14 and
+not higher by more than 0.25 mm at t91r5; D-Flow mean lower by more than 1.0 mm with the APD not lower by more than
+0.2 cm; denoising lower by 0.3 mm MPJPE or 0.5 mm MPVPE at a noise level; mesh recovery lower by 1.0 mm PA-MPJPE in
+SDS or D-Flow. workstation1, 2026-12-20.
+
+**Results** (validation; pairs − control of the same seed, 95% bootstrap over poses, chunks or images):
+
+| protocol | rule | s10 | s11 |
+|---|---|---|---|
+| inpainting t14, ΔS (mm) | < −0.5 | +0.47 | +0.05 |
+| inpainting t91r5, ΔS (mm) | ≤ +0.25 | +0.27 | −0.02 |
+| D-Flow t53, Δ mean MPVPE (mm) | < −1.0 | −0.48 [−1.00, +0.10] | −0.25 [−0.81, +0.30] |
+| D-Flow t53, Δ best of 10 (mm) | | +0.06 [−0.62, +0.72] | −0.77 [−1.40, −0.12] |
+| denoising 40 mm, Δ MPJPE / MPVPE (mm) | < −0.3 / −0.5 | +0.01 / −0.07 | +0.00 / −0.11 |
+| denoising 100 mm, Δ MPJPE / MPVPE (mm) | < −0.3 / −0.5 | −0.01 / −0.07 | +0.03 / +0.01 |
+| mesh recovery SDS, Δ PA-MPJPE (mm) | < −1.0 | +0.13 [−0.13, +0.44] | −0.32 [−0.63, −0.02] |
+| mesh recovery D-Flow, Δ PA-MPJPE (mm) | < −1.0 | +0.73 [−1.16, +2.56] | +0.29 [−1.62, +2.17] |
+
+Absolute values (V4 MPVPE mean / best of 10 / APD): inpainting t14 control 85.25 / 50.21 / 5.44 and 85.11 / 49.84 /
+5.48, pairs 85.46 / 50.95 / 5.45 and 84.79 / 50.24 / 5.41; D-Flow t53 control 92.35 / 57.27 / 5.09 and 91.95 /
+57.72 / 5.03, pairs 91.88 / 57.33 / 5.10 and 91.70 / 56.96 / 5.09 (s10 and s11). The APD does not move (at most
+0.08 cm). The whole output: [2026-11-14_score_network_architectures_pairs_v4.txt](2026-11-14_score_network_architectures_pairs_v4.txt).
+
+No protocol passes its rule in either seed. The closest is D-Flow: the mean is lower in both seeds by 0.25-0.48 mm,
+half the threshold, with intervals that touch zero. In inpainting the two seeds disagree in sign. With the pairs the
+network is about 2.4 times slower in completion (13.6 against 5.6 minutes per occlusion of D-Flow on 1000 poses).
+
+**Conclusion.** The closure of sections 20 and 22 holds on V4 and at the current settings: the pairs are not worth
+their input. V4 does not separate effects of about 1 mm (2026-12-16), so a gain of the size of D-Flow's 0.25-0.5 mm is
+"not separable", not "absent"; it would not pay for the slower network.
+
+**What it does not show.** Settings tuned for the pairs (all points are those of the models without them); beta 3.3;
+generation; the test (not touched).
+
 ## Conclusions
 
 1. Residual connections or LayerNorm are what a score network on SO(3) needs for score distillation at small noise:
@@ -2011,7 +2061,8 @@ sequences of everyday motion) would predict the test, which needs all models ret
 7. The line of richer inputs (sections 18-20) is closed: the train/validation gap says generalization rather than the
    input is the limit (section 21, with the take-aways of the line). Reopen only with a new reason to expect a
    different result, such as a change of the data or of the noise that closes the gap. The pairs are neutral in
-   generation and denoising too (section 22), so this line closes on completion, generation and denoising.
+   generation and denoising too (section 22), so this line closes on completion, generation and denoising. Checked
+   again on V4 and in mesh recovery (section 28): the closure holds.
 8. Depth does not help (section 23): at 5 blocks (11 layers, 2.7-10.7M parameters) the findings of the factorial
    hold (dropout helps, per-joint noise trades the hybrid for inpainting, LayerNorm costs about 2 mm), the gain of
    width in the inpainting mean disappears, and no cell beats `fact_RDW` at 2 blocks. Without residual the deeper
@@ -2179,6 +2230,15 @@ sequences of everyday motion) would predict the test, which needs all models ret
   `harness_{b0,b3p3}.jsonl`, `denoising_{b0,b3p3}/`, `chain.log`; run on workstation2 GPU 0, copied to the Mac); the rule
   by `explore/evaluation/pairs_gate/compare_extra.py`, its output
   [2026-11-14_score_network_architectures_pairs_extra.txt](2026-11-14_score_network_architectures_pairs_extra.txt).
+
+- The pairs on V4 (section 28): branch `experimental/pairs-v4`; completion by
+  `explore/evaluation/pairs_v4/pairs_v4.py run` (cache `~/data/experiments/completion/cache/valid/pairs_recheck_*`,
+  s10's inpainting rows `s10_V4_t14` and `s10_V4_t91r5` of the noise-expert grid), denoising by
+  `explore/evaluation/denoising_weights/pairs.py` on `experimental/riemannian-sds-denoise`
+  (`~/data/experiments/denoising/pairs_recheck/`), mesh recovery by `scripts/evaluate_hmr.py` on `feature/hmr`
+  (`~/data/experiments/hmr/valid3dpw/v3_pairs_{sds,dflow}_*.json`); log `~/data/experiments/pairs_recheck.log`;
+  all tables by `explore/evaluation/pairs_v4/pairs_v4.py summary`, its output
+  [2026-11-14_score_network_architectures_pairs_v4.txt](2026-11-14_score_network_architectures_pairs_v4.txt).
 
 - The train/validation gap (section 21): `explore/evaluation/train_valid_gap.py`, its output
   [2026-11-14_score_network_architectures_gap.txt](2026-11-14_score_network_architectures_gap.txt).
