@@ -262,6 +262,15 @@ def interval(d, rng, n=2000):
     return "{:+.2f} [{:+.2f}, {:+.2f}]".format(d.mean(), *np.quantile(boot, [0.025, 0.975]))
 
 
+def occlusion_mpvpe(row, occlusion):
+    """MPVPE (mm) per pose and hypothesis of one occlusion of a V4 row."""
+    import torch
+    import expert_grid as E
+
+    file = E.CACHE / E.v4_row(row) / f"{occlusion}_metrics.pt"
+    return np.asarray(torch.load(file, weights_only=True)["plain"]["mpvpe"])
+
+
 def cmd_summary(args):
     import expert_grid as E
     from front_gap import at, front, per_pose
@@ -293,6 +302,19 @@ def cmd_summary(args):
                 print(f"| {variant} | s{seed} | {setting} | " + " | ".join(f"{x.mean():.2f}" for x in v) + " | "
                       + " | ".join([interval(v[0] - c[0], rng), interval(v[1] - c[1], rng), f"{da:+.2f}",
                                     f"{s:+.2f}"]) + " |")
+    print("\nPer occlusion, new minus control, mean / best of 10 (mm)\n")
+    print("| variant | pair | setting | " + " | ".join(E.OCCS) + " |")
+    print("|---|---|---|" + "---|" * len(E.OCCS))
+    for variant, names in CANDIDATES.items():
+        for seed, name in names.items():
+            for setting in SETTINGS:
+                new, old = label(name, setting), f"{CONTROLS[seed][0]} V4 {setting}"
+                if E.complete(new) and E.complete(old):
+                    cells = []
+                    for o in E.OCCS:
+                        a, b = (occlusion_mpvpe(r, o) for r in (new, old))
+                        cells.append(f"{(a.mean(1) - b.mean(1)).mean():+.2f} / {(a.min(1) - b.min(1)).mean():+.2f}")
+                    print(f"| {variant} | s{seed} | {setting} | " + " | ".join(cells) + " |")
     print("\nExperts: validation loss on their own band, at 1k and 10k steps of fine-tuning\n")
     print("| expert | lr | 1k | 10k | change |")
     print("|---|---|---|---|---|")
