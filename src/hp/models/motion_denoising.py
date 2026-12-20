@@ -27,6 +27,7 @@ The joints J come from Skeleton (forward kinematics of the rest joints of SMPL-X
 do not move the joints), the vertices V for DPoser's temporal term from the body model.
 """
 import copy
+import math
 from pathlib import Path
 from typing import Optional, Sequence
 
@@ -138,11 +139,100 @@ def smooth_poses(pred: torch.Tensor, sigma: float, window: int = 3) -> torch.Ten
     return roma.rotvec_to_rotmat(out / norm[None, :, None, None]).to(pred.device, pred.dtype)
 
 
+def _rsgm_target(prior: RSGM, x: torch.Tensor, tt: float, n: int, keep, device) -> torch.Tensor:
+    """x0_hat of RSGM's SDS term: x [n, len(keep), 3, 3] noised with IGSO(3) noise of the Brownian time of every joint
+    at time tt (per joint with joint_scale), drawn on the device where it has float64 (cuda), else on the CPU (mps),
+    and denoised by one Tweedie step."""
+    work = device if torch.device(device).type == "cuda" else torch.device("cpu")
+    t64 = torch.full((n,), tt, dtype=torch.float64, device=work)
+    angles = prior.angles.sample(prior.joint_s(t64))[..., None]
+    noise = (angles * igso3.random_axes((n, len(keep)), device=work)).to(device, x.dtype)
+    return rsgm_denoise(prior, exp_frame(x, noise), t64.to(device, x.dtype))
+
+
+IRLS_FLOOR = (0.01, 0.002)  # m: the smallest |e_0| of the data errors and of the vertex steps in the IRLS weights
+
+
+def _denoise_terms(body_model, rot, noisy, x0_hat, keep, weights, linearize_at=None, floor=IRLS_FLOOR):
+    """The terms of dposer_denoise's objective at the poses rot [S T, 21, 3, 3]: (objective per sequence [S],
+    residuals [S, M]). The residuals are those of the IRLS majorizer at the poses whose (data errors, vertex steps)
+    are linearize_at (None: these poses): a norm c |e| is replaced by c |e|^2 / (2 |e_0|), equal in value and
+    gradient at e_0, so that 1/2 |residuals|^2 has the gradient of the objective there. |e_0| is held at least at
+    `floor` (data, vertex steps): at 0 the weight of a norm is infinite, and identical frames at the start (the mean
+    pose) would never come apart; below the floor the majorizer is that of a Huber-like smoothing of the norm."""
+    w_d, w_t, w_p = weights
+    s, t = noisy.shape[:2]
+    out = body_model(pose_body=roma.rotmat_to_rotvec(rot).reshape(s * t, 63))
+    e = out.Jtr[:, :BODY_JOINTS].view(s, t, BODY_JOINTS, 3) - noisy
+    v = out.v.view(s, t, -1, 3)
+    dv = v[:, 1:] - v[:, :-1]
+    c_d, c_t = w_d / (t * BODY_JOINTS), w_t / ((t - 1) * v.shape[2])
+    ne, ndv = e.norm(dim=-1), dv.norm(dim=-1)
+    f = c_d * ne.sum((1, 2)) + c_t * ndv.sum((1, 2))
+    if linearize_at is None:
+        linearize_at = (ne.detach(), ndv.detach())
+    res = [(c_d / linearize_at[0].clamp_min(floor[0])).sqrt()[..., None] * e,
+           (c_t / linearize_at[1].clamp_min(floor[1])).sqrt()[..., None] * dv]
+    if x0_hat is not None and w_p:
+        log = roma.rotmat_to_rotvec(x0_hat.transpose(-1, -2) @ rot[:, keep]).view(s, t, len(keep), 3)
+        f = f + w_p / t * 0.5 * log.pow(2).sum((1, 2, 3))
+        res.append(math.sqrt(w_p / t) * log)
+    return f, torch.cat([r.reshape(s, -1) for r in res], 1), linearize_at
+
+
+def gauss_newton_step(body_model, rot: torch.Tensor, noisy: torch.Tensor, x0_hat: Optional[torch.Tensor], keep,
+                      weights, cg_iters: int = 10, damping: float = 0.0, relax: float = 1.0) -> torch.Tensor:
+    """One Gauss-Newton (Levenberg-Marquardt) step of every sequence on the objective of dposer_denoise with fixed
+    x0_hat [S T, len(keep), 3, 3] (None: no prior term): data w_d mean |J - noisy|, temporal w_t mean |V[f+1] - V[f]|
+    and prior w_p sum |log(x0_hat^T R)|^2 / (2 T), weights = (w_d, w_t, w_p). The poses move as R exp(hat(delta));
+    the norms by IRLS (_denoise_terms); (J^T J + damping I) delta = -J^T r is solved by cg_iters steps of conjugate
+    gradients per sequence, matrix-free: J p by the double-vjp trick, J^T q by a vjp, both by autograd through the
+    body model. The step relax * delta is then cut to 1, 1/2, 1/4 or 0 of itself, whichever has the lowest
+    objective, per sequence, so the objective never rises."""
+    s, t = noisy.shape[:2]
+    rot = rot.detach()
+    per = lambda a: a.repeat_interleave(t)[:, None, None]  # noqa: E731  [S] -> [S T, 1, 1]
+    dot = lambda a, b: (a * b).view(s, -1).sum(1)  # noqa: E731
+    with torch.enable_grad():
+        delta = torch.zeros(s * t, 21, 3, device=rot.device, dtype=rot.dtype, requires_grad=True)
+        f0, r, at = _denoise_terms(body_model, exp_frame(rot, delta), noisy, x0_hat, keep, weights)
+        u = torch.zeros_like(r, requires_grad=True)
+        (jt_u,) = torch.autograd.grad(r, delta, u, create_graph=True)  # J^T u, linear in u
+
+        def normal(p):
+            (jp,) = torch.autograd.grad(jt_u, u, p, retain_graph=True)
+            (jtjp,) = torch.autograd.grad(r, delta, jp, retain_graph=True)
+            return jtjp + damping * p
+
+        (b,) = torch.autograd.grad(r, delta, -r.detach(), retain_graph=True)
+        x, res = torch.zeros_like(b), b.clone()
+        p, rr = res.clone(), dot(res, res)
+        for _ in range(cg_iters):
+            ap = normal(p)
+            alpha = rr / dot(p, ap).clamp_min(1e-30)
+            x = x + per(alpha) * p
+            res = res - per(alpha) * ap
+            rr_new = dot(res, res)
+            p = res + per(rr_new / rr.clamp_min(1e-30)) * p
+            rr = rr_new
+    x = relax * x.detach()
+    best, value = rot, f0.detach()
+    with torch.no_grad():
+        for cut in (1.0, 0.5, 0.25):
+            trial = exp_frame(rot, cut * x)
+            f = _denoise_terms(body_model, trial, noisy, x0_hat, keep, weights, at)[0]
+            better = f < value
+            best = torch.where(per(better)[..., None], trial, best)
+            value = torch.where(better, f, value)
+    return best
+
+
 def dposer_denoise(body_model, noisy: torch.Tensor, init: torch.Tensor, prior=None,
                    joints: Optional[Sequence[int]] = None, iterations: int = 3, steps_per_iter: int = 60,
                    t_max: float = 0.25, t_min: float = 0.05, lr: float = 0.03, sds_weight: float = 1.0,
                    temp_weight: float = 1.0, data_decay: float = 1.0, final_steps: int = 0,
-                   post_smooth: float = 0.0, optimizer: str = "adam") -> torch.Tensor:
+                   post_smooth: float = 0.0, optimizer: str = "adam", gn_steps: int = 1, gn_cg: int = 10,
+                   gn_damping: float = 0.1, gn_relax: float = 1.0) -> torch.Tensor:
     """Poses [S, T, 21, 3, 3] of noisy joints [S, T, 22, 3] by DPoser's optimization; init [S, T, 63] the start
     (axis-angle); prior: a DPoser (hp.models.dposer) of the body joints `joints` (None: all 21), an RSGM (the prior
     term on SO(3)^J as rsgm_complete: IGSO(3) noise of Brownian time s(t), RSGM's Tweedie step, squared angles; t in
@@ -158,17 +248,26 @@ def dposer_denoise(body_model, noisy: torch.Tensor, init: torch.Tensor, prior=No
     rotations R [S T, 21, 3, 3], the gradient taken in the coordinates R exp(hat(delta)) at delta = 0 and the step
     R <- R exp(-lr m / (sqrt(v) + eps)) of SO3Adam (PoseD-Flow's RiemannianAdam: one second moment per joint, so a
     joint turns by about lr / sqrt(2) per step, against up to sqrt(3) lr per joint for Adam per coordinate). The body
-    model still gets the axis-angle of R exp(hat(delta)); every term is the same as with Adam."""
+    model still gets the axis-angle of R exp(hat(delta)); every term is the same as with Adam.
+
+    optimizer "gn" (RSGM only): after every network call (the same schedule of times, noise draws and weights),
+    gn_steps Gauss-Newton steps on the whole objective of that call instead of one Adam step, see gauss_newton_step:
+    the prior term is then a proximal term towards this call's x0_hat, as in half-quadratic splitting. lr is not
+    used; gn_relax scales every step (1: the full step; smaller: the pose follows the noisy x0_hat of the single draws
+    less, as Adam's small steps average over them)."""
     s, t = noisy.shape[:2]
     device = noisy.device if prior is None else prior.device
     noisy = noisy.to(device, torch.float32)
-    if optimizer not in ("adam", "riemannian"):
-        raise ValueError(f"Unknown optimizer '{optimizer}'. Use 'adam' or 'riemannian'.")
-    riemannian = optimizer == "riemannian"
+    if optimizer not in ("adam", "riemannian", "gn"):
+        raise ValueError(f"Unknown optimizer '{optimizer}'. Use 'adam', 'riemannian' or 'gn'.")
+    if optimizer == "gn" and not isinstance(prior, RSGM):
+        raise ValueError("optimizer='gn' is made for an RSGM prior.")
+    gn = optimizer == "gn"
+    riemannian = optimizer in ("riemannian", "gn")
     pose = init.reshape(s * t, 63).to(device, torch.float32).clone().requires_grad_(not riemannian)
     if riemannian:
         rot = roma.rotvec_to_rotmat(pose.view(-1, 21, 3)).detach()
-        optimizer = SO3Adam(rot, lr, betas=(0.9, 0.999))
+        optimizer = None if gn else SO3Adam(rot, lr, betas=(0.9, 0.999))
     else:
         optimizer = torch.optim.Adam([pose], lr, betas=(0.9, 0.999))
     total = iterations * steps_per_iter
@@ -178,6 +277,17 @@ def dposer_denoise(body_model, noisy: torch.Tensor, init: torch.Tensor, prior=No
     with torch.enable_grad():
         for step, (it, i) in enumerate(schedule):
             losses = []
+            if gn:
+                x0_hat = None
+                if i is not None:
+                    tt = t_min + (total - step - 1) / total * (t_max - t_min)
+                    x0_hat = _rsgm_target(prior, rot[:, keep], tt, s * t, keep, device)
+                weights = (100.0 / (1 + it * it) ** data_decay, 10.0 * (1 + it) * temp_weight,
+                           0.1 * (1 + it) * sds_weight if i is not None else 0.0)
+                for _ in range(gn_steps):
+                    rot = gauss_newton_step(body_model, rot, noisy, x0_hat, keep, weights, gn_cg,
+                                            gn_damping * max(weights[2], weights[0] / BODY_JOINTS) / t, gn_relax)
+                continue
             if riemannian:  # the pose at rot exp(hat(delta)), delta = 0: the gradient in the tangent space at rot
                 delta = torch.zeros(s * t, 21, 3, device=device, dtype=rot.dtype, requires_grad=True)
                 pose = roma.rotmat_to_rotvec(exp_frame(rot, delta)).reshape(s * t, 63)
@@ -186,13 +296,7 @@ def dposer_denoise(body_model, noisy: torch.Tensor, init: torch.Tensor, prior=No
             elif isinstance(prior, RSGM):  # the same on SO(3)^J (rsgm_complete): squared angles, RSGM's times
                 tt = t_min + (total - step - 1) / total * (t_max - t_min)
                 x = roma.rotvec_to_rotmat(pose.view(-1, 21, 3))[:, keep]
-                # IGSO(3) noise of the Brownian time of every joint (per joint with joint_scale), drawn on the
-                # device where it has float64 (cuda), else on the CPU (mps)
-                work = device if torch.device(device).type == "cuda" else torch.device("cpu")
-                t64 = torch.full((s * t,), tt, dtype=torch.float64, device=work)
-                angles = prior.angles.sample(prior.joint_s(t64))[..., None]
-                noise = (angles * igso3.random_axes((s * t, len(keep)), device=work)).to(device, x.dtype)
-                x0_hat = rsgm_denoise(prior, exp_frame(x.detach(), noise), t64.to(device, x.dtype))
+                x0_hat = _rsgm_target(prior, x.detach(), tt, s * t, keep, device)
                 sds = (0.5 * _angle2(x, x0_hat)).sum() / t
                 losses.append(0.1 * (1 + it) * sds_weight * sds)
             elif prior is not None:

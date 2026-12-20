@@ -152,6 +152,31 @@ def test_dposer_denoising_takes_rsgm_as_the_prior():
     assert out.shape == (1, 5, 21, 3, 3) and torch.isfinite(out).all()
 
 
+@pytest.mark.skipif(not SMPLX.is_file(), reason="needs SMPL-X")
+def test_gauss_newton_steps_lower_the_objective_and_never_raise_it():
+    from hp.evaluation.denoising import Body
+    from hp.models.motion_denoising import _denoise_terms, gauss_newton_step
+
+    body = Body(str(SMPLX))
+    torch.manual_seed(9)
+    gt = roma.rotvec_to_rotmat(0.3 * torch.randn(2 * 6, 21, 3))
+    _, joints = body(gt)
+    noisy = (joints.float() + 0.03 * torch.randn_like(joints.float())).view(2, 6, 22, 3)
+    keep = list(KEEP)
+    x0_hat = roma.rotvec_to_rotmat(0.2 * torch.randn(12, len(keep), 3))
+    weights = (100.0, 10.0, 1.0)
+    rot = torch.eye(3).repeat(12, 21, 1, 1)
+    values = [_denoise_terms(body.model, rot, noisy, x0_hat, keep, weights)[0]]
+    for _ in range(4):
+        rot = gauss_newton_step(body.model, rot, noisy, x0_hat, keep, weights, cg_iters=20, damping=1e-3)
+        values.append(_denoise_terms(body.model, rot, noisy, x0_hat, keep, weights)[0])
+    values = torch.stack(values)
+    assert (values[1:] <= values[:-1] + 1e-6).all() and (values[-1] < 0.5 * values[0]).all()
+    out = dposer_denoise(body.model, noisy, torch.zeros(2, 6, 63), small_rsgm(), KEEP, iterations=1, steps_per_iter=2,
+                         t_max=0.05, t_min=0.01, sds_weight=10.0, optimizer="gn", gn_cg=5)
+    assert out.shape == (2, 6, 21, 3, 3) and torch.isfinite(out).all()
+
+
 @pytest.mark.skipif(not SMPLX.is_file() or not Path("~/data/experiments/denoising/smpl_mean_params.npz").expanduser()
                     .is_file(), reason="needs SMPL-X and the mean pose")
 def test_a_stopped_run_continues_to_the_result_of_a_run_without_a_stop(tmp_path):
