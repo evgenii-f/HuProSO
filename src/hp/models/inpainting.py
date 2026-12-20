@@ -95,7 +95,7 @@ def rsgm_inpaint(model: RSGM, observed: torch.Tensor, visible: torch.Tensor, ste
                  schedule: str = "uniform", resample: int = 1, guidance: float = 0.0, replace: bool = True,
                  init: Optional[torch.Tensor] = None, resample_above: float = 0.0, resample_below: float = math.inf,
                  stop: Optional[float] = None, resume: Optional[float] = None, guidance_low: Optional[float] = None,
-                 guidance_below: float = 0.0) -> torch.Tensor:
+                 guidance_below: float = 0.0, circulation: Optional[torch.Tensor] = None) -> torch.Tensor:
     """Poses [B, J, 3, 3] that keep the visible joints (bool [J]) of `observed` [B, J, 3, 3] and fill the others by
     the reverse process of RSGM (see the module doc). steps: reverse steps from t = 1 to eps, on the grid `schedule`
     ("uniform" or "edm", RSGM.sample_times); resample: r of RePaint; guidance: the step size of the DPS term (0: none);
@@ -104,6 +104,10 @@ def rsgm_inpaint(model: RSGM, observed: torch.Tensor, visible: torch.Tensor, ste
     only at those with t <= resample_below; stop / resume: end / begin the pass at the first grid time <= them (see the
     module doc; resume needs init, the state at that time); guidance_low: the guidance at the steps with
     t <= guidance_below instead of `guidance` (a schedule of two levels; default None: `guidance` at every step).
+    circulation: a skew-symmetric matrix A [J, J] between the joints (zero diagonal); the drift of the reverse step
+    then uses score + A score (per coordinate of the tangent frames) instead of the score. With the exact score the
+    added field keeps every marginal of the process (non-reversible Langevin dynamics; the fields of different factors
+    of SO(3)^J commute); the one-step denoising and the guidance use the score itself. A probe, isotropic models only.
     Network calls: resample per step with resample_above < t <= resample_below, one per other step (with a backward pass each when
     guidance > 0); steps * resample by default (resample_calls)."""
     if resample < 1 or steps < 1:
@@ -114,6 +118,12 @@ def rsgm_inpaint(model: RSGM, observed: torch.Tensor, visible: torch.Tensor, ste
         raise NotImplementedError("rsgm_inpaint has no per-axis noise (joint_cov) yet.")
     if resume is not None and init is None:
         raise ValueError("resume needs init: the state at the first grid time <= resume.")
+    if circulation is not None:
+        if model.joint_scale is not None:
+            raise NotImplementedError("circulation needs the same noise for all joints (an isotropic model).")
+        if not torch.allclose(circulation, -circulation.T):
+            raise ValueError("circulation must be skew-symmetric.")
+        circulation = circulation.to(model.device, model.dtype)
     device, dtype = model.device, model.dtype
     n, joints = observed.shape[:2]
     y = observed.to(device, dtype)
@@ -145,7 +155,8 @@ def rsgm_inpaint(model: RSGM, observed: torch.Tensor, visible: torch.Tensor, ste
                 score, grad = _guidance(model, x, t, y, vis)
             else:
                 score = model.score(x, t)
-            step = beta * score * dt + torch.sqrt(beta * dt) * torch.randn(n, joints, 3, device=device, dtype=dtype)
+            drift = score if circulation is None else score + torch.einsum("ij,bjk->bik", circulation, score)
+            step = beta * drift * dt + torch.sqrt(beta * dt) * torch.randn(n, joints, 3, device=device, dtype=dtype)
             if zeta > 0:
                 step = step - zeta * grad
             x = exp_frame(x, step)

@@ -174,6 +174,73 @@ def test_without_visible_joints_inpainting_is_sampling():
     assert (out.transpose(-1, -2) @ out - torch.eye(3)).abs().max() < 1e-4
 
 
+def skew_between(joints, seed=0):
+    """A random skew-symmetric matrix [19, 19] of spectral norm 1 between the joints of the mask, zero elsewhere."""
+    index = joints.nonzero().flatten()
+    m = torch.randn(len(index), len(index), generator=torch.Generator().manual_seed(seed))
+    a = torch.zeros(19, 19)
+    a[index[:, None], index] = (m - m.T) / torch.linalg.matrix_norm(m - m.T, ord=2)
+    return a
+
+
+def test_circulation_adds_the_skew_term_to_the_drift_only(monkeypatch):
+    """circulation=A: the reverse step uses score + A score; no matrix and the zero matrix are the pass without it.
+    The pass with A between the hidden joints is that of a model whose score is score + A score, with guidance too:
+    the DPS term reads the one-step denoising of the visible joints only, which such an A leaves alone. With A
+    between all joints the two passes differ, as the DPS term denoises with the score itself."""
+    model = small_rsgm()
+    observed = roma.random_rotmat(2 * 19).view(2, 19, 3, 3)
+    visible = torch.arange(19) < 10
+    a, everyone = skew_between(~visible), skew_between(torch.ones(19, dtype=torch.bool))
+
+    def inpaint(seed=3, **options):
+        torch.manual_seed(seed)
+        return rsgm_inpaint(model, observed, visible, steps=6, resample=2, **options)
+
+    plain, with_a = inpaint(), inpaint(circulation=a)
+    assert torch.equal(inpaint(circulation=None), plain) and torch.allclose(inpaint(circulation=0 * a), plain)
+    assert angle(with_a[:, ~visible], plain[:, ~visible]).max() > 1e-3
+    assert torch.allclose(with_a[:, visible], observed[:, visible])
+    guided, guided_everyone = inpaint(circulation=a, guidance=0.1), inpaint(circulation=everyone, guidance=0.1)
+    real = model.score
+
+    def score_with(matrix):
+        monkeypatch.setattr(model, "score",
+                            lambda x, t: real(x, t) + torch.einsum("ij,bjk->bik", matrix, real(x, t)))
+
+    score_with(a)
+    assert torch.allclose(inpaint(), with_a, atol=1e-6)
+    assert torch.allclose(inpaint(guidance=0.1), guided, atol=1e-6)
+    score_with(everyone)
+    assert angle(inpaint(guidance=0.1)[:, ~visible], guided_everyone[:, ~visible]).max() > 1e-4
+
+
+def test_with_circulation_the_hidden_joints_still_reach_the_point_mass(monkeypatch):
+    """The point-mass test with a circulation between the hidden joints: the added field keeps the marginals of the
+    process for the exact score, so the hidden joints must still end at x*."""
+    model = small_rsgm()
+    target = roma.random_rotmat(19).view(1, 19, 3, 3)
+    monkeypatch.setattr(model, "score", lambda x, t: -roma.rotmat_to_rotvec(target.transpose(-1, -2) @ x)
+                        / model.s(t)[:, None, None])
+    observed = roma.random_rotmat(3 * 19).view(3, 19, 3, 3)
+    visible = torch.zeros(19, dtype=torch.bool)
+    visible[:10] = True
+    torch.manual_seed(1)
+    out = rsgm_inpaint(model, observed, visible, steps=200, schedule="edm", circulation=skew_between(~visible))
+    assert angle(out[:, ~visible], target[:, ~visible].expand(3, -1, -1, -1)).max() < 0.01
+    assert torch.allclose(out[:, visible], observed[:, visible])
+
+
+def test_circulation_needs_a_skew_matrix_and_an_isotropic_model():
+    observed = roma.random_rotmat(19).view(1, 19, 3, 3)
+    visible = torch.arange(19) < 10
+    with pytest.raises(ValueError):
+        rsgm_inpaint(small_rsgm(), observed, visible, steps=2, circulation=torch.ones(19, 19))
+    per_joint = RSGM(19, hidden=(32, 32), joint_scale=torch.linspace(1.0, 30.0, 19).tolist()).eval()
+    with pytest.raises(NotImplementedError):
+        rsgm_inpaint(per_joint, observed, visible, steps=2, circulation=skew_between(~visible))
+
+
 # ---- DPoser ----
 
 def small_dposer():

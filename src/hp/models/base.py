@@ -21,6 +21,7 @@ import torch
 from torch import nn
 
 from hp.models.representation import get_representation
+from hp.utils.device import make_current
 
 
 class PoseModel(nn.Module, ABC):
@@ -75,6 +76,15 @@ class PoseModel(nn.Module, ABC):
             raise ValueError(f"Model '{self.name}' is conditional (cond_dim={self.cond_dim}) and needs a condition.")
         elif tuple(cond.shape) != (batch, self.cond_dim):
             raise ValueError(f"The condition must have shape {(batch, self.cond_dim)}, got {tuple(cond.shape)}.")
+
+    def _apply(self, fn, *args, **kwargs):
+        """Every move of the model (.to, .cuda, ...) makes its GPU the current one of the process, so that a call
+        that names no device lands there and not on GPU 0 (see hp.utils.device.make_current)."""
+        module = super()._apply(fn, *args, **kwargs)
+        parameter = next(self.parameters(), None)
+        if parameter is not None:
+            make_current(parameter.device)
+        return module
 
     @property
     def device(self) -> torch.device:

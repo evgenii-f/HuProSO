@@ -79,6 +79,9 @@ class TrainConfig:
     data_on_device: bool = False  # the poses on the device, batches sliced there (see the module doc)
     tf32: bool = False  # TF32 matrix products on cuda (see the module doc)
     sample_weights: Optional[str] = None  # a file with weights [N] of the training poses (see the module doc)
+    # a model folder whose weights_ema.pt (else weights.pt) start the model and its EMA, to fine-tune it (the model must
+    # have the same parameters; a resumed run takes its own checkpoint instead)
+    init_weights: Optional[str] = None
     progress: bool = True
 
     def __post_init__(self):
@@ -230,6 +233,10 @@ class Trainer:
         if len(train_set) == 0:
             raise ValueError("The training set is empty.")
         self.model = model.to(c.device)
+        if c.init_weights is not None:
+            folder = Path(c.init_weights).expanduser()
+            file = folder / "weights_ema.pt" if (folder / "weights_ema.pt").is_file() else folder / "weights.pt"
+            self.model.load_state_dict(torch.load(file, map_location=c.device, weights_only=True))
         self.ema = EMA(self.model, c.ema_decay) if c.ema_decay else None
         self.optimizer = make_optimizer(self.model.parameters(), c)
         self.scheduler = None

@@ -73,8 +73,8 @@ def _generate(model: PoseModel, n: int, batch: int, progress: bool = False):
     start, pieces = time.perf_counter(), []
     for done in tqdm(range(0, n, batch), desc="sampling", unit="batch", disable=not progress):
         pieces.append(model.sample(min(batch, n - done)).float().cpu())
-    if model.device.type == "cuda":
-        torch.cuda.synchronize()
+    if model.device.type == "cuda":  # the model's GPU: without it a CUDA context opens on the current GPU (0)
+        torch.cuda.synchronize(model.device)
     return torch.cat(pieces), time.perf_counter() - start
 
 

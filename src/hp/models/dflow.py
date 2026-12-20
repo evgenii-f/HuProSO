@@ -268,14 +268,17 @@ class SO3Adam:
 
 
 def complete(prior, observed: torch.Tensor, visible: torch.Tensor, steps: int = 200, lr: float = 0.1,
-             running_weight: float = 1e-3) -> torch.Tensor:
+             running_weight: float = 1e-3, optimizer: str = "adam") -> torch.Tensor:
     """Poses [B, J, 3, 3] that keep the visible joints (bool [J]) of `observed` [B, J, 3, 3] (in the joints of the
     prior) and fill the others, as their pose completion: the start from the observed joints with the others at rest,
-    the geodesic loss of the visible joints, the visible joints of the result replaced by the observed ones."""
+    the geodesic loss of the visible joints, the visible joints of the result replaced by the observed ones.
+    optimizer: "adam" (per coordinate, the default of our earlier rows) or "riemannian" (their RiemannianAdam, as
+    PoseD-Flow runs it; rotation priors only), see dflow()."""
     device = prior.model.device
     observed = observed.to(device, prior.noise(1).dtype)
     eye = torch.eye(3, device=device, dtype=observed.dtype).expand_as(observed)
     y0 = torch.where(visible.to(device)[None, :, None, None], observed, eye)
     start = prior.start(y0)
-    x1 = dflow(prior, lambda x: geodesic_loss(x[:, visible], observed[:, visible]), start, steps, lr, running_weight)
+    x1 = dflow(prior, lambda x: geodesic_loss(x[:, visible], observed[:, visible]), start, steps, lr, running_weight,
+               optimizer)
     return torch.where(visible.to(device)[None, :, None, None], observed, x1)

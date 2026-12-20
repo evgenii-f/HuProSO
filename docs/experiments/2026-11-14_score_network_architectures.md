@@ -8,7 +8,7 @@ puts the three networks side by side and proposes the one to try.
 
 ## Summary
 
-Updated 2026-11-29 (sections 6-26). Validation numbers only, except the test of section 26.
+Updated 2026-12-03 (sections 6-27). Validation numbers only, except the tests of sections 26 and 27.
 
 - **Skip connections or LayerNorm in the score network remove the drift of SDS at the smallest noise** and improve the
   hybrid (DPoser's optimization with the RSGM denoiser) by 15-17 mm on the legs and 10-14 mm on the arms over a plain
@@ -141,6 +141,13 @@ Updated 2026-11-29 (sections 6-26). Validation numbers only, except the test of 
   `fact_RDW`; on the test its 9 points give 93.71 mm against 86.85 for DPoser's own optimization (best of 10
   hypervolume 54.39 against 82.04) and 96.67 for `fact_RDW`. Every own-SDS front of RSGM is worse on the test than on
   validation (+0.9 to +4.6 mm per point), unlike the other procedures; why is open.
+- **Wide networks at the depth of the 1536 x 6 MLP, and validation against test** (section 27). On validation the
+  factorial's findings hold at width 1536-2048 (dropout -1.8 to -2.0 mm in best of 10, LayerNorm worse, width 2048
+  and a third block not better); the winner `fact_b3_RD` (1536 x 3) is on par with the plain MLP on the test at t34
+  (80.04 / 44.66 mm, APD 5.96 cm against 80.86 / 44.41 / 6.30). Its 4-5 mm lead on validation holds on 2000 new
+  validation poses but not on the test, and is not the difficulty of the poses: validation (HumanEva, HDM05, SFU,
+  MoSh) and test (Transitions, SSM) barely overlap in pose space. Differences below about 5 mm on validation do not
+  decide between networks. Decision: the MLP 1536 x 6 stays the network.
 
 ## 1. The three networks
 
@@ -1869,6 +1876,99 @@ the 5000 test poses, K = 10 (no Optuna study). Against the 1536 x 6 MLP at t2 on
 winner is better if its mean is lower by at least 1 mm and its best of 10 not higher, worse if its mean is higher by
 at least 1 mm, otherwise on par.
 
+### 27.1. 2026-12-03: Results (screening on validation, test of the winner, validation against test)
+
+All numbers from `explore/evaluation/factorial_wide/results.py`, its output in
+[2026-11-14_score_network_architectures_wide.txt](2026-11-14_score_network_architectures_wide.txt). Every training
+finished at lr 2e-3 without a non-finite value (valid log-likelihood of the training check 133.6-136.8); the harness
+log-likelihood of `fact_b3_RW` (295.6) is an outlier of its estimate, the training check gives 133.63 +- 0.83.
+
+**Screening** (validation, the fixed point INPAINT of the factorial, 1000 poses, K = 10, seed 10; mean and best of 10
+MPVPE in mm, APD in cm, FID_val with Heun and with the model's ODE):
+
+| cell | mean | best of 10 | APD | FID_val Heun | FID_val ODE | rule |
+|---|---|---|---|---|---|---|
+| fact_b3_RD (1536 x 3) | **86.74** | **48.67** | 6.13 | 0.0377 | 0.0338 | passes: **winner** |
+| fact_b3_RDW (2048 x 3) | 87.74 | 49.66 | 6.11 | 0.0382 | 0.0344 | fails (FID) |
+| fact_b3_RW | 88.74 | 51.45 | 5.94 | 0.0370 | 0.0341 | fails (APD) |
+| fact_b3_RNDW | 90.16 | 49.66 | 6.67 | 0.0328 | 0.0320 | passes |
+| fact_b3_RNW | 90.66 | 51.63 | 6.35 | 0.0334 | 0.0335 | passes |
+| fact_RDW (1024 x 2, reference) | 87.63 | 48.82 | 6.31 | 0.0364 | 0.0327 | passes |
+| fact_RDW_w2048 (2048 x 2, reference) | 85.80 | 48.73 | 5.98 | 0.0400 | 0.0333 | fails (APD, FID) |
+| MLP 1536 x 6 (reference, first screened here) | 90.97 | 51.07 | 6.51 | 0.0328 | 0.0314 | passes |
+
+| pair | d mean | d best of 10 | APD a -> b | rule |
+|---|---|---|---|---|
+| width 1536 -> 2048 (RD -> RDW) | +1.00 | +0.99 | 6.13 -> 6.11 | differs: wider is worse |
+| LayerNorm without dropout (RW -> RNW) | +1.92 | +0.18 | 5.94 -> 6.35 | not resolved |
+| LayerNorm with dropout (RDW -> RNDW) | +2.42 | +0.00 | 6.11 -> 6.67 | differs: worse, at a higher APD |
+| dropout without LayerNorm (RW -> RDW) | -1.00 | -1.79 | 5.94 -> 6.11 | differs: better |
+| dropout with LayerNorm (RNW -> RNDW) | -0.50 | -1.97 | 6.35 -> 6.67 | differs: better |
+| depth 2 -> 3 blocks at 2048 | +1.94 | +0.93 | 5.98 -> 6.11 | differs: deeper is worse |
+
+On validation the findings of the factorial hold at width 1536-2048: dropout helps best of 10 by 1.8-2.0 mm in both
+pairs, LayerNorm costs the mean (and buys FID_val: 0.033 against 0.037-0.038), and neither width 2048 nor a third block
+helps. The N x D interaction is small (the dropout effect is -1.0 / -1.8 without LayerNorm, -0.5 / -2.0 with it). The
+plain MLP is the worst cell at the fixed point.
+
+**Stage 2** (t34: r 10 above t_c = 0.005, guidance 0.0544, EDM 400 steps; K = 10; mean / best of 10 mm / APD cm). The
+first 1000 of the 3000 validation poses are the draw of the studies (the same permutation, seed 0); the numbers on them
+reproduce the earlier runs within 0.06 mm. The 3000-pose run of the three networks was added after the test (below):
+
+| network | valid first 1000 | valid new 2000 | valid 3000 | **test 5000** |
+|---|---|---|---|---|
+| MLP 1536 x 6 (12.2M; its t2 is t34) | 88.30 / 50.07 / 6.26 | 88.47 / 50.07 / 6.28 | 88.42 / 50.07 / 6.27 | 80.86 / **44.41** / 6.30 |
+| fact_b3_RD (1536 x 3, 14.5M) | 83.29 / 47.22 / 5.82 | 83.70 / 47.52 / 5.86 | 83.56 / 47.42 / 5.85 | **80.04** / 44.66 / 5.96 |
+| fact_RDW (1024 x 2, 4.4M) | 84.16 / 47.02 / 6.02 | 84.80 / 47.65 / 6.10 | 84.59 / 47.44 / 6.07 | 82.48 / 45.84 / 6.07 |
+
+By the rule of the plan fact_b3_RD is **on par** with the MLP on the test: its mean is 0.82 mm lower (the rule asks for
+1 mm), its best of 10 0.25 mm higher, at an APD 0.34 cm lower. Against fact_RDW at the same setting it is better by
+2.44 / 1.18 mm at nearly the same APD: width 1536 helps, the add-ons do not add to it on the test. Per occlusion RD is
+better than the MLP on left_leg (-1.91) and arms (-1.80), level on legs (-0.22) and worse on trunk (+0.64).
+
+**Validation against test.** On validation RD and fact_RDW lead the MLP by 4-5 mm; on the test RD leads by 0.8 mm and
+fact_RDW trails by 1.6 mm. Paired differences of the per-pose mean over the four occlusions (mm, +- one standard error):
+
+| difference | valid first 1000 | valid new 2000 | test 5000 |
+|---|---|---|---|
+| fact_b3_RD - MLP | -5.01 +- 0.37 | -4.78 +- 0.27 | -0.82 +- 0.14 |
+| fact_RDW - MLP | -4.14 +- 0.38 | -3.67 +- 0.29 | +1.62 +- 0.16 |
+
+Rule written before the 3000-pose run: if the lead on the new 2000 poses fell below 2 mm, the first draw was to blame;
+if it stayed, validation and test differ as samples. It stayed: the gap is not the draw of 1000 poses. Three checks of
+what it is (all on the caches above, no new runs):
+
+- **Not the difficulty of the poses.** Validation is harder on average (mean error of the three networks 85.5 against
+  81.1 mm), but the lead holds in every quintile of difficulty (RD - MLP -3.3 to -6.5 mm on validation, -0.3 to -1.4
+  on the test; fact_RDW - MLP -3.3 to -4.5 against 0.0 to +3.1). Reweighting validation to the difficulty
+  distribution of the test leaves it (RD -4.86 -> -4.77 mm, fact_RDW -3.83 -> -3.90).
+- **Not fixed by a spanning subset.** Farthest-point sampling of 300 or 1000 of the 3000 validation poses (chordal
+  distance over the 21 rotations) picks the edges of the distribution (MLP error 122.6 and 106.0 mm against 88.4) and
+  keeps RD - MLP at -4.7 and -4.3 mm; fact_RDW - MLP moves to -0.7 and -2.6, within the noise of 300 poses.
+- **The splits barely overlap in pose space.** Among the 20 (50) nearest neighbours of a validation pose in the 3000
+  validation and 5000 test poses, 46% (20%) of validation poses have no test pose; weights that match validation to
+  the test have an effective size of 18 (12) of 3000 poses. The splits of PoseD-Flow are different datasets of AMASS:
+  validation HumanEva, HDM05, SFU and MoSh, test Transitions and SSM (`src/hp/data/amass_cfg.py`). The validation file
+  keeps no dataset label, so the gap per dataset is not measured.
+
+![Validation against test by pose difficulty](figures/2026-12-03_valid_vs_test.png)
+
+Conclusions of section 27:
+
+- The MLP 1536 x 6 stays the network: on par with fact_b3_RD in completion on the test, better in FID_val (0.0328
+  against 0.0377 with Heun), smaller, and the only one with test numbers in all three tasks.
+- Width is the effect that carries to the test (both 1536 networks beat fact_RDW at 1024 x 2 by 1.6-2.4 mm).
+  Residual, dropout and LayerNorm help on the validation motions of PoseD-Flow and not on its test motions.
+- Validation of PoseD-Flow ranks networks for other motions than the test: differences of 4-5 mm on validation
+  shrank to 0.8 mm or reversed (fact_RDW) on the test, and neither a larger draw, a difficulty reweighting nor a
+  spanning subset brings validation closer to the test. Choices that differ by less than about 5 mm on validation are
+  therefore not decided by it; this applies to the earlier architecture choices of this report (sections 13 and 23)
+  as well. The choice by validation stays the protocol; the limit is reported with it.
+
+What it does not show: one seed per cell; one setting (t34) for stage 2 and the 3000 poses; the gap per AMASS dataset
+of validation (the labels are missing); whether a validation taken from other data (for example held-out training
+sequences of everyday motion) would predict the test, which needs all models retrained without it.
+
 ## Conclusions
 
 1. Residual connections or LayerNorm are what a score network on SO(3) needs for score distillation at small noise:
@@ -2108,6 +2208,11 @@ at least 1 mm, otherwise on par.
 - Throughput rows of section 12: `~/data/experiments/throughput_worstation.jsonl` on workstation1
   (`scripts/benchmark_training_throughput.py`); the CPU-path runs of section 11 in `~/data/experiments/cpu_noise/`.
 - The output lines behind the tables of sections 6-10: [2026-11-14_score_network_architectures_eval.txt](2026-11-14_score_network_architectures_eval.txt).
+- Section 27: runs `~/data/experiments/factorial_wide/rsgm_posedflow_fact_b3_{RD,RW,RDW,RNW,RNDW}_s10` (workstation2
+  only), screening `factorial_wide/{responses,responses_mlp1536}.jsonl`, logs `factorial_wide/{run,stage2}.log`; test
+  cache `~/data/experiments/completion/cache/fact_b3_RD_s10`, validation of 3000 poses
+  `~/data/experiments/completion/valid3000/valid/` (log `completion/valid3000.log`); numbers and figure by
+  `explore/evaluation/factorial_wide/results.py`.
 - Scripts (from the root of the repository): `explore/evaluation/completion_diagnostics/eval_runs.sh` (valid loss,
   hybrid, trajectory for a list of runs), `hybrid.py`, `trajectory.py`, `loglik_valid.py`, `dflow_valid.py`; training configs in
   `scripts/train_rsgm_posedflow.py`.
