@@ -283,6 +283,10 @@ for lr in EDM2_LRS:
             CONFIGS[f"edm2_E{lr}_{_band}{_i}"] = CONFIGS["fact_RDW"] + EDM2 + EDM2_E + [
                 f"model.args.loss_t_min={_lo}", f"model.args.loss_t_max={_hi}",
                 f"train.lr={float(lr) / (30000 / 2000) ** 0.5 / 2:.3g}"]
+            # phase 3: the same at a tenth of that lr (phase 2's experts got worse on their own bands as they trained)
+            CONFIGS[f"edm2_E{lr}lo_{_band}{_i}"] = CONFIGS["fact_RDW"] + EDM2 + EDM2_E + [
+                f"model.args.loss_t_min={_lo}", f"model.args.loss_t_max={_hi}",
+                f"train.lr={float(lr) / (30000 / 2000) ** 0.5 / 20:.3g}"]
 # The data-weighting study (explore/evaluation/data_weighting/rarity.py): the network of fact_RDW of the factorial
 # (abl_base with residual, dropout 0.1 and width 1024, data on the device), the poses drawn in proportion to their
 # rarity, softly (ESS 0.7 N) or strongly (ESS 0.4 N); the uniform baseline is fact_RDW_s10 of the factorial.
