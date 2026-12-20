@@ -47,7 +47,12 @@ The search, options of the exploring steps only (off by default; first used on E
        exploring step, where K of the N are drawn. A heuristic, not an exact sampler: the particles are noised again
        from x0_tilde, and the weights do not correct for it;
     explore_repeats r: each exploring step is done r times at its noise level, with x0_tilde noised back to s(t) in
-       between (RePaint's repeats, only at high noise as in the completion task). The weights use the last repeat.
+       between (RePaint's repeats, only at high noise as in the completion task). The weights use the last repeat;
+    weight_power lambda (smc): the log weight grows by lambda (F(previous time) - F(this time)); below 1 it tempers
+       weights that otherwise pick one parent for all N after the first exploring step (one traced 3DPW image).
+A cascade of noise-level experts (hp.models.band.MultiBandRSGM with hard switches, blend 1) is taken as it is: at
+each time the network that has all the weight gives the score and its Jacobian (torch.func cannot trace the cascade's
+choice of rows), so its experts act where s(t) is below their edges, in the refining steps.
 Without smc the particles do not interact, so exploring with more of them and dropping some at random would change
 nothing but the time: N > K needs smc.
 
@@ -163,6 +168,7 @@ class AnnealSettings:
     ignored: tuple = ()  # OpenPose joints left out of the data term besides IGNORED
     sample: bool = False  # the data step draws from its Laplace approximation instead of taking the minimum
     temperature: float = 1.0  # the std of the fresh noise of the exploring steps, in units of sqrt(s(t_next))
+    weight_power: float = 1.0  # smc: lambda, the factor of the potential's change in the log weights
 
 
 def anneal_times(model: RSGM, steps: int, schedule: str, start_at: Optional[float] = None) -> torch.Tensor:
@@ -183,11 +189,30 @@ def anneal_times(model: RSGM, steps: int, schedule: str, start_at: Optional[floa
 
 def score_jacobian(model: RSGM, x: torch.Tensor, t: torch.Tensor) -> tuple:
     """The score [B, J, 3] at x [B, J, 3, 3], times t [B], and its Jacobian [B, 3J, 3J] with respect to the tangent
-    coordinates of x (torch.func, as RSGM.velocity_and_divergence), without gradients."""
+    coordinates of x (torch.func, as RSGM.velocity_and_divergence), without gradients. A cascade of experts
+    (MultiBandRSGM) is split by the member that has all the weight of each row's t."""
+    if hasattr(model, "experts") and hasattr(model, "weights"):
+        weight = model.weights(t)
+        if not bool(((weight == 0) | (weight == 1)).all()):
+            raise ValueError("the anneal takes a cascade with hard switches only (blend 1).")
+        member = weight.argmax(1)
+        scores = [e.score for e in model.experts] + [lambda y, u: RSGM.score(model, y, u)]
+        field = jacobian = None
+        for j in member.unique().tolist():
+            rows = (member == j).nonzero().squeeze(1)
+            f, jac = _score_jacobian(scores[j], x[rows], t[rows])
+            if field is None:
+                field, jacobian = f.new_empty((len(x),) + f.shape[1:]), jac.new_empty((len(x),) + jac.shape[1:])
+            field[rows], jacobian[rows] = f, jac
+        return field, jacobian
+    return _score_jacobian(model.score, x, t)
+
+
+def _score_jacobian(score, x: torch.Tensor, t: torch.Tensor) -> tuple:
     n, joints = x.shape[:2]
 
     def one(delta, xi, ti):
-        out = model.score(exp_frame(xi, delta)[None], ti[None])[0]
+        out = score(exp_frame(xi, delta)[None], ti[None])[0]
         return out, out
 
     zeros = torch.zeros(n, joints, 3, device=x.device, dtype=x.dtype)
@@ -250,6 +275,8 @@ def anneal(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, root: torch
             raise ValueError(f"smc: {len(keypoints)} rows, {explorers} exploring and {s.particles} final particles.")
     elif explorers != s.particles:
         raise ValueError("explore_particles needs smc: without it the extra particles change nothing.")
+    if s.weight_power <= 0 or (s.weight_power != 1 and not s.smc):
+        raise ValueError(f"weight_power must be positive and needs smc, got {s.weight_power} (smc {s.smc}).")
     n, own, dtype, device = len(keypoints), joints_of(model), model.dtype, model.device
     rest = [j for j in range(21) if j not in own]
     dp, nr = 3 * len(own), len(rest)
@@ -460,7 +487,7 @@ def anneal(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, root: torch
                                   eigen=None if eigen is None else eigen.float().cpu()))
         if s.smc and not refine:
             now = objective.reshape(explorers, -1)
-            log_weight, potential = log_weight + potential - now, now
+            log_weight, potential = log_weight + s.weight_power * (potential - now), now
             weight_now = torch.softmax(log_weight, 0)
             ess = 1 / weight_now.pow(2).sum(0)  # [M]
             last = step == exploring - 1

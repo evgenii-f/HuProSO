@@ -1,0 +1,232 @@
+"""Optuna study of the anneal's search with the expert cascade kx123 (fact_RDW s10 as the base above t 0.06, three
+experts below; the model of all tests from 2026-12-20). Announced and agreed on 2026-12-20, before any run:
+
+    30 trials (TPE), each on the 66 choice images of the 3DPW validation set (every 5th) at seeds 0, 1, 2. The
+    objective is the PA-MPJPE of one fit (the error of the 8 particles averaged, the expected error of a run that
+    keeps one), the mean over the seeds. The first trial is the current setting (t050) with kx123.
+    Searched: temperature [0.25, 0.7]; explore_particles 8 / 16 / 32 / 64; explore_until [0.3, 0.8] rad of sqrt(s);
+    sigma_y [0.07, 0.2] (log); weight_power [0.1, 1] (log).
+    Fixed: 100 steps, K = 8, the camera of the camera stage frozen, MidHip in the data term, joint off, GMoF 100 px,
+    800 exploring rows per batch. The Karcher mean of the 8 and MPJPE are recorded, not optimized.
+    The ranges follow the runs with plain s10 (docs/experiments/2026-12-08_hmr_ehf.md, sections 2 and 6), which carry
+    over: while exploring (sqrt(s) above 0.3) the cascade is s10 itself. T: one fit 79.4 to 79.6 mm at 0.3 to 0.5,
+    80.8 at 0.7, 83.2 at 1, collapse at 0. joint: no effect on s10 (+0.74 mm one fit, -0.61 Karcher, the torso lean
+    not cured), so left out. sigma_y: 0.05 was 4.4 mm worse than 0.1; above 0.1 not tried. N, explore_until and the
+    weight power were never varied (N: only SMC 32 -> 8 against no SMC).
+
+The rule after the study, fixed before it (--confirm): the best trial runs on the other 264 images at seeds 0, 1, 2
+against t050 with kx123. It passes if its one fit is more than 1 mm lower at each seed and the 95% bootstrap interval
+of the paired difference over the images (each image: the mean of the seeds) lies below 0. Only a setting that
+passes goes to the EHF test, once. The 66 images have served several choices before (SMC, the temperature, MidHip),
+so the best trial's value on them is optimistic; the 264 are the check.
+
+The control --control s10 runs t050 with plain s10 on the same 66 images and seeds: what the cascade changes at the
+current setting (its experts act only below sqrt(s) = 0.116 rad, the last 51 of the 100 steps).
+
+    # one worker per GPU; another worker on another GPU shares the database and the count of trials:
+    CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 PYTHONPATH=src python -u explore/hmr/anneal_study.py --trials 30 --device cuda:0
+    CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 PYTHONPATH=src python -u explore/hmr/anneal_study.py --control s10 --device cuda:0
+    PYTHONPATH=src python explore/hmr/anneal_study.py --summary
+    CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 PYTHONPATH=src python -u explore/hmr/anneal_study.py --confirm --device cuda:0
+"""
+import argparse
+import dataclasses
+import json
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(ROOT / "src"), str(ROOT / "scripts"), str(ROOT / "explore" / "hmr")]
+
+from anneal_ehf import CHOSEN, FIT, MODEL, interval, mean_fit, take  # noqa: E402
+from anneal_fit import VALID  # noqa: E402
+from evaluate_hmr import MEAN_PARAMS  # noqa: E402
+from hp.hmr.anneal import AnnealFitter, AnnealSettings  # noqa: E402
+from hp.hmr.body import SMPLX  # noqa: E402
+from hp.hmr.ehf import initial, load_valid, score  # noqa: E402
+from hp.hmr.fit import FitSettings  # noqa: E402
+from hp.models.io import load_model  # noqa: E402
+
+KX123 = "~/data/experiments/noise_expert/band/kx123"
+MODELS = {"kx123": KX123, "s10": MODEL}
+HMR = Path("~/data/experiments/hmr").expanduser()
+STUDY = "anneal_kx123"
+SEEDS = (0, 1, 2)
+ROWS = 800  # exploring rows per batch, as in the EHF test
+KEYS = ("root", "body_pose", "betas", "transl", "focal", "center")
+CURRENT = dict(temperature=0.5, explore_particles=32, explore_until=0.5, sigma_y=0.1, weight_power=1.0)
+MARGIN = 1.0  # mm, the rule of --confirm
+
+
+def settings_of(params: dict) -> AnnealSettings:
+    return AnnealSettings(**{**CHOSEN["smc_t050"][1], **params})  # SMC, K = 8, the rest as t050
+
+
+def suggest(trial) -> dict:
+    return dict(temperature=trial.suggest_float("temperature", 0.25, 0.7),
+                explore_particles=trial.suggest_categorical("explore_particles", [8, 16, 32, 64]),
+                explore_until=trial.suggest_float("explore_until", 0.3, 0.8),
+                sigma_y=trial.suggest_float("sigma_y", 0.07, 0.2, log=True),
+                weight_power=trial.suggest_float("weight_power", 0.1, 1.0, log=True))
+
+
+def evaluate(model, body, data, images: list, settings: AnnealSettings, device: str, seeds=SEEDS) -> dict:
+    """[seeds, N] arrays (mm) of one fit (the K particles averaged), the plain Karcher mean of the K, and the MPJPE
+    of one fit; minutes."""
+    k, n = settings.particles, len(images)
+    fitter = AnnealFitter(body, FitSettings(camera_lr=0.1), model, settings)
+    size = max(1, ROWS // settings.explore_particles)
+    one, karcher, mpjpe = [], [], []
+    tic = time.time()
+    for seed in seeds:
+        torch.manual_seed(seed)
+        parts = []
+        for lo in range(0, n, size):
+            cols = images[lo:lo + size]
+            part = take(data, [i for _ in range(k) for i in cols])  # particle-major
+            start = initial(part, body, "theirs", MEAN_PARAMS, None)
+            found = fitter.fit(part.keypoints.to(device), *(start[key] for key in KEYS))
+            parts.append({key: found[key].detach().cpu().reshape(k, len(cols), *found[key].shape[1:]) for key in FIT})
+        fits = {key: torch.cat([p[key] for p in parts], 1) for key in FIT}  # [K, N, ...]
+        rows = take(data, [i for _ in range(k) for i in images])
+        m = score(body, {key: v.reshape(k * n, *v.shape[2:]) for key, v in fits.items()}, rows)
+        one.append(m["pa_mpjpe"].double().reshape(k, n).mean(0).cpu().numpy())
+        mpjpe.append(m["mpjpe"].double().reshape(k, n).mean(0).cpu().numpy())
+        karcher.append(score(body, mean_fit(fits), take(data, images))["pa_mpjpe"].double().cpu().numpy())
+    return dict(one=np.stack(one), karcher=np.stack(karcher), mpjpe=np.stack(mpjpe), minutes=(time.time() - tic) / 60)
+
+
+def storage(study: str) -> str:
+    (HMR / "optuna").mkdir(parents=True, exist_ok=True)
+    return f"sqlite:///{HMR / 'optuna' / study}.db"
+
+
+def load(study: str):
+    import optuna
+    return optuna.load_study(study_name=study, storage=storage(study))
+
+
+def run_study(args, model, body, data, images):
+    import optuna
+    from optuna.study import MaxTrialsCallback
+    from optuna.trial import TrialState
+
+    sampler = optuna.samplers.TPESampler(seed=args.sampler_seed, multivariate=True, n_startup_trials=10,
+                                         constant_liar=True)
+    study = optuna.create_study(study_name=args.study, storage=storage(args.study), direction="minimize",
+                                sampler=sampler, load_if_exists=True)
+    if not study.trials:
+        study.enqueue_trial(CURRENT)
+
+    def objective(trial):
+        params = suggest(trial)
+        r = evaluate(model, body, data, images, settings_of(params), args.device, args.seeds)
+        trial.set_user_attr("one_by_seed", r["one"].mean(1).tolist())
+        trial.set_user_attr("karcher_by_seed", r["karcher"].mean(1).tolist())
+        trial.set_user_attr("mpjpe_by_seed", r["mpjpe"].mean(1).tolist())
+        trial.set_user_attr("one_images", r["one"].mean(0).round(3).tolist())
+        trial.set_user_attr("karcher_images", r["karcher"].mean(0).round(3).tolist())
+        trial.set_user_attr("minutes", r["minutes"])
+        print(f"trial {trial.number}: one fit {r['one'].mean():.2f}, Karcher {r['karcher'].mean():.2f}, "
+              f"MPJPE {r['mpjpe'].mean():.2f} mm, {r['minutes']:.1f} min; {params}", flush=True)
+        return float(r["one"].mean())
+
+    stop = MaxTrialsCallback(args.trials, states=(TrialState.COMPLETE, TrialState.RUNNING))
+    study.optimize(objective, callbacks=[stop])
+
+
+def summary(study_name: str):
+    from optuna.trial import TrialState
+    study = load(study_name)
+    done = [t for t in study.trials if t.state == TrialState.COMPLETE]
+    print(f"{study_name}: {len(done)} trials done; 3DPW validation, 66 choice images, seeds 0-2; mm\n")
+    print(f"{'#':>3s} {'one fit':>8s} {'Karcher':>8s} {'MPJPE':>7s} {'min':>5s}  T     N  until sigma_y lambda")
+    first = done[0] if done and done[0].number == 0 else None
+    top = sorted(done, key=lambda t: t.value)[:12]
+    for t in top + ([first] if first and first not in top else []):
+        p, a = t.params, t.user_attrs
+        print(f"{t.number:3d} {t.value:8.2f} {np.mean(a['karcher_by_seed']):8.2f} {np.mean(a['mpjpe_by_seed']):7.2f} "
+              f"{a['minutes']:5.1f}  {p['temperature']:.2f} {p['explore_particles']:3d} {p['explore_until']:.2f}  "
+              f"{p['sigma_y']:.3f}  {p['weight_power']:.2f}"
+              + ("   <- current (t050)" if t is first else ""))
+    if first:
+        best = study.best_trial
+        for label, key in (("one fit", "one_images"), ("Karcher", "karcher_images")):
+            diff = np.array(best.user_attrs[key]) - np.array(first.user_attrs[key])
+            print(f"best (#{best.number}) - current, {label}: {interval(diff)} (on the images it was chosen on)")
+    control = HMR / "optuna" / f"{study_name}_control_s10.json"
+    if control.is_file() and first:
+        c = json.loads(control.read_text())
+        for label, key in (("one fit", "one"), ("Karcher", "karcher")):
+            diff = np.array(first.user_attrs[f"{key}_images"]) - np.mean(c[key], 0)
+            print(f"kx123 - s10 at t050, {label}: {interval(diff)}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser.add_argument("--study", default=STUDY)
+    parser.add_argument("--trials", type=int, default=30, help="trials in all, over every worker")
+    parser.add_argument("--sampler-seed", type=int, default=0, help="give each worker its own")
+    parser.add_argument("--seeds", type=int, nargs="+", default=list(SEEDS))
+    parser.add_argument("--control", choices=["s10"], help="t050 with this model instead of the study")
+    parser.add_argument("--confirm", action="store_true", help="the best trial and t050 on the other 264 images")
+    parser.add_argument("--summary", action="store_true")
+    parser.add_argument("--limit", type=int, help="first n images (smoke tests only)")
+    parser.add_argument("--steps", type=int, help="anneal steps (smoke tests only)")
+    parser.add_argument("--device", default="cpu")
+    args = parser.parse_args()
+    if args.summary:
+        return summary(args.study)
+    data = load_valid(VALID)
+    grid = set(range(0, len(data), 5))
+    images = [i for i in range(len(data)) if (i in grid) != args.confirm][:args.limit]
+    body = SMPLX(device=args.device)
+    name = args.control or "kx123"
+    model = load_model(Path(MODELS[name]).expanduser(), device=args.device, weights="weights_ema")
+    if args.steps:  # smoke tests: fewer steps everywhere
+        global settings_of
+        full = settings_of
+        settings_of = lambda params: dataclasses.replace(full(params), steps=args.steps)
+    print(f"{name}, {len(images)} images, seeds {args.seeds}, {args.device}", flush=True)
+    if args.control:
+        out = HMR / "optuna" / f"{args.study}_control_{name}.json"
+        if out.exists():
+            raise SystemExit(f"exists: {out}")
+        r = evaluate(model, body, data, images, settings_of(CURRENT), args.device, args.seeds)
+        print(f"t050 with {name}: one fit {r['one'].mean():.2f}, Karcher {r['karcher'].mean():.2f}, "
+              f"MPJPE {r['mpjpe'].mean():.2f} mm, {r['minutes']:.1f} min")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps({"images": images, "seeds": args.seeds, "minutes": r["minutes"],
+                                   **{key: r[key].tolist() for key in ("one", "karcher", "mpjpe")}}))
+        print("written", out)
+    elif args.confirm:
+        out = HMR / "valid3dpw" / f"{args.study}_confirm.pt"
+        if out.exists():
+            raise SystemExit(f"exists: {out}")
+        best = load(args.study).best_trial
+        rows = {"current": evaluate(model, body, data, images, settings_of(CURRENT), args.device, args.seeds),
+                "best": evaluate(model, body, data, images, settings_of(best.params), args.device, args.seeds)}
+        diff = rows["best"]["one"] - rows["current"]["one"]  # [seeds, N]
+        draws = np.random.default_rng(0).integers(0, diff.shape[1], (10000, diff.shape[1]))
+        high = np.percentile(diff.mean(0)[draws].mean(1), 97.5)
+        passes = bool((diff.mean(1) < -MARGIN).all() and high < 0)
+        print(f"best #{best.number} {best.params}")
+        for key in ("one", "karcher", "mpjpe"):
+            print(f"  {key:8s} current {rows['current'][key].mean(1).round(2)}  best {rows['best'][key].mean(1).round(2)}"
+                  f"  best - current {interval((rows['best'][key] - rows['current'][key]).mean(0))}")
+        print(f"rule: {'passes' if passes else 'fails'} (one fit more than {MARGIN} mm lower at each seed, "
+              f"interval below 0)")
+        torch.save({"images": images, "seeds": args.seeds, "best": best.number, "params": best.params,
+                    "passes": passes, **{f"{row}_{key}": torch.from_numpy(v[key]) for row, v in rows.items()
+                                         for key in ("one", "karcher", "mpjpe")}}, out)
+        print("written", out)
+    else:
+        run_study(args, model, body, data, images)
+
+
+if __name__ == "__main__":
+    main()

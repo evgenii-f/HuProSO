@@ -305,6 +305,8 @@ def test_anneal_refuses_settings_that_do_nothing():
         _toy_anneal(rows=8, particles=2, explore_particles=8, smc=True, start_at=0.3)  # no exploring step
     with pytest.raises(ValueError):
         _toy_anneal(rows=1, explore_repeats=0)
+    with pytest.raises(ValueError):
+        _toy_anneal(rows=1, weight_power=0.5)  # no smc: there are no weights
 
 
 def test_anneal_moves_the_root_and_the_camera_only_when_asked():
@@ -399,3 +401,24 @@ def test_rodrigues_matches_roma_with_tangents_at_zero():
     grad = v.clone().requires_grad_(True)
     rodrigues(grad).sum().backward()
     assert torch.isfinite(grad.grad).all()
+
+
+def test_score_jacobian_of_a_cascade_is_that_of_the_member_of_each_time():
+    from hp.hmr.anneal import _score_jacobian, score_jacobian
+    from hp.models.registry import build_model
+
+    torch.manual_seed(0)
+    args = dict(hidden=[16, 16], sample_steps=5, likelihood_steps=5)
+    experts = [dict(name="rsgm", num_joints=3, **args, loss_t_min=0.0002, loss_t_max=0.01),
+               dict(name="rsgm", num_joints=3, **args, loss_t_min=0.01, loss_t_max=0.05)]
+    cascade = build_model("rsgm_multiband", 3, experts=experts, edges=[0.01, 0.05], **args).double().eval()
+    x = roma.random_rotmat(18, dtype=torch.float64).reshape(6, 3, 3, 3)
+    t = torch.tensor([0.003, 0.003, 0.02, 0.02, 0.3, 0.3], dtype=torch.float64)
+    field, jacobian = score_jacobian(cascade, x, t)
+    with torch.no_grad():
+        assert torch.allclose(field, cascade.score(x, t), atol=1e-10)
+    for score, rows in ((cascade.experts[0].score, [0, 1]), (cascade.experts[1].score, [2, 3])):
+        assert torch.allclose(jacobian[rows], _score_jacobian(score, x[rows], t[rows])[1], atol=1e-10)
+    with cascade._base():
+        assert torch.allclose(jacobian[4:], _score_jacobian(cascade.score, x[4:], t[4:])[1], atol=1e-10)
+    assert not torch.allclose(jacobian[0], _score_jacobian(cascade.experts[1].score, x[:1], t[:1])[1][0])
