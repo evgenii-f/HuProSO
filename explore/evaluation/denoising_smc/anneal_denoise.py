@@ -1,0 +1,430 @@
+"""Annealed posterior fitting with SMC (hp.hmr.anneal, the setting chosen in mesh recovery) for motion denoising: every
+frame of a chunk is fitted alone to its noisy 3D joints, and the frames then go through the pipeline that stands
+(test_filter.py: Gaussian filter, the average of similar frames, filter). VALIDATION only.
+
+Denoising has what mesh recovery lacks: the likelihood is known exactly. The root is the identity, betas are 0, and
+the 22 joints y of a frame carry Gaussian noise of a known sigma (40 or 100 mm per coordinate). So the data step of
+the anneal is the exact quadratic problem
+
+    v* = argmin_v |J(x_t exp(v)) - y|^2 / (2 sigma^2) + (v - u)^T Sigma_t^-1 (v - u) / 2,
+
+J the forward kinematics of SMPL-X (motion_denoising.Skeleton), u = s(t) score(x_t, t), Sigma_t the Tweedie covariance
+s (I + s H) of hp.hmr.anneal.tweedie_precision; no robust loss, no weight to set. Everything else is hp.hmr.anneal
+with the setting chosen there (explore/hmr/anneal_ehf.py, smc_t050): 100 EDM steps from uniform rotations, 3
+Gauss-Newton steps per time step (turns of at most 1 rad, the best of the cuts 1, 1/2, 1/4, 0), 32 particles per frame
+while sqrt(s) > sigma_data = 0.5 rad, weighted by the data step's objective and resampled (systematic, when the ESS is
+below 16, and at the last exploring step, which keeps 8), fresh noise at temperature 0.5; below, the 8 refine with the
+network's own noise (deterministic). The answer of a frame is the Karcher mean of its 8 particles; "one particle" is
+the first of them. The toes (not in the 19 joints of the prior) move none of the 22 joints and stay at rest. The
+frames are independent: the time enters only through the filter and the averaging afterwards.
+
+This is the smoke (fixed before it, 2026-12-20): the first 10 of the 200 validation chunks (600 frames), 100 mm, model
+fact_RDW s10. It checks that the anneal runs, that its raw frames are in the range of SDS's raw frames (the tuned
+weights without the filter, smooth_edge.py: 35.6 mm MPJPE on 200 chunks), and how long it takes. Nothing is chosen
+from it. The full validation (200 chunks, 40 and 100 mm) comes next if the smoke works; its rule: the anneal with
+the pipeline must beat the pipeline that stands by more than 0.3 mm of MPJPE or 0.5 mm of MPVPE at either level.
+
+Result of the smoke, per frame (2026-12-20, the first chunk only, before the 10): raw 67.07 mm MPJPE against 35.0 for
+SDS, 29.46 against 23.79 with the pipeline. A frame alone has 66 noisy coordinates for 57 angles: SDS sees the chunk
+through its temporal term, the per-frame anneal does not.
+
+--temporal velocity (added 2026-12-20, after that smoke): the chunk is one problem. Its data step adds
+sum_f |J(x_{f+1}) - J(x_f)|^2_W / 2 over the 59 pairs of frames, W = diag(1 / sigma_v^2) per joint, sigma_v the RMS
+per coordinate of the frame-to-frame displacement of the true joints in the 200 validation chunks (2-24 mm; the
+pelvis, the hips and spine1 do not move and get no term). The Gauss-Newton system is then block-tridiagonal (60 blocks
+of 57 x 57 per particle, solved by block elimination, `thomas`); the line search and the SMC weights take the
+objective of the whole chunk, so a particle is a trajectory of 60 frames, resampled as a whole (32 explore, 8
+refine per chunk, as before). One setting, not tuned; same rule.
+
+Diagnostics on the first chunk at 100 mm (2026-12-20; MPJPE / MPVPE, mm, raw and with the pipeline; SDS 34.95 / 50.12
+and 23.79 / 41.94):
+    velocity, no prior (data, term and kinematics alone, --no-prior)   49.39 / 68.63   49.20 / 67.03
+    velocity, anneal                                                    49.34 / 68.77   49.44 / 66.80
+    acceleration, no prior                                              28.59 / 50.98   26.67 / 47.41
+    acceleration, anneal                                                25.96 / 44.67   25.07 / 42.25
+The velocity term smooths far more than the true motion (its term at the fit 260 against 1625 at the truth) and the
+prior then changes nothing; the acceleration term (--temporal acceleration: J_{f+1} - 2 J_f + J_{f-1}, sigma per joint
+from the same 200 chunks, 2-8 mm; pentadiagonal, solved as block-tridiagonal in pairs of frames) fits the motion, and
+the prior adds 2.6 mm. The trajectories degenerate in the SMC: one ancestor for the 8 at the end. The per-frame smoke
+on 10 chunks: 67.46 / 108.65 raw, 30.90 / 52.58 with the pipeline, against SDS 37.08 / 51.19 and 28.52 / 46.94.
+
+Next, the full validation (fixed before it): --temporal acceleration, 200 chunks, 100 and 40 mm, one setting. Beside
+the pipeline that stands, "+ similar frames" (the averaging alone, matches on the anneal's own joints, no filter), as
+the anneal's output is already smooth. Rule: the better of the two variants must beat the pipeline that stands (SDS
+with filter, similar frames, filter) by more than 0.3 mm of MPJPE or 0.5 mm of MPVPE at either level to become a test
+row; otherwise reported as measured. A run that stops resumes from valid_<mm>mm.partial.pt.
+
+Run from the root (Mac, MPS; the 57 x 57 linear algebra on the CPU in float64; --temporal velocity | acceleration):
+    PYTHONPATH=src python explore/evaluation/denoising_smc/anneal_denoise.py --chunks 10 --levels 100 \\
+        --device mps --out ~/data/experiments/denoising/smc_smoke
+"""
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+import roma
+import torch
+from torch.func import jacfwd, vmap
+
+ROOT = Path(__file__).resolve().parents[1] / "denoising_weights"
+sys.path.insert(0, str(ROOT))
+from filter_probes import H, filtered, nonlocal_average  # noqa: E402
+from test_filter import ROWS, load  # noqa: E402
+
+from hp.evaluation.denoising import Body, gt_joints, metrics, noisy_joints, sequences  # noqa: E402
+from hp.evaluation.denoising_results import paired  # noqa: E402
+from hp.hmr.anneal import (LINE, AnnealSettings, anneal_times, exp_frame, score_jacobian, systematic,  # noqa: E402
+                           tweedie_precision)
+from hp.hmr.priors import joints_of  # noqa: E402
+from hp.models.inpainting import _igso3_noise  # noqa: E402
+from hp.models.io import load_model  # noqa: E402
+
+PRIOR = Path("~/data/experiments/factorial/rsgm_posedflow_fact_RDW_s10/run_0001").expanduser()
+# the cuts of a Gauss-Newton step with a temporal term: the stiff acceleration term stalls with LINE (1, 1/2, 1/4) on a
+# chunk even without the prior (a dense solve stalls the same way), so the cuts go down to 1/64
+LINE_TEMPORAL = tuple(0.5 ** k for k in range(7))
+CHOSEN = AnnealSettings(particles=8, explore_particles=32, smc=True, temperature=0.5)  # smc_t050 of mesh recovery
+
+
+def karcher(r: torch.Tensor, iters: int = 5) -> torch.Tensor:
+    """The geodesic mean over the first axis of rotations r [K, ..., 3, 3], started at the chordal mean."""
+    m = roma.special_procrustes(r.sum(0))
+    for _ in range(iters):
+        m = m @ roma.rotvec_to_rotmat(roma.rotmat_to_rotvec(m.transpose(-1, -2)[None] @ r).mean(0))
+    return m
+
+
+COEF = {1: (-1.0, 1.0), 2: (1.0, -2.0, 1.0)}  # the differences of order 1 (velocity) and 2 (acceleration)
+
+
+def velocity_precision(gt_joints_valid: torch.Tensor, floor_mm: float = 0.5, order: int = 1) -> torch.Tensor:
+    """1 / sigma^2 [22] (1/m^2) per joint of the difference of the given order of the true joints [S, T, 22, 3] (RMS
+    per coordinate); joints that do not move (the pelvis, the hips and spine1 with the root fixed) get 0."""
+    d = gt_joints_valid
+    for _ in range(order):
+        d = d[:, 1:] - d[:, :-1]
+    rms = d.pow(2).mean((0, 1, 3)).sqrt().double()
+    return torch.where(rms > floor_mm / 1000, 1 / rms.clamp_min(1e-9) ** 2, torch.zeros_like(rms))
+
+
+def thomas(diag: torch.Tensor, upper: torch.Tensor, rhs: torch.Tensor) -> torch.Tensor:
+    """Solve the block-tridiagonal systems with the symmetric blocks diag [..., T, d, d], upper [..., T - 1, d, d]
+    (block (f, f + 1); block (f + 1, f) is its transpose) and rhs [..., T, d] (float64)."""
+    steps = diag.shape[-3]
+    c, r = [], []
+    for f in range(steps):
+        a, b = diag[..., f, :, :], rhs[..., f, :]
+        if f:
+            low = upper[..., f - 1, :, :].transpose(-1, -2)
+            a = a - low @ c[-1]
+            b = b - (low @ r[-1][..., None])[..., 0]
+        if f < steps - 1:
+            solved = torch.linalg.solve(a, torch.cat([upper[..., f, :, :], b[..., None]], -1))
+            c.append(solved[..., :-1])
+            r.append(solved[..., -1])
+        else:
+            r.append(torch.linalg.solve(a, b[..., None])[..., 0])
+    out = [r[-1]]
+    for f in range(steps - 2, -1, -1):
+        out.append(r[f] - (c[f] @ out[-1][..., None])[..., 0])
+    return torch.stack(out[::-1], -2)
+
+
+def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, s: AnnealSettings = CHOSEN,
+                  stats=None, order: int = 1, prior: bool = True, damping: float = 0.1, iters: int = 100):
+    """The K particles [K, G * T, J, 3, 3] (on the model's joints) of G groups of T frames with noisy joints
+    y [G, T, 22, 3] (m). inv_var [22] (1/m^2): the velocity term sum_f |J_{f+1} - J_f|^2_W / 2 joins the data step
+    and a particle is a whole group (its frames are weighted and resampled together); None: no coupling (give T = 1
+    to have every frame a group of its own, the per-frame anneal). order 2: the term is on the accelerations
+    J_{f+1} - 2 J_f + J_{f-1} instead (inv_var then of those). prior False: no network and no anneal, a diagnostic:
+    `iters` damped Gauss-Newton passes (Levenberg, damping I / rad^2 about the current pose) from the rest pose, the
+    fit of the data and the temporal term alone through the kinematics; one particle comes back."""
+    device, dtype = model.device, model.dtype
+    own = joints_of(model)
+    rest = [j for j in range(21) if j not in own]
+    place = torch.tensor([(own + rest).index(j) for j in range(21)], device=device)
+    toes = torch.eye(3, device=device, dtype=dtype).expand(1, len(rest), 3, 3)
+    groups, steps_t = y.shape[:2]
+    dp, frames = 3 * len(own), groups * steps_t
+    explorers = s.explore_particles or s.particles
+    w = None if inv_var is None else inv_var.double().repeat_interleave(3)  # [66]
+    coef = COEF[order]
+
+    def residual(v, x, target):  # one row: v [dp], x [J, 3, 3], target [22, 3] -> [66]
+        pose = torch.cat([exp_frame(x[None], v.reshape(1, -1, 3)), toes], 1)[:, place]
+        return (skeleton(pose)[0] - target).reshape(-1)
+
+    def with_aux(v, x, target):
+        e = residual(v, x, target)
+        return e, e
+
+    def gauss_newton(x, u, precision, target, particles):
+        """v* [n, dp] and the objective of each group [particles, G] (float64, CPU) at it; precision [n, dp, dp]
+        float64 on the CPU. Rows particle-major: p * frames + g * T + f."""
+        n = len(x)
+        shape = (particles, groups, steps_t)
+        y64 = target.cpu().double().reshape(*shape, 66)
+        prec = precision.reshape(*shape, dp, dp)
+        v = u.clone()
+
+        def diff(joints):  # [P, G, T, 66] -> the differences [P, G, T - order, 66]
+            return sum(c * joints[:, :, i:steps_t - order + i] for i, c in enumerate(coef))
+
+        def total(vv, e):
+            e = e.cpu().double().reshape(*shape, 66)
+            dv = (vv - u).cpu().double().reshape(*shape, dp, 1)
+            f = e.pow(2).sum(-1) / (2 * sigma ** 2) + 0.5 * (dv.transpose(-1, -2) @ prec @ dv)[..., 0, 0]
+            f = f.sum(-1)
+            if w is not None:
+                f = f + 0.5 * (diff(e + y64).pow(2) * w).sum((-1, -2))
+            return f
+
+        best = None
+        for _ in range(s.gn_iters):
+            jac, e = vmap(jacfwd(with_aux, has_aux=True))(v, x, target)
+            jac, e64 = jac.cpu().double().reshape(*shape, 66, dp), e.cpu().double().reshape(*shape, 66)
+            jt = jac.transpose(-1, -2)
+            grad = (jt @ e64[..., None])[..., 0] / sigma ** 2
+            grad = grad + (prec @ (v - u).cpu().double().reshape(*shape, dp, 1))[..., 0]
+            diag = jt @ jac / sigma ** 2 + prec
+            if w is not None and steps_t > order:
+                r = diff(e64 + y64)  # [P, G, T - order, 66]
+                pairs = steps_t - order
+                pull = torch.zeros_like(e64)
+                for i, c in enumerate(coef):
+                    pull[:, :, i:i + pairs] += c * w * r
+                grad = grad + (jt @ pull[..., None])[..., 0]
+                frame = torch.arange(steps_t)
+
+                def factor(delta):  # sum_a c_a c_{a + delta} over the terms g = f - a that exist, per frame f
+                    out = torch.zeros(steps_t - delta, dtype=torch.float64)
+                    for a in range(len(coef) - delta):
+                        g = frame[:steps_t - delta] - a
+                        out += coef[a] * coef[a + delta] * ((g >= 0) & (g < pairs)).double()
+                    return out[:, None, None]
+
+                diag = diag + factor(0) * (jt @ (jac * w[:, None]))
+                bands = [factor(delta) * (jt[:, :, :-delta] @ (jac[:, :, delta:] * w[:, None]))
+                         for delta in range(1, order + 1)]
+                if order == 1:
+                    step = -thomas(diag, bands[0], grad)
+                else:  # pentadiagonal: pairs of frames as blocks of 2 dp, then block-tridiagonal
+                    if steps_t % 2:
+                        raise ValueError("order 2 needs an even number of frames.")
+                    half = steps_t // 2
+                    big = torch.zeros(*shape[:2], half, 2 * dp, 2 * dp, dtype=torch.float64)
+                    big[..., :dp, :dp], big[..., dp:, dp:] = diag[:, :, 0::2], diag[:, :, 1::2]
+                    big[..., :dp, dp:] = bands[0][:, :, 0::2]
+                    big[..., dp:, :dp] = bands[0][:, :, 0::2].transpose(-1, -2)
+                    up = torch.zeros(*shape[:2], half - 1, 2 * dp, 2 * dp, dtype=torch.float64)
+                    up[..., :dp, :dp] = bands[1][:, :, 0::2]
+                    up[..., dp:, :dp] = bands[0][:, :, 1::2][:, :, :half - 1]
+                    up[..., dp:, dp:] = bands[1][:, :, 1::2]
+                    step = -thomas(big, up, grad.reshape(*shape[:2], half, 2 * dp)).reshape(*shape, dp)
+            else:
+                step = -torch.linalg.solve(diag, grad[..., None])[..., 0]
+            step = step.reshape(n, dp)
+            biggest = step.reshape(n, -1, 3).norm(dim=-1).max(1).values
+            step = (step * (s.max_turn / biggest.clamp_min(1e-12)).clamp(max=1.0)[:, None]).to(device, dtype)
+            best = total(v, e)
+            share = torch.zeros(particles, groups, dtype=torch.float64)
+            for a in (LINE if w is None else LINE_TEMPORAL):
+                f = total(v + a * step, vmap(residual)(v + a * step, x, target))
+                share = torch.where(f < best, a, share)
+                best = torch.minimum(f, best)
+            per_row = share[:, :, None].expand(*shape).reshape(n)
+            v = v + per_row.to(device, dtype)[:, None] * step
+        return v, best
+
+    if not prior:
+        x = torch.eye(3, device=device, dtype=dtype).expand(frames, len(own), 3, 3).contiguous()
+        target = y.reshape(frames, 22, 3).to(device, dtype)
+        damp = torch.eye(dp, dtype=torch.float64).expand(frames, dp, dp) * damping
+        zero = torch.zeros(frames, dp, device=device, dtype=dtype)
+        for _ in range(iters):
+            v, _ = gauss_newton(x, zero, damp, target, 1)
+            x = exp_frame(x, v.reshape(frames, -1, 3))
+        if stats is not None:
+            fit = vmap(residual)(zero, x, target)
+            stats.setdefault("fit_rms_mm", []).append(float(fit.reshape(frames, 22, 3).norm(dim=-1).mean()) * 1000)
+        return x.reshape(1, frames, len(own), 3, 3)
+
+    times = anneal_times(model, s.steps, s.schedule)
+    levels = [float(model.s(t)) for t in times]
+    until = s.explore_until if s.explore_until is not None else s.sigma_data
+    exploring = sum(level ** 0.5 > until for level in levels[:-1])
+    particles = explorers
+    n = particles * frames
+    target = y.reshape(frames, 22, 3).to(device, dtype).repeat(explorers, 1, 1)
+    x = roma.random_rotmat(n * len(own), device=device, dtype=dtype).reshape(n, len(own), 3, 3)
+    log_weight = torch.zeros(explorers, groups, dtype=torch.float64)
+    potential = torch.zeros_like(log_weight)
+    resampled = 0
+    offsets = (torch.arange(groups)[:, None] * steps_t + torch.arange(steps_t)[None]).reshape(1, groups, steps_t)
+    for step, (t64, s_t, s_next) in enumerate(zip(times[:-1], levels[:-1], levels[1:])):
+        t = t64.to(device, dtype).expand(n)
+        refine = step >= exploring
+        field, jac = score_jacobian(model, x, t)
+        precision = tweedie_precision(jac.cpu(), s_t, s.floor)[0]
+        u = (s_t * field).reshape(n, dp)
+        v, objective = gauss_newton(x, u, precision, target, particles)
+        x0_hat, x0 = exp_frame(x, u.reshape(n, -1, 3)), exp_frame(x, v.reshape(n, -1, 3))
+        if s.smc and not refine:
+            now = objective
+            log_weight, potential = log_weight + s.weight_power * (potential - now), now
+            ess = 1 / torch.softmax(log_weight, 0).pow(2).sum(0)
+            last = step == exploring - 1
+            picked = torch.arange(explorers)[:, None].expand(explorers, groups)
+            if last:
+                picked = systematic(log_weight, s.particles)
+            else:
+                low = ess < explorers / 2
+                resampled += int(low.sum())
+                picked = torch.where(low, systematic(log_weight, explorers), picked)
+                log_weight = torch.where(low, torch.zeros_like(log_weight), log_weight)
+                potential = potential.gather(0, picked)
+            rows = (picked[:, :, None] * frames + offsets).reshape(-1).to(device)
+            x0, x0_hat, x = x0[rows], x0_hat[rows], x[rows]
+            if last:
+                if stats is not None:
+                    stats.setdefault("ancestors_at_last_explore", []).append(float(
+                        torch.tensor([len(picked[:, g].unique()) for g in range(groups)]).double().mean()))
+                particles = s.particles
+                n = particles * frames
+                target = target[:n]
+        if refine:
+            noise = roma.rotmat_to_rotvec(x0_hat.transpose(-1, -2) @ x)
+            x = exp_frame(x0, (s_next / s_t) ** 0.5 * noise)
+        else:
+            noise = _igso3_noise(model, s.temperature ** 2 * s_next, (n, len(own))).to(dtype)
+            x = exp_frame(x0, noise)
+    if stats is not None:
+        stats["resampled_group_steps"] = stats.get("resampled_group_steps", 0) + resampled
+        stats["exploring_steps"] = exploring
+        fit = vmap(residual)(torch.zeros(n, dp, device=device, dtype=dtype), x0, target)
+        stats.setdefault("fit_rms_mm", []).append(float(fit.reshape(n, 22, 3).norm(dim=-1).mean()) * 1000)
+    return x0.reshape(s.particles, frames, len(own), 3, 3)
+
+
+def to_body(r: torch.Tensor, own) -> torch.Tensor:
+    """[..., J, 3, 3] on the model's joints -> [..., 21, 3, 3], the others at rest."""
+    out = torch.eye(3, dtype=r.dtype).expand(*r.shape[:-3], 21, 3, 3).clone()
+    out[..., own, :, :] = r
+    return out
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--chunks", type=int, default=10)
+    parser.add_argument("--levels", type=int, nargs="+", default=[100])
+    parser.add_argument("--temporal", choices=["none", "velocity", "acceleration"], default="none",
+                        help="none: every frame alone; velocity, acceleration: the chunk together with that term")
+    parser.add_argument("--no-prior", action="store_true", help="diagnostic: fit data and temporal term alone")
+    parser.add_argument("--frames-per-batch", type=int, default=25, help="per frame: frames per batch")
+    parser.add_argument("--chunks-per-batch", type=int, default=1, help="temporal: chunks per batch")
+    parser.add_argument("--device", default="mps")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--out", required=True)
+    args = parser.parse_args()
+    order = 2 if args.temporal == "acceleration" else 1
+    out = Path(args.out).expanduser()
+    out.mkdir(parents=True, exist_ok=True)
+    gt, names = sequences("valid", n_valid=200)
+    gt, names = gt[:args.chunks], names[:args.chunks]
+    body = Body(device="cpu")
+    model = load_model(PRIOR, device=args.device)
+    own = joints_of(model)
+    skeleton = body.skeleton.to(args.device)
+    report = {}
+    for mm in args.levels:
+        torch.manual_seed(args.seed)
+        noisy = noisy_joints(gt_joints(gt, body), mm / 1000)
+        flat = noisy.flatten(0, 1)
+        inv_var = None
+        if args.temporal != "none":  # from the true joints of all 200 validation chunks (validation chooses)
+            all_gt, _ = sequences("valid", n_valid=200)
+            inv_var = velocity_precision(gt_joints(all_gt, body), order=order)
+            if args.chunks_per_batch < 1:
+                raise SystemExit("--chunks-per-batch must be at least 1")
+            groups = noisy  # [S, T, 22, 3]
+            per_batch = args.chunks_per_batch
+        else:
+            groups = flat[:, None]  # [S T, 1, 22, 3]
+            per_batch = args.frames_per_batch
+        file, partial = out / f"valid_{mm}mm.pt", out / f"valid_{mm}mm.partial.pt"
+        what = dict(temporal=args.temporal, no_prior=args.no_prior, names=names)
+        stats = {}
+        if file.is_file():
+            saved = torch.load(file, weights_only=True)
+            if any(saved.get(key) != value for key, value in what.items()):
+                raise SystemExit(f"{file} was made with other settings or chunks")
+            particles, seconds, stats = saved["particles"], saved["seconds"], saved["stats"]
+        else:
+            parts, done_groups, before = [], 0, 0.0
+            if partial.is_file():  # resume after a stop: the batches already done (the random stream differs)
+                saved = torch.load(partial, weights_only=True)
+                if any(saved.get(key) != value for key, value in what.items()):
+                    raise SystemExit(f"{partial} was made with other settings or chunks")
+                parts, done_groups, before, stats = [saved["particles"]], saved["groups"], saved["seconds"], saved["stats"]
+                print(f"  {mm} mm: resumed after {done_groups} groups", flush=True)
+            start, seconds = time.time(), before
+            for lo in range(done_groups, len(groups), per_batch):
+                parts.append(anneal_chunks(model, skeleton, groups[lo:lo + per_batch], mm / 1000, inv_var,
+                                           stats=stats, order=order, prior=not args.no_prior).cpu())
+                done_groups = min(lo + per_batch, len(groups))
+                seconds = before + time.time() - start
+                torch.save(dict(particles=torch.cat(parts, 1), groups=done_groups, seconds=seconds, stats=stats,
+                                **what), partial)
+                print(f"  {mm} mm: {sum(q.shape[1] for q in parts)}/{len(flat)} frames, {seconds:.0f} s, fit "
+                      f"{stats['fit_rms_mm'][-1]:.1f} mm", flush=True)
+            particles = torch.cat(parts, 1)
+            torch.save(dict(particles=particles, seconds=seconds, stats=stats, **what), file)
+            partial.unlink(missing_ok=True)
+        shape = (len(gt), gt.shape[1])
+        anneal = {f"anneal, Karcher mean of {len(particles)}":
+                  to_body(karcher(particles.double()), own).view(*shape, 21, 3, 3),
+                  "anneal, one particle": to_body(particles[0].double(), own).view(*shape, 21, 3, 3)}
+        sds_file = ROWS["RSGM"]["valid"].format(mm)
+        if not Path(sds_file).is_file():  # e.g. on a server: the anneal is saved, evaluate it where SDS's rows are
+            print(f"  {sds_file} is missing: no evaluation here", flush=True)
+            continue
+        sds = load(sds_file, mm, names)[:len(gt)]
+        filt, k = ROWS["RSGM"]["chosen"][mm], ROWS["RSGM"]["k"][mm]
+
+        def pipeline(raw):
+            chosen = filtered(raw, filt)
+            similar = nonlocal_average(raw, gt_joints(chosen.float(), body).double(), k, H[mm], False)[0]
+            return filtered(similar, filt)
+
+        rows = {"SDS raw": sds, "SDS + pipeline (stands)": pipeline(sds)}
+        for label, raw in anneal.items():
+            rows[f"{label}, raw"] = raw
+            rows[f"{label} + pipeline"] = pipeline(raw)
+            rows[f"{label} + similar frames"] = nonlocal_average(raw, gt_joints(raw.float(), body).double(), k, H[mm],
+                                                                 False)[0]
+        errors, entry = {}, dict(seconds=seconds, frames=len(flat), stats=stats, rows={}, paired={})
+        print(f"== validation, first {len(gt)} chunks, {mm} mm, MPJPE / MPVPE (mm); anneal {seconds / 60:.1f} min ==")
+        for label, pred in rows.items():
+            m = metrics(pred.float(), gt, noisy, body)
+            errors[label] = {key: m[key].mean(1) for key in ("mpjpe", "mpvpe")}
+            mean = {key: float(v.mean()) for key, v in errors[label].items()}
+            entry["rows"][label] = mean
+            print(f"  {label:38s} {mean['mpjpe']:6.2f} / {mean['mpvpe']:6.2f}", flush=True)
+        mean_label = f"anneal, Karcher mean of {len(particles)}"
+        for a, b in ((f"{mean_label}, raw", "SDS raw"), (f"{mean_label} + pipeline", "SDS + pipeline (stands)"),
+                     (f"{mean_label} + similar frames", "SDS + pipeline (stands)")):
+            p = {key: {name: float(val) for name, val in paired(errors[a][key], errors[b][key]).items()}
+                 for key in ("mpjpe", "mpvpe")}
+            entry["paired"][f"{a} - {b}"] = p
+            print(f"  {a} - {b}: " + "  ".join(
+                f"{key} {v['mean']:+.2f} [{v['lo']:+.2f}, {v['hi']:+.2f}]" for key, v in p.items()), flush=True)
+        report[f"{mm}mm"] = entry
+    (out / "report.json").write_text(json.dumps(report, indent=1))
+    print("written", out / "report.json")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
