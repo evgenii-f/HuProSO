@@ -142,7 +142,7 @@ def run(model, gt: torch.Tensor, occlusion: str, k: int = 10, steps: Optional[in
     k starts from torch.manual_seed(k) in every batch, as theirs. together=True: the K hypotheses of `batch` poses in
     one batch of K * batch (fewer, larger GPU calls; the hypotheses are independent all the same, as Adam works per
     coordinate and RiemannianAdam per joint), from torch.manual_seed(first pose of the batch): other random draws than
-    theirs. optimizer: of D-Flow, "adam" (per coordinate) or "riemannian" (PoseD-Flow's RiemannianAdam). prior:
+    theirs. optimizer: of D-Flow, "adam" (per coordinate), "riemannian" (PoseD-Flow's RiemannianAdam) or "lbfgs". prior:
     options of the D-Flow prior (hp.models.dflow.prior_of), e.g. the ODE of RSGM: dict(sampler="heun", schedule="edm",
     ode_steps=25).
     method="dposer": DPoser's own optimization (hp.models.score_completion) instead of D-Flow, for DPoser or, on

@@ -35,9 +35,11 @@ from hp.models.posedflow import PoseDFlowPretrained, projx
 from hp.models.rsgm import RSGM, exp_frame
 
 
-def trace_cost(x: torch.Tensor) -> torch.Tensor:
-    """Their running cost of one point of a trajectory x [B, J, 3, 3]: sum over the joints of 3 - tr, mean over B."""
-    return (3 - x.diagonal(dim1=-2, dim2=-1).sum(-1)).sum(-1).mean()
+def trace_cost(x: torch.Tensor, per_sample: bool = False) -> torch.Tensor:
+    """Their running cost of one point of a trajectory x [B, J, 3, 3]: sum over the joints of 3 - tr, mean over B
+    (per_sample: [B])."""
+    cost = (3 - x.diagonal(dim1=-2, dim2=-1).sum(-1)).sum(-1)
+    return cost if per_sample else cost.mean()
 
 
 class _RotationLatent:
@@ -75,12 +77,12 @@ class FlowPrior(_RotationLatent):
             x = x + (t1 - t0) * self.model.field_ambient(t0, x)
         return x.view(n, 21, 3, 3)  # not projected, as theirs
 
-    def generate(self, x0: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    def generate(self, x0: torch.Tensor, per_sample: bool = False) -> Tuple[torch.Tensor, torch.Tensor]:
         n, times, x = x0.shape[0], self._times(), x0.reshape(x0.shape[0], -1)
-        running = trace_cost(x0)
+        running = trace_cost(x0, per_sample)
         for t0, t1 in zip(times[:-1], times[1:]):
             x = x + (t1 - t0) * self.model.field_ambient(t0, x)
-            running = running + trace_cost(x.view(n, 21, 3, 3))
+            running = running + trace_cost(x.view(n, 21, 3, 3), per_sample)
         return projx(x.view(n, 21, 3, 3)), running / (self.ode_steps + 1)
 
 
@@ -109,8 +111,8 @@ class ScorePrior(_RotationLatent):
     def noise(self, n: int) -> torch.Tensor:
         return roma.random_rotmat(n * self.joints, device=self.model.device, dtype=self.dtype).view(n, self.joints, 3, 3)
 
-    def _run(self, x: torch.Tensor, times, running: bool):
-        n, cost = x.shape[0], trace_cost(x) if running else None
+    def _run(self, x: torch.Tensor, times, running: bool, per_sample: bool = False):
+        n, cost = x.shape[0], trace_cost(x, per_sample) if running else None
         for t0, t1 in zip(times[:-1], times[1:]):
             h = t1 - t0
             v = self.model.velocity(x, t0.expand(n))
@@ -118,15 +120,15 @@ class ScorePrior(_RotationLatent):
                 v = 0.5 * (v + self.model.velocity(exp_frame(x, h * v), t1.expand(n)))
             x = exp_frame(x, h * v)
             if running:
-                cost = cost + trace_cost(x)
+                cost = cost + trace_cost(x, per_sample)
         return x, cost
 
     @torch.no_grad()
     def guess(self, y0: torch.Tensor) -> torch.Tensor:
         return self._run(y0.to(self.model.device, self.dtype), self._times(not self.invert), False)[0]
 
-    def generate(self, x0: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        x1, cost = self._run(x0, self._times(), True)
+    def generate(self, x0: torch.Tensor, per_sample: bool = False) -> Tuple[torch.Tensor, torch.Tensor]:
+        x1, cost = self._run(x0, self._times(), True, per_sample)
         return x1, cost / (self.ode_steps + 1)
 
 
@@ -198,10 +200,12 @@ def prior_of(model, ode_steps: int = 100, **options):
     raise TypeError(f"No D-Flow prior for {type(model).__name__}.")
 
 
-def geodesic_loss(pred: torch.Tensor, target: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-    """Their geodesic_loss: the mean rotation angle between pred and target [..., 3, 3]."""
+def geodesic_loss(pred: torch.Tensor, target: torch.Tensor, eps: float = 1e-6, per_sample: bool = False) -> torch.Tensor:
+    """Their geodesic_loss: the mean rotation angle between pred and target [B, J, 3, 3] (per_sample: over the joints
+    of each pose, [B]; their mean is the plain loss)."""
     trace = (pred.transpose(-1, -2) @ target).diagonal(dim1=-2, dim2=-1).sum(-1)
-    return torch.acos(torch.clamp((trace - 1) / 2, -1 + eps, 1 - eps)).mean()
+    angle = torch.acos(torch.clamp((trace - 1) / 2, -1 + eps, 1 - eps))
+    return angle.flatten(1).mean(1) if per_sample else angle.mean()
 
 
 def dflow(prior, loss_fn: Callable[[torch.Tensor], torch.Tensor], start: torch.Tensor, steps: int = 200,
@@ -209,11 +213,15 @@ def dflow(prior, loss_fn: Callable[[torch.Tensor], torch.Tensor], start: torch.T
     """x_1 [B, J, 3, 3] of the last forward pass (as theirs, before the last step of the optimizer).
 
     optimizer "adam": Adam on the tangent coordinates delta at the start (per coordinate); "riemannian": their
-    RiemannianAdam (geoopt) on their SO3Power, for the priors on SO(3)^J (riemannian_adam_dflow)."""
+    RiemannianAdam (geoopt) on their SO3Power, for the priors on SO(3)^J (riemannian_adam_dflow); "lbfgs": L-BFGS
+    per pose on SO(3)^J (lbfgs_dflow; steps counts its passes through the ODE, lr is its first step, and loss_fn must
+    take per_sample=True)."""
     if optimizer == "riemannian":
         return riemannian_adam_dflow(prior, loss_fn, start, steps, lr, running_weight)
+    if optimizer == "lbfgs":
+        return lbfgs_dflow(prior, lambda x: loss_fn(x, per_sample=True), start, steps, lr, running_weight)
     if optimizer != "adam":
-        raise ValueError(f"Unknown optimizer '{optimizer}'. Use 'adam' or 'riemannian'.")
+        raise ValueError(f"Unknown optimizer '{optimizer}'. Use 'adam', 'riemannian' or 'lbfgs'.")
     start = start.detach()
     delta = prior.zero_delta(start).requires_grad_(True)
     optimizer = torch.optim.Adam([delta], lr=lr)
@@ -253,6 +261,107 @@ def riemannian_adam_dflow(prior, loss_fn: Callable[[torch.Tensor], torch.Tensor]
     return x1.detach()
 
 
+def _two_loop(g: torch.Tensor, s: torch.Tensor, y: torch.Tensor, rho: torch.Tensor, newest: torch.Tensor,
+              count: torch.Tensor) -> torch.Tensor:
+    """-H g of L-BFGS for every pose at once: g [B, D], the pairs s, y [m, B, D] in ring buffers whose newest entry of
+    pose b is newest[b] and which hold count[b] pairs; rho [m, B] = 1 / (s . y). H_0 = gamma I with gamma =
+    s . y / y . y of the newest pair (1 without pairs)."""
+    m, b = s.shape[:2]
+    rows = torch.arange(b, device=g.device)
+    q, alphas = g.clone(), []
+    for k in range(m):  # newest to oldest
+        i = (newest - k) % m
+        on = (k < count).to(g.dtype)
+        a = on * rho[i, rows] * (s[i, rows] * q).sum(-1)
+        q = q - a[:, None] * y[i, rows]
+        alphas.append((i, on, a))
+    i = newest % m
+    sy, yy = (s[i, rows] * y[i, rows]).sum(-1), y[i, rows].pow(2).sum(-1)
+    gamma = torch.where(count > 0, sy / yy.clamp_min(1e-30), torch.ones_like(sy))
+    r = gamma[:, None] * q
+    for i, on, a in reversed(alphas):  # oldest to newest
+        beta = on * rho[i, rows] * (y[i, rows] * r).sum(-1)
+        r = r + (a - beta)[:, None] * s[i, rows]
+    return -r
+
+
+def lbfgs_dflow(prior, loss_fn: Callable[[torch.Tensor], torch.Tensor], start: torch.Tensor, steps: int = 200,
+                lr: float = 0.1, running_weight: float = 1e-3, memory: int = 10, c1: float = 1e-4,
+                min_step: float = 1e-3) -> torch.Tensor:
+    """D-Flow by L-BFGS on SO(3)^J, every pose on its own (the poses of a batch do not interact, so each has its own
+    objective f_b = loss_b + running_weight * running_b, its own curvature pairs and its own line search; the batch
+    goes through the ODE together).
+
+    The chart is re-centred at every accepted point x: the coordinates delta of x exp(hat(delta)), in which the
+    gradient g and the direction d are taken; the pairs s = alpha d, y = g_new - g are carried to the next point
+    unchanged (in these body coordinates, as their RiemannianAdam carries its moments). A pair with s . y <= 0 is
+    dropped. The line search is Armijo backtracking (alpha 1, halved on failure, c1), asynchronous over the poses:
+    every pass through the ODE (with its gradient) tries the current alpha of every pose; a pose that passes moves
+    and gets its next direction, one that fails halves alpha and waits. So `steps` counts passes through the ODE with
+    their backward pass, the cost unit of Adam's steps. The first direction of a pose, and its direction after a
+    failed search (alpha below min_step), is steepest descent scaled to rms lr per coordinate, the size of the first
+    step of Adam with this lr; the memory is then cleared. Returns x_1 of the best (last accepted) start of each pose."""
+    if not isinstance(prior, _RotationLatent):
+        raise ValueError("lbfgs_dflow is made for the priors on SO(3)^J (ScorePrior, FlowPrior).")
+    x = start.detach().clone()
+    b = x.shape[0]
+    shape = x.shape[:2] + (3,)
+    dim = shape[1] * 3
+    dev, dt = x.device, x.dtype
+    s = torch.zeros(memory, b, dim, device=dev, dtype=dt)
+    y, rho = torch.zeros_like(s), torch.zeros(memory, b, device=dev, dtype=dt)
+    newest = torch.full((b,), -1, device=dev, dtype=torch.long)
+    count = torch.zeros(b, device=dev, dtype=torch.long)
+
+    def evaluate(point):
+        delta = torch.zeros(shape, device=dev, dtype=dt, requires_grad=True)
+        with torch.enable_grad():
+            x1, running = prior.generate(exp_frame(point, delta), per_sample=True)
+            f = loss_fn(x1) + running_weight * running
+            (g,) = torch.autograd.grad(f.sum(), delta)
+        return f.detach(), g.reshape(b, dim), x1.detach()
+
+    def steepest(g):
+        return -lr * math.sqrt(dim) * g / g.norm(dim=-1, keepdim=True).clamp_min(1e-30)
+
+    f, g, x1 = evaluate(x)
+    d = steepest(g)
+    alpha = torch.ones(b, device=dev, dtype=dt)
+    for _ in range(steps - 1):
+        trial = exp_frame(x, (alpha[:, None] * d).view(shape))
+        f_t, g_t, x1_t = evaluate(trial)
+        slope = (g * d).sum(-1)
+        accept = torch.isfinite(f_t) & (f_t <= f + c1 * alpha * slope)
+        if accept.any():
+            step = alpha[:, None] * d
+            sy = (step * (g_t - g)).sum(-1)
+            push = accept & (sy > 1e-10 * step.norm(dim=-1) * (g_t - g).norm(dim=-1))
+            slot = (newest + 1) % memory
+            rows = torch.nonzero(push).squeeze(1)
+            s[slot[rows], rows] = step[rows]
+            y[slot[rows], rows] = (g_t - g)[rows]
+            rho[slot[rows], rows] = 1 / sy[rows]
+            newest = torch.where(push, slot, newest)
+            count = torch.where(push, (count + 1).clamp_max(memory), count)
+            a = accept[:, None, None, None]
+            x = torch.where(a, trial, x)
+            x1 = torch.where(a, x1_t, x1)
+            f = torch.where(accept, f_t, f)
+            g = torch.where(accept[:, None], g_t, g)
+            d_new = _two_loop(g, s, y, rho, newest, count)
+            bad = (g * d_new).sum(-1) >= 0  # not a descent direction: restart from steepest descent
+            d_new = torch.where(bad[:, None], steepest(g), d_new)
+            count = torch.where(accept & bad, torch.zeros_like(count), count)
+            d = torch.where(accept[:, None], d_new, d)
+        alpha = torch.where(accept, torch.ones_like(alpha), alpha / 2)
+        failed = alpha < min_step  # the search failed: forget the curvature, steepest descent again
+        if failed.any():
+            count = torch.where(failed, torch.zeros_like(count), count)
+            d = torch.where(failed[:, None], steepest(g), d)
+            alpha = torch.where(failed, torch.ones_like(alpha), alpha)
+    return x1
+
+
 def complete(prior, observed: torch.Tensor, visible: torch.Tensor, steps: int = 200, lr: float = 0.1,
              running_weight: float = 1e-3, optimizer: str = "adam") -> torch.Tensor:
     """Poses [B, J, 3, 3] that keep the visible joints (bool [J]) of `observed` [B, J, 3, 3] (in the joints of the
@@ -265,6 +374,7 @@ def complete(prior, observed: torch.Tensor, visible: torch.Tensor, steps: int = 
     eye = torch.eye(3, device=device, dtype=observed.dtype).expand_as(observed)
     y0 = torch.where(visible.to(device)[None, :, None, None], observed, eye)
     start = prior.start(y0)
-    x1 = dflow(prior, lambda x: geodesic_loss(x[:, visible], observed[:, visible]), start, steps, lr, running_weight,
-               optimizer)
+    x1 = dflow(prior, lambda x, per_sample=False: geodesic_loss(x[:, visible], observed[:, visible],
+                                                                 per_sample=per_sample),
+               start, steps, lr, running_weight, optimizer)
     return torch.where(visible.to(device)[None, :, None, None], observed, x1)

@@ -17,7 +17,7 @@ at the end of this text); runtime is to follow.
 
 Models: --run (a folder or a .ckpt, LABEL=PATH to name it), --models (rows of MODELS in evaluate_completion.py; all:
 every row), --points (points of the fronts, scripts/select_test_points.py). --method and the settings (--settings
-JSON, then --set key=value) apply to --run: for D-Flow lr, running_weight, steps and optimizer (adam or riemannian)
+JSON, then --set key=value) apply to --run: for D-Flow lr, running_weight, steps and optimizer (adam, riemannian or lbfgs)
 go to D-Flow and the rest (e.g. ode_steps, sampler, schedule, guess_weight) to its prior; for inpaint and dposer all
 go to the method. --like LABEL starts from the method and settings of a row of MODELS or of a point of
 config/completion_test_points.yaml (the settings chosen on the validation for that model; a new model gets them as
