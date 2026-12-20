@@ -30,3 +30,15 @@ def resolve_device(requested: str = None) -> str:
     if requested:
         logging.warning(f"Device {requested} is not available, using {device}.")
     return device
+
+
+def make_current(device) -> None:
+    """Make a CUDA device with an index the current one of the process; "cuda" alone, mps and cpu change nothing.
+
+    A call that names no device (torch.cuda.synchronize(), the state of the generator, the handles of a library)
+    uses the current device. That is GPU 0 until it is set, so a job on another GPU opens a second context there
+    (about 400 MB on a card it does not use). PoseModel calls this whenever it is moved, so the GPU of the model
+    is the current one; a script that puts only tensors on a GPU calls it itself."""
+    device = torch.device(device)
+    if device.type == "cuda" and device.index is not None:
+        torch.cuda.set_device(device.index)

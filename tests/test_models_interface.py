@@ -125,3 +125,19 @@ def test_a_model_that_cannot_be_conditioned_refuses_cond_dim():
 def test_device_and_parameter_count():
     model = Gaussian(num_joints=2, representation="axis_angle")
     assert model.device.type == "cpu" and model.num_parameters() == 2 * 3 * 2
+
+
+def test_a_moved_model_makes_its_device_current(monkeypatch):
+    """Every move of a model hands the device of its parameters to make_current (the guard against a second CUDA
+    context on GPU 0); a model without parameters hands nothing."""
+    seen = []
+    monkeypatch.setattr("hp.models.base.make_current", seen.append)
+    model = Gaussian(num_joints=2)
+    assert model.to("cpu") is model and model.double() is model
+    assert seen == [torch.device("cpu")] * 2
+
+    class Empty(Gaussian):
+        def __init__(self):
+            PoseModel.__init__(self, num_joints=2)
+
+    assert isinstance(Empty().to("cpu"), Empty) and len(seen) == 2
