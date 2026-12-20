@@ -23,9 +23,15 @@ so the best trial's value on them is optimistic; the 264 are the check.
 The control --control s10 runs t050 with plain s10 on the same 66 images and seeds: what the cascade changes at the
 current setting (its experts act only below sqrt(s) = 0.116 rad, the last 51 of the 100 steps).
 
+The N grid --grid-n (agreed on 2026-12-21, after 20 trials): the settings of one trial (--like, #17) with only N
+changed, on the same 66 images and seeds. In the study N = 64 had 13 trials and the best other settings, so its
+best-per-N curve flatters large N; this grid asks whether the gain of N saturates. Validation only; it chooses
+nothing by itself. Each N is written as it ends, and a rerun skips the N already done.
+
     # one worker per GPU; another worker on another GPU shares the database and the count of trials:
     CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 PYTHONPATH=src python -u explore/hmr/anneal_study.py --trials 30 --device cuda:0
     CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 PYTHONPATH=src python -u explore/hmr/anneal_study.py --control s10 --device cuda:0
+    CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 PYTHONPATH=src python -u explore/hmr/anneal_study.py --grid-n 16 32 64 128 --like 17 --device cuda:0
     PYTHONPATH=src python explore/hmr/anneal_study.py --summary
     CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 PYTHONPATH=src python -u explore/hmr/anneal_study.py --confirm --device cuda:0
 """
@@ -174,6 +180,8 @@ def main():
     parser.add_argument("--seeds", type=int, nargs="+", default=list(SEEDS))
     parser.add_argument("--control", choices=["s10"], help="t050 with this model instead of the study")
     parser.add_argument("--confirm", action="store_true", help="the best trial and t050 on the other 264 images")
+    parser.add_argument("--grid-n", type=int, nargs="+", help="these N at the settings of trial --like")
+    parser.add_argument("--like", type=int, help="the trial whose settings --grid-n keeps")
     parser.add_argument("--summary", action="store_true")
     parser.add_argument("--limit", type=int, help="first n images (smoke tests only)")
     parser.add_argument("--steps", type=int, help="anneal steps (smoke tests only)")
@@ -203,6 +211,24 @@ def main():
         out.write_text(json.dumps({"images": images, "seeds": args.seeds, "minutes": r["minutes"],
                                    **{key: r[key].tolist() for key in ("one", "karcher", "mpjpe")}}))
         print("written", out)
+    elif args.grid_n:
+        out = HMR / "optuna" / f"{args.study}_grid_n_like{args.like}.json"
+        done = json.loads(out.read_text()) if out.exists() else {}
+        params = load(args.study).trials[args.like].params
+        print(f"trial #{args.like} {params}; N {args.grid_n}; done {sorted(done)}", flush=True)
+        for n in args.grid_n:
+            if str(n) in done:
+                continue
+            r = evaluate(model, body, data, images, settings_of({**params, "explore_particles": n}), args.device,
+                         args.seeds)
+            print(f"N {n}: one fit {r['one'].mean():.2f}, Karcher {r['karcher'].mean():.2f}, "
+                  f"MPJPE {r['mpjpe'].mean():.2f} mm, {r['minutes']:.1f} min", flush=True)
+            done[str(n)] = {"params": {**params, "explore_particles": n}, "images": images, "seeds": args.seeds,
+                            "minutes": r["minutes"],
+                            **{key: r[key].tolist() for key in ("one", "karcher", "mpjpe")}}
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(json.dumps(done))
+            print("written", out, flush=True)
     elif args.confirm:
         out = HMR / "valid3dpw" / f"{args.study}_confirm.pt"
         if out.exists():
