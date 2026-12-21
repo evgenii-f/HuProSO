@@ -39,6 +39,11 @@ apart; #17 is the one the N grid checked) to the 264 now, by the user's choice. 
 well only if it is more than 1 mm below #17 on the 66 images. A setting passes as before; if two pass, the one lower
 on the 264 goes to EHF (then the 264 has chosen, and that is said with the result).
 
+#17 failed the rule on the 264 (one fit -0.66 [-2.09, +0.83] mm): 241 images gained about 2.3 mm, 17 hard ones lost
+about 46 mm. The check --confirm --like 17 --set sigma_y=0.1 (agreed on 2026-12-21) asks whether the lower sigma_y
+makes that tail: #17 with sigma_y as in t050, all else the same, on the same 264 images and seeds. It is a diagnosis,
+not a new candidate for EHF; its output name carries the override.
+
     # one worker per GPU; another worker on another GPU shares the database and the count of trials:
     CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 PYTHONPATH=src python -u explore/hmr/anneal_study.py --trials 30 --device cuda:0
     CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 PYTHONPATH=src python -u explore/hmr/anneal_study.py --control s10 --device cuda:0
@@ -46,6 +51,7 @@ on the 264 goes to EHF (then the 264 has chosen, and that is said with the resul
     PYTHONPATH=src python explore/hmr/anneal_study.py --summary
     CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 PYTHONPATH=src python -u explore/hmr/anneal_study.py --refine --trials 20 --device cuda:0
     CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 PYTHONPATH=src python -u explore/hmr/anneal_study.py --confirm --like 17 --device cuda:0
+    CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 PYTHONPATH=src python -u explore/hmr/anneal_study.py --confirm --like 17 --set sigma_y=0.1 --device cuda:0
     PYTHONPATH=src python explore/hmr/anneal_study.py --study anneal_kx123_refine --summary
 """
 import argparse
@@ -54,6 +60,7 @@ import json
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -205,6 +212,8 @@ def main():
     parser.add_argument("--confirm", action="store_true", help="the best trial and t050 on the other 264 images")
     parser.add_argument("--grid-n", type=int, nargs="+", help="these N at the settings of trial --like")
     parser.add_argument("--like", type=int, help="the trial whose settings --grid-n keeps or --confirm takes")
+    parser.add_argument("--set", nargs="+", default=[], metavar="KEY=VALUE",
+                        help="--confirm: override settings of the trial (floats)")
     parser.add_argument("--refine", action="store_true", help="the refining study (its own database)")
     parser.add_argument("--summary", action="store_true")
     parser.add_argument("--limit", type=int, help="first n images (smoke tests only)")
@@ -257,10 +266,17 @@ def main():
             print("written", out, flush=True)
     elif args.confirm:
         like = "" if args.like is None else f"_like{args.like}"
+        override = {key: float(value) for key, value in (item.split("=") for item in args.set)}
+        like += "".join(f"_{key}{value:g}" for key, value in override.items())
         out = HMR / "valid3dpw" / f"{args.study}_confirm{like}.pt"
         if out.exists():
             raise SystemExit(f"exists: {out}")
         best = load(args.study).best_trial if args.like is None else load(args.study).trials[args.like]
+        if override:
+            unknown = set(override) - set(best.params)
+            if unknown:
+                raise SystemExit(f"not a setting of the trial: {sorted(unknown)}")
+            best = SimpleNamespace(number=best.number, params={**best.params, **override})
         rows = {"current": evaluate(model, body, data, images, settings_of(CURRENT), args.device, args.seeds),
                 "best": evaluate(model, body, data, images, settings_of(best.params), args.device, args.seeds)}
         diff = rows["best"]["one"] - rows["current"]["one"]  # [seeds, N]
