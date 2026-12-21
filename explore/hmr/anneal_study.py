@@ -28,12 +28,25 @@ changed, on the same 66 images and seeds. In the study N = 64 had 13 trials and 
 best-per-N curve flatters large N; this grid asks whether the gain of N saturates. Validation only; it chooses
 nothing by itself. Each N is written as it ends, and a rerun skips the N already done.
 
+The refining study --refine (agreed on 2026-12-21, after the 30 trials): three settings of the best trials sat at the
+edge of their range (explore_until 0.30-0.32 at 0.3, sigma_y 0.073-0.076 at 0.07, lambda 0.12-0.17 near 0.1).
+20 trials (TPE) on the same 66 images and seeds; the first is #23 of anneal_kx123. Searched: temperature
+[0.3, 0.6]; explore_until [0.15, 0.4] (not below: under sqrt(s) = 0.116 the experts act); sigma_y [0.04, 0.1] (log);
+weight_power [0.02, 0.5] (log). N fixed at 64 (the N grid: no gain above 64).
+
+The rule, amended on 2026-12-21 before either run: --confirm --like 17 takes #17 (not the nominal best #23, 0.07 mm
+apart; #17 is the one the N grid checked) to the 264 now, by the user's choice. The refine's best goes to the 264 as
+well only if it is more than 1 mm below #17 on the 66 images. A setting passes as before; if two pass, the one lower
+on the 264 goes to EHF (then the 264 has chosen, and that is said with the result).
+
     # one worker per GPU; another worker on another GPU shares the database and the count of trials:
     CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 PYTHONPATH=src python -u explore/hmr/anneal_study.py --trials 30 --device cuda:0
     CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 PYTHONPATH=src python -u explore/hmr/anneal_study.py --control s10 --device cuda:0
     CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 PYTHONPATH=src python -u explore/hmr/anneal_study.py --grid-n 16 32 64 128 --like 17 --device cuda:0
     PYTHONPATH=src python explore/hmr/anneal_study.py --summary
-    CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 PYTHONPATH=src python -u explore/hmr/anneal_study.py --confirm --device cuda:0
+    CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 PYTHONPATH=src python -u explore/hmr/anneal_study.py --refine --trials 20 --device cuda:0
+    CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 PYTHONPATH=src python -u explore/hmr/anneal_study.py --confirm --like 17 --device cuda:0
+    PYTHONPATH=src python explore/hmr/anneal_study.py --study anneal_kx123_refine --summary
 """
 import argparse
 import dataclasses
@@ -61,6 +74,7 @@ KX123 = "~/data/experiments/noise_expert/band/kx123"
 MODELS = {"kx123": KX123, "s10": MODEL}
 HMR = Path("~/data/experiments/hmr").expanduser()
 STUDY = "anneal_kx123"
+REFINE, REFINE_START = "anneal_kx123_refine", 23  # the refining study and the trial of STUDY it starts from
 SEEDS = (0, 1, 2)
 ROWS = 800  # exploring rows per batch, as in the EHF test
 KEYS = ("root", "body_pose", "betas", "transl", "focal", "center")
@@ -78,6 +92,14 @@ def suggest(trial) -> dict:
                 explore_until=trial.suggest_float("explore_until", 0.3, 0.8),
                 sigma_y=trial.suggest_float("sigma_y", 0.07, 0.2, log=True),
                 weight_power=trial.suggest_float("weight_power", 0.1, 1.0, log=True))
+
+
+def suggest_refine(trial) -> dict:
+    return dict(temperature=trial.suggest_float("temperature", 0.3, 0.6),
+                explore_particles=trial.suggest_categorical("explore_particles", [64]),
+                explore_until=trial.suggest_float("explore_until", 0.15, 0.4),
+                sigma_y=trial.suggest_float("sigma_y", 0.04, 0.1, log=True),
+                weight_power=trial.suggest_float("weight_power", 0.02, 0.5, log=True))
 
 
 def evaluate(model, body, data, images: list, settings: AnnealSettings, device: str, seeds=SEEDS) -> dict:
@@ -126,10 +148,10 @@ def run_study(args, model, body, data, images):
     study = optuna.create_study(study_name=args.study, storage=storage(args.study), direction="minimize",
                                 sampler=sampler, load_if_exists=True)
     if not study.trials:
-        study.enqueue_trial(CURRENT)
+        study.enqueue_trial(load(STUDY).trials[REFINE_START].params if args.refine else CURRENT)
 
     def objective(trial):
-        params = suggest(trial)
+        params = (suggest_refine if args.refine else suggest)(trial)
         r = evaluate(model, body, data, images, settings_of(params), args.device, args.seeds)
         trial.set_user_attr("one_by_seed", r["one"].mean(1).tolist())
         trial.set_user_attr("karcher_by_seed", r["karcher"].mean(1).tolist())
@@ -158,12 +180,13 @@ def summary(study_name: str):
         print(f"{t.number:3d} {t.value:8.2f} {np.mean(a['karcher_by_seed']):8.2f} {np.mean(a['mpjpe_by_seed']):7.2f} "
               f"{a['minutes']:5.1f}  {p['temperature']:.2f} {p['explore_particles']:3d} {p['explore_until']:.2f}  "
               f"{p['sigma_y']:.3f}  {p['weight_power']:.2f}"
-              + ("   <- current (t050)" if t is first else ""))
+              + (("   <- current (t050)" if study_name == STUDY else f"   <- #{REFINE_START} of {STUDY}")
+                 if t is first else ""))
     if first:
         best = study.best_trial
         for label, key in (("one fit", "one_images"), ("Karcher", "karcher_images")):
             diff = np.array(best.user_attrs[key]) - np.array(first.user_attrs[key])
-            print(f"best (#{best.number}) - current, {label}: {interval(diff)} (on the images it was chosen on)")
+            print(f"best (#{best.number}) - #0, {label}: {interval(diff)} (on the images it was chosen on)")
     control = HMR / "optuna" / f"{study_name}_control_s10.json"
     if control.is_file() and first:
         c = json.loads(control.read_text())
@@ -181,12 +204,15 @@ def main():
     parser.add_argument("--control", choices=["s10"], help="t050 with this model instead of the study")
     parser.add_argument("--confirm", action="store_true", help="the best trial and t050 on the other 264 images")
     parser.add_argument("--grid-n", type=int, nargs="+", help="these N at the settings of trial --like")
-    parser.add_argument("--like", type=int, help="the trial whose settings --grid-n keeps")
+    parser.add_argument("--like", type=int, help="the trial whose settings --grid-n keeps or --confirm takes")
+    parser.add_argument("--refine", action="store_true", help="the refining study (its own database)")
     parser.add_argument("--summary", action="store_true")
     parser.add_argument("--limit", type=int, help="first n images (smoke tests only)")
     parser.add_argument("--steps", type=int, help="anneal steps (smoke tests only)")
     parser.add_argument("--device", default="cpu")
     args = parser.parse_args()
+    if args.refine and args.study == STUDY:
+        args.study = REFINE
     if args.summary:
         return summary(args.study)
     data = load_valid(VALID)
@@ -230,10 +256,11 @@ def main():
             out.write_text(json.dumps(done))
             print("written", out, flush=True)
     elif args.confirm:
-        out = HMR / "valid3dpw" / f"{args.study}_confirm.pt"
+        like = "" if args.like is None else f"_like{args.like}"
+        out = HMR / "valid3dpw" / f"{args.study}_confirm{like}.pt"
         if out.exists():
             raise SystemExit(f"exists: {out}")
-        best = load(args.study).best_trial
+        best = load(args.study).best_trial if args.like is None else load(args.study).trials[args.like]
         rows = {"current": evaluate(model, body, data, images, settings_of(CURRENT), args.device, args.seeds),
                 "best": evaluate(model, body, data, images, settings_of(best.params), args.device, args.seeds)}
         diff = rows["best"]["one"] - rows["current"]["one"]  # [seeds, N]
