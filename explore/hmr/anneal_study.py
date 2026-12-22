@@ -53,6 +53,29 @@ The rule, fixed before the run: the best trial's one fit goes to the EHF test, o
 on the 330 (mean over images and seeds); otherwise EHF keeps t050. There is no held-out check before the test any more:
 every validation image has now helped to choose, and EHF is the check.
 
+The rule, amended on 2026-12-22 while the study ran, before any of its results were seen (the user's choice; it
+replaces the rule above). The mean of the 8 costs about as much as one particle (0.54 against 0.49 min per 100 images)
+and is compared with one PoseD-Flow start, so it counts as much as one fit. Up to three rows go to the EHF test, each
+once, and every row that runs is reported; row 1 is the main row, fixed before the test:
+    1. best mean of 8: the trial with the lowest Karcher mean on the 330, if more than 1 mm below t050's;
+    2. best one fit: the trial with the lowest one fit on the 330, if more than 1 mm below t050's (one row with 1 if
+       one trial is both);
+    3. cheap: the settings of row 1 with N = 16, run once on the 330 (--all --grid-n 16 --like <row 1>; one setting,
+       not a search), if row 1 goes and this row is within 1 mm of row 1 in both one fit and Karcher.
+Cost is counted, not timed (the GPUs are shared): score Jacobians per image, N per exploring step and K per refining
+step. t050 1424; N = 64 at explore_until 0.3 (35 exploring steps) 2760; N = 16 there 1080. Inside the study (N = 64)
+cost moves only with explore_until (2368 at 0.45, 2928 at 0.25), so a cheap row needs a smaller N. --summary prints
+the top (the trials within 1 mm of the best one fit or the best Karcher) with their cost. 1 mm is about the noise
+between runs: t050 on the 330 in one fresh run (explore/hmr/anneal_oracle.py, experimental/anneal-selection) gave
+84.83 / 83.07 mm against 84.45 / 82.76 assembled from the stored runs; the assembled values stay, the stricter base.
+Note: the study's objective is one fit and the Karcher mean is only recorded, so row 1 is chosen among trials the
+search steered by one fit; the two are closely related. If N becomes a choice (row 3), a short refining study over N
+follows (not agreed yet).
+How it ran (workstation1, both GPUs shared with another user's jobs): the GPU 0 worker failed at its start (no
+anneal_kx123.db on workstation1 for the first trial), so the GPU 1 worker began alone with a sampled trial 0. A duplicate
+of it, killed at once, left trial 1 RUNNING for ever. The first trial (#17 with sigma_y 0.1) was added by hand and ran
+as trial 2 once the GPU 0 worker was restarted. The count of 16 includes trial 1, so 15 trials completed.
+
     # one worker per GPU; another worker on another GPU shares the database and the count of trials:
     CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 PYTHONPATH=src python -u explore/hmr/anneal_study.py --trials 30 --device cuda:0
     CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 PYTHONPATH=src python -u explore/hmr/anneal_study.py --control s10 --device cuda:0
@@ -66,6 +89,7 @@ every validation image has now helped to choose, and EHF is the check.
     CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 PYTHONPATH=src python -u explore/hmr/anneal_study.py --all --trials 16 --sampler-seed 0 --device cuda:0
     CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 PYTHONPATH=src python -u explore/hmr/anneal_study.py --all --trials 16 --sampler-seed 1 --device cuda:0
     PYTHONPATH=src python explore/hmr/anneal_study.py --all --summary
+    CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 PYTHONPATH=src python -u explore/hmr/anneal_study.py --all --grid-n 16 --like <row 1> --device cuda:0
 """
 import argparse
 import dataclasses
@@ -84,7 +108,7 @@ sys.path[:0] = [str(ROOT / "src"), str(ROOT / "scripts"), str(ROOT / "explore" /
 from anneal_ehf import CHOSEN, FIT, MODEL, interval, mean_fit, take  # noqa: E402
 from anneal_fit import VALID  # noqa: E402
 from evaluate_hmr import MEAN_PARAMS  # noqa: E402
-from hp.hmr.anneal import AnnealFitter, AnnealSettings  # noqa: E402
+from hp.hmr.anneal import AnnealFitter, AnnealSettings, anneal_times  # noqa: E402
 from hp.hmr.body import SMPLX  # noqa: E402
 from hp.hmr.ehf import initial, load_valid, score  # noqa: E402
 from hp.hmr.fit import FitSettings  # noqa: E402
@@ -100,7 +124,8 @@ SEEDS = (0, 1, 2)
 ROWS = 800  # exploring rows per batch, as in the EHF test
 KEYS = ("root", "body_pose", "betas", "transl", "focal", "center")
 CURRENT = dict(temperature=0.5, explore_particles=32, explore_until=0.5, sigma_y=0.1, weight_power=1.0)
-MARGIN = 1.0  # mm, the rule of --confirm
+MARGIN = 1.0  # mm, the rule of --confirm and of the study on all 330
+CHEAP_N = 16  # the N of the cheap row of the study on all 330
 
 
 def settings_of(params: dict) -> AnnealSettings:
@@ -148,6 +173,56 @@ def t050_330() -> dict:
         assert not np.isnan(rows).any()
         out[key] = rows
     return out
+
+
+def cost(model, params: dict) -> int:
+    """Score Jacobians per image: N per exploring step and K per refining step (t050: 32 x 26 + 8 x 74 = 1424)."""
+    s = settings_of(params)
+    levels = [float(model.s(t)) for t in anneal_times(model, s.steps, s.schedule, s.start_at)][:-1]
+    exploring = sum(level ** 0.5 > s.explore_until for level in levels)
+    return s.explore_particles * exploring + s.particles * (len(levels) - exploring)
+
+
+def rule_330(done: list):
+    """The rows of the study on all 330 that go to EHF, by the rule of 2026-12-22 (docstring)."""
+    model = load_model(Path(KX123).expanduser(), device="cpu", weights="weights_ema")
+    ref = t050_330()
+    images = lambda t, key: np.array(t.user_attrs[f"{key}_images"])
+    best = {key: min(images(t, key).mean() for t in done) for key in ("one", "karcher")}
+    top = [t for t in done if any(images(t, key).mean() <= best[key] + MARGIN for key in best)]
+    print(f"\nt050 on the 330 (stored runs): one fit {ref['one'].mean():.2f}, Karcher {ref['karcher'].mean():.2f}, "
+          f"cost {cost(model, CURRENT)}")
+    print(f"top, within {MARGIN} mm of the best one fit or Karcher (cost): "
+          + ", ".join(f"#{t.number} ({cost(model, t.params)})" for t in top))
+    rows = {}
+    for row, (role, key) in enumerate((("best mean of 8", "karcher"), ("best one fit", "one")), 1):
+        t = min(done, key=lambda t: images(t, key).mean())
+        diff = images(t, key) - ref[key]
+        goes = diff.mean() < -MARGIN
+        print(f"row {row}, {role}: #{t.number}, {'Karcher' if key == 'karcher' else 'one fit'} - t050 "
+              f"{interval(diff)} -> {'EHF' if goes else 'no EHF'} (must be below -{MARGIN})")
+        if goes:
+            rows.setdefault(t.number, []).append(row)
+    lead = min(done, key=lambda t: images(t, "karcher").mean())
+    path = HMR / "optuna" / f"{ALL}_grid_n_like{lead.number}.json"
+    grid = json.loads(path.read_text()) if path.is_file() else {}
+    if lead.number not in rows:
+        print("row 3, cheap: not needed (row 1 does not go)")
+    elif str(CHEAP_N) not in grid:
+        print(f"row 3, cheap: N = {CHEAP_N} at the settings of #{lead.number} not run yet (--all --grid-n {CHEAP_N} "
+              f"--like {lead.number}); cost {cost(model, {**lead.params, 'explore_particles': CHEAP_N})}")
+    else:
+        r, goes = grid[str(CHEAP_N)], lead.number in rows
+        for key in ("one", "karcher"):
+            diff = np.mean(r[key], 0) - images(lead, key)
+            goes = goes and diff.mean() <= MARGIN
+            print(f"row 3, cheap: N = {CHEAP_N} at #{lead.number} - #{lead.number}, {key}: {interval(diff)}")
+        print(f"row 3 -> {'EHF' if goes else 'no EHF'} (row 1 goes, and within {MARGIN} mm of it in both); cost "
+              f"{cost(model, r['params'])} against {cost(model, lead.params)}")
+        if goes:
+            rows[f"#{lead.number} with N {CHEAP_N}"] = [3]
+    print("EHF, once each: " + (", ".join(f"{k if isinstance(k, str) else '#' + str(k)} (row {'/'.join(map(str, v))})"
+                                          for k, v in rows.items()) or "none; t050 stays"))
 
 
 def evaluate(model, body, data, images: list, settings: AnnealSettings, device: str, seeds=SEEDS) -> dict:
@@ -226,7 +301,10 @@ def summary(study_name: str):
     print(f"{study_name}: {len(done)} trials done; 3DPW validation, {330 if study_name == ALL else 66} images, "
           "seeds 0-2; mm\n")
     print(f"{'#':>3s} {'one fit':>8s} {'Karcher':>8s} {'MPJPE':>7s} {'min':>5s}  T     N  until sigma_y lambda")
-    first = done[0] if done and done[0].number == 0 else None
+    if study_name == ALL:  # the trial added by hand (enqueued), not trial 0 (see the docstring)
+        first = next((t for t in done if "fixed_params" in t.system_attrs), None)
+    else:
+        first = done[0] if done and done[0].number == 0 else None
     top = sorted(done, key=lambda t: t.value)[:12]
     for t in top + ([first] if first and first not in top else []):
         p, a = t.params, t.user_attrs
@@ -236,15 +314,7 @@ def summary(study_name: str):
               + ((f"   <- #{ALL_START[0]} of {STUDY}, sigma_y 0.1" if study_name == ALL else "   <- current (t050)"
                   if study_name == STUDY else f"   <- #{REFINE_START} of {STUDY}") if t is first else ""))
     if study_name == ALL and done:
-        best, ref = study.best_trial, t050_330()
-        print(f"t050 on the 330: one fit {ref['one'].mean():.2f}, Karcher {ref['karcher'].mean():.2f}")
-        for label, key in (("one fit", "one_images"), ("Karcher", "karcher_images")):
-            diff = np.array(best.user_attrs[key]) - ref[key.split("_")[0]]
-            print(f"best (#{best.number}) - t050, {label}: {interval(diff)} (on the images it was chosen on)")
-        gain = best.value - ref["one"].mean()
-        print(f"rule: {'EHF, once, with #' + str(best.number) if gain < -MARGIN else 'no EHF; t050 stays'} "
-              f"(best - t050 {gain:+.2f} mm; it must be below -{MARGIN})")
-        return
+        return rule_330(done)
     if first:
         best = study.best_trial
         for label, key in (("one fit", "one_images"), ("Karcher", "karcher_images")):

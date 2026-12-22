@@ -30,6 +30,12 @@ Its answer is the Karcher mean, and the mean weighted by softmax(log p / 10) ove
 chosen on validation); both are reported, next to smc (temperature 1) and the stored rows.
     sh explore/hmr/anneal_ehf.sh ~/data/experiments/hmr/anneal_ehf smc_t050
 
+One more, with the expert cascade kx123 (the model of all tests from 2026-12-20), chosen by the rule of the study on
+all 330 3DPW validation images (explore/hmr/anneal_study.py --all --summary; rule fixed on 2026-12-22 before its
+results), rows 1 and 2 (best mean of 8 and best one fit) both trial 14, run on EHF once:
+    kx123_330_14  SMC 64 -> 8, T 0.334, explore_until 0.251, sigma_y 0.113, lambda 0.208
+    sh explore/hmr/anneal_ehf.sh ~/data/experiments/hmr/anneal_ehf kx123_330_14
+
 run writes <out>/<setting>_s<seed>.pt (per particle the fits, metrics, S; the metrics of the Karcher mean) and refuses
 to overwrite. --valid <file> (with --limit n) runs on a validation set instead: for timing.
 """
@@ -56,10 +62,15 @@ from hp.hmr.results import load_row  # noqa: E402
 from hp.models.io import load_model  # noqa: E402
 
 MODEL = "~/data/experiments/factorial/rsgm_posedflow_fact_RDW_s10/run_0001"
+KX123 = "~/data/experiments/noise_expert/band/kx123"
 SMC = dict(particles=8, explore_particles=32, smc=True)
 SETTINGS = {"base": (8, {}), "k32": (32, {}), "smc": (8, SMC), "repeats": (8, dict(explore_repeats=3)),
             "smc_repeats": (8, dict(**SMC, explore_repeats=3))}  # name: (particles that come back, AnnealSettings)
-CHOSEN = {"smc_t050": (8, dict(**SMC, temperature=0.5))}  # chosen on validation, not in the cross-fitting
+CHOSEN = {"smc_t050": (8, dict(**SMC, temperature=0.5)),  # chosen on validation, not in the cross-fitting
+          "kx123_330_14": (8, dict(SMC, **{  # trial 14 of anneal_kx123_330, as stored
+              "temperature": 0.3340227956708541, "explore_particles": 64, "explore_until": 0.25087910054640206,
+              "sigma_y": 0.11329737393432493, "weight_power": 0.20831816678074452}))}
+MODEL_OF = {"kx123_330_14": KX123}  # the prior of a setting; MODEL otherwise
 WEIGHT = 10.0  # T_w of the weighted mean, chosen on validation
 SEEDS = (0, 1, 2)
 STORED = "~/data/experiments/hmr"
@@ -101,7 +112,7 @@ def run(args):
     settings = AnnealSettings(**options)
     n, explorers = len(data), settings.explore_particles or k
     body = SMPLX(device=args.device)
-    path = Path(MODEL).expanduser()
+    path = Path(MODEL_OF.get(args.setting, MODEL)).expanduser()
     weights = "weights_ema" if (path / "weights_ema.pt").is_file() else "weights"
     model = load_model(path, device=args.device, weights=weights)
     fitter = AnnealFitter(body, FitSettings(camera_lr=0.1), model, settings)
@@ -122,7 +133,8 @@ def run(args):
     join = lambda found: {key: torch.cat([p[key] for p in found], 1) for key in found[0]}
     fits, particles = join(parts), join(metrics)
     mean = score(body, mean_fit(fits), data, rotation)
-    torch.save({"setting": args.setting, "settings": dataclasses.asdict(settings), "seed": args.seed, "model": MODEL,
+    torch.save({"setting": args.setting, "settings": dataclasses.asdict(settings), "seed": args.seed,
+                "model": str(path),
                 "weights": weights, "names": data.names, "minutes": minutes, "fits": fits, "particles": particles,
                 "karcher": mean}, out)
     print(f"{minutes:.1f} min | PA-MPJPE (mm): one particle {particles['pa_mpjpe'].mean():.2f}, Karcher mean "
@@ -213,6 +225,14 @@ def table(args):
         print(f"  {name} - smc: Karcher {interval((means['pa_mpjpe'] - errors['smc']).mean(0))}, one fit "
               f"{interval(single.mean((0, 1)) - singles['smc'])}")
         print(f"  weighted - plain: {interval((w['pa_mpjpe'] - means['pa_mpjpe']).mean(0))}")
+        if name != "smc_t050" and all((folder / f"smc_t050_s{seed}.pt").exists() for seed in SEEDS):
+            base = [torch.load(folder / f"smc_t050_s{seed}.pt", map_location="cpu", weights_only=True)
+                    for seed in SEEDS]
+            for label, part in (("one fit", "particles"), ("Karcher", "karcher")):
+                mine_, theirs_ = stack(found, part, "pa_mpjpe"), stack(base, part, "pa_mpjpe")
+                if part == "particles":
+                    mine_, theirs_ = mine_.mean(1), theirs_.mean(1)
+                print(f"  {name} - smc_t050, {label}: {interval((mine_ - theirs_).mean(0))}")
         for label, (one, mean) in references.items():
             print(f"  {label:18s} weighted minus one start {interval(w['pa_mpjpe'].mean(0) - one)}, minus the Karcher "
                   f"mean of 3 starts {interval(w['pa_mpjpe'].mean(0) - mean)}; one fit minus one start "
