@@ -64,7 +64,7 @@ Particle grid (--particles K, --explore E; fixed before it): (E, K) = (1, 1), (8
 same 200 chunks, 40 and 100 mm, raw anneal without filter. Rule: the cheapest setting whose paired MPJPE is within
 0.3 mm of (32, 8) at both levels is taken; otherwise (32, 8) stays and K = 2, 4 may follow.
 
-Run from the root (Mac, MPS; the 57 x 57 linear algebra on the CPU in float64; --temporal velocity | acceleration):
+Run from the root (Mac, MPS; the 57 x 57 linear algebra in float64 on the CPU, on the GPU under CUDA; --temporal velocity | acceleration):
     PYTHONPATH=src python explore/evaluation/denoising_smc/anneal_denoise.py --chunks 10 --levels 100 \\
         --device mps --out ~/data/experiments/denoising/smc_smoke
 """
@@ -156,6 +156,12 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
     gets, per step, sqrt(s), whether refining, x0_tilde of every row [n, J, 3, 3] (before any resampling), the
     objective per particle and group, and while exploring the ancestors picked [P', G]."""
     device, dtype = model.device, model.dtype
+    # the float64 algebra (precision, Gauss-Newton, weights) on the GPU under CUDA; MPS has no float64: the CPU
+    work = device if torch.device(device).type == "cuda" else torch.device("cpu")
+
+    def f64(z):
+        return z.to(work).double()  # moved first: MPS cannot cast to float64
+
     own = joints_of(model)
     rest = [j for j in range(21) if j not in own]
     place = torch.tensor([(own + rest).index(j) for j in range(21)], device=device)
@@ -163,7 +169,7 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
     groups, steps_t = y.shape[:2]
     dp, frames = 3 * len(own), groups * steps_t
     explorers = s.explore_particles or s.particles
-    w = None if inv_var is None else inv_var.double().repeat_interleave(3)  # [66]
+    w = None if inv_var is None else f64(inv_var).repeat_interleave(3)  # [66]
     coef = COEF[order]
 
     def residual(v, x, target):  # one row: v [dp], x [J, 3, 3], target [22, 3] -> [66]
@@ -221,11 +227,11 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
         return jac.reshape(n, 66, dp), (joints - target).reshape(n, 66)
 
     def gauss_newton(x, u, precision, target, particles):
-        """v* [n, dp] and the objective of each group [particles, G] (float64, CPU) at it; precision [n, dp, dp]
-        float64 on the CPU. Rows particle-major: p * frames + g * T + f."""
+        """v* [n, dp] and the objective of each group [particles, G] (float64, on `work`) at it; precision
+        [n, dp, dp] float64 on `work`. Rows particle-major: p * frames + g * T + f."""
         n = len(x)
         shape = (particles, groups, steps_t)
-        y64 = target.cpu().double().reshape(*shape, 66)
+        y64 = f64(target).reshape(*shape, 66)
         prec = precision.reshape(*shape, dp, dp)
         v = u.clone()
 
@@ -233,8 +239,8 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
             return sum(c * joints[:, :, i:steps_t - order + i] for i, c in enumerate(coef))
 
         def total(vv, e):
-            e = e.cpu().double().reshape(*shape, 66)
-            dv = (vv - u).cpu().double().reshape(*shape, dp, 1)
+            e = f64(e).reshape(*shape, 66)
+            dv = f64(vv - u).reshape(*shape, dp, 1)
             f = e.pow(2).sum(-1) / (2 * sigma ** 2) + 0.5 * (dv.transpose(-1, -2) @ prec @ dv)[..., 0, 0]
             f = f.sum(-1)
             if w is not None:
@@ -244,10 +250,10 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
         best = None
         for _ in range(s.gn_iters):
             jac, e = kinematics(v, x, target)
-            jac, e64 = jac.cpu().double().reshape(*shape, 66, dp), e.cpu().double().reshape(*shape, 66)
+            jac, e64 = f64(jac).reshape(*shape, 66, dp), f64(e).reshape(*shape, 66)
             jt = jac.transpose(-1, -2)
             grad = (jt @ e64[..., None])[..., 0] / sigma ** 2
-            grad = grad + (prec @ (v - u).cpu().double().reshape(*shape, dp, 1))[..., 0]
+            grad = grad + (prec @ f64(v - u).reshape(*shape, dp, 1))[..., 0]
             diag = jt @ jac / sigma ** 2 + prec
             if w is not None and steps_t > order:
                 r = diff(e64 + y64)  # [P, G, T - order, 66]
@@ -256,10 +262,10 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
                 for i, c in enumerate(coef):
                     pull[:, :, i:i + pairs] += c * w * r
                 grad = grad + (jt @ pull[..., None])[..., 0]
-                frame = torch.arange(steps_t)
+                frame = torch.arange(steps_t, device=work)
 
                 def factor(delta):  # sum_a c_a c_{a + delta} over the terms g = f - a that exist, per frame f
-                    out = torch.zeros(steps_t - delta, dtype=torch.float64)
+                    out = torch.zeros(steps_t - delta, dtype=torch.float64, device=work)
                     for a in range(len(coef) - delta):
                         g = frame[:steps_t - delta] - a
                         out += coef[a] * coef[a + delta] * ((g >= 0) & (g < pairs)).double()
@@ -274,11 +280,11 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
                     if steps_t % 2:
                         raise ValueError("order 2 needs an even number of frames.")
                     half = steps_t // 2
-                    big = torch.zeros(*shape[:2], half, 2 * dp, 2 * dp, dtype=torch.float64)
+                    big = torch.zeros(*shape[:2], half, 2 * dp, 2 * dp, dtype=torch.float64, device=work)
                     big[..., :dp, :dp], big[..., dp:, dp:] = diag[:, :, 0::2], diag[:, :, 1::2]
                     big[..., :dp, dp:] = bands[0][:, :, 0::2]
                     big[..., dp:, :dp] = bands[0][:, :, 0::2].transpose(-1, -2)
-                    up = torch.zeros(*shape[:2], half - 1, 2 * dp, 2 * dp, dtype=torch.float64)
+                    up = torch.zeros(*shape[:2], half - 1, 2 * dp, 2 * dp, dtype=torch.float64, device=work)
                     up[..., :dp, :dp] = bands[1][:, :, 0::2]
                     up[..., dp:, :dp] = bands[0][:, :, 1::2][:, :, :half - 1]
                     up[..., dp:, dp:] = bands[1][:, :, 1::2]
@@ -289,7 +295,7 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
             biggest = step.reshape(n, -1, 3).norm(dim=-1).max(1).values
             step = (step * (s.max_turn / biggest.clamp_min(1e-12)).clamp(max=1.0)[:, None]).to(device, dtype)
             best = total(v, e)
-            share = torch.zeros(particles, groups, dtype=torch.float64)
+            share = torch.zeros(particles, groups, dtype=torch.float64, device=work)
             cuts = LINE if w is None else LINE_TEMPORAL
             # all cuts through the kinematics in one call (the same numbers as one call per cut, fewer launches)
             tries = torch.stack([v + a * step for a in cuts])  # [cuts, n, dp]
@@ -306,7 +312,7 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
     if not prior:
         x = torch.eye(3, device=device, dtype=dtype).expand(frames, len(own), 3, 3).contiguous()
         target = y.reshape(frames, 22, 3).to(device, dtype)
-        damp = torch.eye(dp, dtype=torch.float64).expand(frames, dp, dp) * damping
+        damp = torch.eye(dp, dtype=torch.float64, device=work).expand(frames, dp, dp) * damping
         zero = torch.zeros(frames, dp, device=device, dtype=dtype)
         for _ in range(iters):
             v, _ = gauss_newton(x, zero, damp, target, 1)
@@ -324,26 +330,27 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
     n = particles * frames
     target = y.reshape(frames, 22, 3).to(device, dtype).repeat(explorers, 1, 1)
     x = roma.random_rotmat(n * len(own), device=device, dtype=dtype).reshape(n, len(own), 3, 3)
-    log_weight = torch.zeros(explorers, groups, dtype=torch.float64)
+    log_weight = torch.zeros(explorers, groups, dtype=torch.float64, device=work)
     potential = torch.zeros_like(log_weight)
     resampled = 0
-    offsets = (torch.arange(groups)[:, None] * steps_t + torch.arange(steps_t)[None]).reshape(1, groups, steps_t)
+    offsets = (torch.arange(groups, device=work)[:, None] * steps_t
+               + torch.arange(steps_t, device=work)[None]).reshape(1, groups, steps_t)
     for step, (t64, s_t, s_next) in enumerate(zip(times[:-1], levels[:-1], levels[1:])):
         t = t64.to(device, dtype).expand(n)
         refine = step >= exploring
         field, jac = score_jacobian(model, x, t)
-        precision = tweedie_precision(jac.cpu(), s_t, s.floor)[0]
+        precision = tweedie_precision(f64(jac), s_t, s.floor)[0]
         u = (s_t * field).reshape(n, dp)
         v, objective = gauss_newton(x, u, precision, target, particles)
         x0_hat, x0 = exp_frame(x, u.reshape(n, -1, 3)), exp_frame(x, v.reshape(n, -1, 3))
         if trace is not None:
-            trace.append(dict(sqrt_s=s_t ** 0.5, refine=refine, x0=x0.cpu(), objective=objective.clone()))
+            trace.append(dict(sqrt_s=s_t ** 0.5, refine=refine, x0=x0.cpu(), objective=objective.cpu()))
         if s.smc and not refine:
             now = objective
             log_weight, potential = log_weight + s.weight_power * (potential - now), now
             ess = 1 / torch.softmax(log_weight, 0).pow(2).sum(0)
             last = step == exploring - 1
-            picked = torch.arange(explorers)[:, None].expand(explorers, groups)
+            picked = torch.arange(explorers, device=work)[:, None].expand(explorers, groups)
             if last:
                 picked = systematic(log_weight, s.particles)
             else:
@@ -353,7 +360,7 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
                 log_weight = torch.where(low, torch.zeros_like(log_weight), log_weight)
                 potential = potential.gather(0, picked)
             if trace is not None:
-                trace[-1]["picked"] = picked.clone()
+                trace[-1]["picked"] = picked.cpu()
             rows = (picked[:, :, None] * frames + offsets).reshape(-1).to(device)
             x0, x0_hat, x = x0[rows], x0_hat[rows], x[rows]
             if last:
@@ -395,6 +402,10 @@ def main() -> int:
     parser.add_argument("--chunks-per-batch", type=int, default=1, help="temporal: chunks per batch")
     parser.add_argument("--particles", type=int, default=CHOSEN.particles, help="particles K after exploring")
     parser.add_argument("--explore", type=int, default=CHOSEN.explore_particles, help="exploring particles E")
+    parser.add_argument("--split", choices=["valid", "test"], default="valid",
+                        help="test: the 190 HumanEva chunks, once per row (W still from validation)")
+    parser.add_argument("--model", type=Path, default=PRIOR, help="the prior's run folder (default fact_RDW s10)")
+    parser.add_argument("--weights", default="weights", help="weights file of --model (kx123: weights_ema)")
     parser.add_argument("--device", default="mps")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", required=True)
@@ -405,10 +416,10 @@ def main() -> int:
     settings = dataclasses.replace(CHOSEN, particles=args.particles, explore_particles=args.explore)
     out = Path(args.out).expanduser()
     out.mkdir(parents=True, exist_ok=True)
-    gt, names = sequences("valid", n_valid=200)
+    gt, names = sequences(args.split, n_valid=200)
     gt, names = gt[:args.chunks], names[:args.chunks]
     body = Body(device="cpu")
-    model = load_model(PRIOR, device=args.device)
+    model = load_model(args.model.expanduser(), device=args.device, weights=args.weights)
     own = joints_of(model)
     skeleton = body.skeleton.to(args.device)
     report = {}
@@ -427,10 +438,12 @@ def main() -> int:
         else:
             groups = flat[:, None]  # [S T, 1, 22, 3]
             per_batch = args.frames_per_batch
-        file, partial = out / f"valid_{mm}mm.pt", out / f"valid_{mm}mm.partial.pt"
+        file, partial = out / f"{args.split}_{mm}mm.pt", out / f"{args.split}_{mm}mm.partial.pt"
         what = dict(temporal=args.temporal, no_prior=args.no_prior, names=names)
         if (args.particles, args.explore) != (CHOSEN.particles, CHOSEN.explore_particles):
             what.update(n_particles=args.particles, n_explore=args.explore)  # the default (32, 8) has no such keys
+        if args.model.expanduser() != PRIOR or args.weights != "weights":
+            what.update(model=str(args.model.expanduser()), weights=args.weights)  # the default has no such keys
         stats = {}
         if file.is_file():
             saved = torch.load(file, weights_only=True)
@@ -462,7 +475,7 @@ def main() -> int:
         anneal = {f"anneal, Karcher mean of {len(particles)}":
                   to_body(karcher(particles.double()), own).view(*shape, 21, 3, 3),
                   "anneal, one particle": to_body(particles[0].double(), own).view(*shape, 21, 3, 3)}
-        sds_file = ROWS["RSGM"]["valid"].format(mm)
+        sds_file = ROWS["RSGM"][args.split].format(mm)
         if not Path(sds_file).is_file():  # e.g. on a server: the anneal is saved, evaluate it where SDS's rows are
             print(f"  {sds_file} is missing: no evaluation here", flush=True)
             continue
@@ -481,7 +494,7 @@ def main() -> int:
             rows[f"{label} + similar frames"] = nonlocal_average(raw, gt_joints(raw.float(), body).double(), k, H[mm],
                                                                  False)[0]
         errors, entry = {}, dict(seconds=seconds, frames=len(flat), stats=stats, rows={}, paired={})
-        print(f"== validation, first {len(gt)} chunks, {mm} mm, MPJPE / MPVPE (mm); anneal {seconds / 60:.1f} min ==")
+        print(f"== {args.split}, first {len(gt)} chunks, {mm} mm, MPJPE / MPVPE (mm); anneal {seconds / 60:.1f} min ==")
         for label, pred in rows.items():
             m = metrics(pred.float(), gt, noisy, body)
             errors[label] = {key: m[key].mean(1) for key in ("mpjpe", "mpvpe")}
