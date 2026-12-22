@@ -81,6 +81,7 @@ def cmd_summary(args):
     pp = lambda name: per_pose(E.v4_row(name))  # noqa: E731
     tags = {"fw14": "t14", "fb91": "t91r5"}
     points = [tuple(x.mean() for x in pp(f"s10 V4 {tags.get(p['tag'], p['tag'])}")) for p in E.front_points()]
+    points = [(m, a, b) for m, b, a in points]  # per_pose gives (mean, best, APD); front wants (mean, APD, best)
     F, G = front(points, 0), front(points, 2)
 
     def interval(d):
