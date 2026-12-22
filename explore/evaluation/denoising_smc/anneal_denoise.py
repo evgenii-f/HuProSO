@@ -66,7 +66,7 @@ from pathlib import Path
 
 import roma
 import torch
-from torch.func import jacfwd, vmap
+from torch.func import vmap
 
 ROOT = Path(__file__).resolve().parents[1] / "denoising_weights"
 sys.path.insert(0, str(ROOT))
@@ -159,9 +159,55 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
         pose = torch.cat([exp_frame(x[None], v.reshape(1, -1, 3)), toes], 1)[:, place]
         return (skeleton(pose)[0] - target).reshape(-1)
 
-    def with_aux(v, x, target):
-        e = residual(v, x, target)
-        return e, e
+    parents = skeleton.parents
+    below = []  # the joints whose position moves with the rotation of joint j (its proper descendants)
+    for j in range(22):
+        out = []
+        for i in range(22):
+            a = parents[i]
+            while a >= 0 and a != j:
+                a = parents[a]
+            if a == j:
+                out.append(i)
+        below.append(out)
+
+    def hat(u):  # [..., 3] -> [..., 3, 3]
+        z = torch.zeros_like(u[..., 0])
+        return torch.stack([torch.stack([z, -u[..., 2], u[..., 1]], -1),
+                            torch.stack([u[..., 2], z, -u[..., 0]], -1),
+                            torch.stack([-u[..., 1], u[..., 0], z], -1)], -2)
+
+    def kinematics(v, x, target):
+        """The residual e [n, 66] of the rows and its Jacobian [n, 66, dp] in v, in closed form (what
+        vmap(jacfwd(residual)) gives, at a fraction of its cost): with the rotation x_j exp(hat(v_j)) of joint j, its
+        world frame F_j and position p_j, d p_i / d v_j = -hat(p_i - p_j) F_j J_r(v_j) for every joint i below j,
+        J_r the right Jacobian of SO(3)."""
+        n = len(v)
+        vv = v.reshape(n, -1, 3)
+        pose = torch.cat([exp_frame(x, vv), toes.expand(n, -1, -1, -1)], 1)[:, place]
+        rest_joints = skeleton.rest.to(v.dtype)
+        frames = [torch.eye(3, dtype=v.dtype, device=v.device).expand(n, 3, 3)]
+        positions = [rest_joints[0].expand(n, 3)]
+        for j in range(1, 22):
+            p = parents[j]
+            positions.append(positions[p] + (frames[p] @ (rest_joints[j] - rest_joints[p])[:, None])[..., 0])
+            frames.append(frames[p] @ pose[:, j - 1])
+        joints = torch.stack(positions, 1)
+        t2 = (vv * vv).sum(-1)[..., None, None]
+        small = t2 < 1e-6
+        safe = torch.where(small, torch.ones_like(t2), t2)
+        t = safe.sqrt()
+        b = torch.where(small, 0.5 - t2 / 24, (1 - torch.cos(t)) / safe)
+        c = torch.where(small, 1 / 6 - t2 / 120, (t - torch.sin(t)) / (safe * t))
+        h = hat(vv)
+        right = torch.eye(3, dtype=v.dtype, device=v.device) - b * h + c * (h @ h)  # [n, J, 3, 3]
+        jac = torch.zeros(n, 22, 3, len(own), 3, dtype=v.dtype, device=v.device)
+        for a, k in enumerate(own):
+            j = k + 1  # the SMPL index of body joint k
+            if below[j]:
+                arm = joints[:, below[j]] - joints[:, j:j + 1]
+                jac[:, below[j], :, a, :] = -hat(arm) @ (frames[j] @ right[:, a])[:, None]
+        return jac.reshape(n, 66, dp), (joints - target).reshape(n, 66)
 
     def gauss_newton(x, u, precision, target, particles):
         """v* [n, dp] and the objective of each group [particles, G] (float64, CPU) at it; precision [n, dp, dp]
@@ -186,7 +232,7 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
 
         best = None
         for _ in range(s.gn_iters):
-            jac, e = vmap(jacfwd(with_aux, has_aux=True))(v, x, target)
+            jac, e = kinematics(v, x, target)
             jac, e64 = jac.cpu().double().reshape(*shape, 66, dp), e.cpu().double().reshape(*shape, 66)
             jt = jac.transpose(-1, -2)
             grad = (jt @ e64[..., None])[..., 0] / sigma ** 2
@@ -233,8 +279,13 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
             step = (step * (s.max_turn / biggest.clamp_min(1e-12)).clamp(max=1.0)[:, None]).to(device, dtype)
             best = total(v, e)
             share = torch.zeros(particles, groups, dtype=torch.float64)
-            for a in (LINE if w is None else LINE_TEMPORAL):
-                f = total(v + a * step, vmap(residual)(v + a * step, x, target))
+            cuts = LINE if w is None else LINE_TEMPORAL
+            # all cuts through the kinematics in one call (the same numbers as one call per cut, fewer launches)
+            tries = torch.stack([v + a * step for a in cuts])  # [cuts, n, dp]
+            errors = vmap(residual)(tries.reshape(-1, dp), x.repeat(len(cuts), 1, 1, 1),
+                                    target.repeat(len(cuts), 1, 1)).reshape(len(cuts), n, -1)
+            for a, vv, ee in zip(cuts, tries, errors):
+                f = total(vv, ee)
                 share = torch.where(f < best, a, share)
                 best = torch.minimum(f, best)
             per_row = share[:, :, None].expand(*shape).reshape(n)
