@@ -133,14 +133,17 @@ def thomas(diag: torch.Tensor, upper: torch.Tensor, rhs: torch.Tensor) -> torch.
 
 
 def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, s: AnnealSettings = CHOSEN,
-                  stats=None, order: int = 1, prior: bool = True, damping: float = 0.1, iters: int = 100):
+                  stats=None, order: int = 1, prior: bool = True, damping: float = 0.1, iters: int = 100,
+                  trace=None):
     """The K particles [K, G * T, J, 3, 3] (on the model's joints) of G groups of T frames with noisy joints
     y [G, T, 22, 3] (m). inv_var [22] (1/m^2): the velocity term sum_f |J_{f+1} - J_f|^2_W / 2 joins the data step
     and a particle is a whole group (its frames are weighted and resampled together); None: no coupling (give T = 1
     to have every frame a group of its own, the per-frame anneal). order 2: the term is on the accelerations
     J_{f+1} - 2 J_f + J_{f-1} instead (inv_var then of those). prior False: no network and no anneal, a diagnostic:
     `iters` damped Gauss-Newton passes (Levenberg, damping I / rad^2 about the current pose) from the rest pose, the
-    fit of the data and the temporal term alone through the kinematics; one particle comes back."""
+    fit of the data and the temporal term alone through the kinematics; one particle comes back. trace: a list that
+    gets, per step, sqrt(s), whether refining, x0_tilde of every row [n, J, 3, 3] (before any resampling), the
+    objective per particle and group, and while exploring the ancestors picked [P', G]."""
     device, dtype = model.device, model.dtype
     own = joints_of(model)
     rest = [j for j in range(21) if j not in own]
@@ -271,6 +274,8 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
         u = (s_t * field).reshape(n, dp)
         v, objective = gauss_newton(x, u, precision, target, particles)
         x0_hat, x0 = exp_frame(x, u.reshape(n, -1, 3)), exp_frame(x, v.reshape(n, -1, 3))
+        if trace is not None:
+            trace.append(dict(sqrt_s=s_t ** 0.5, refine=refine, x0=x0.cpu(), objective=objective.clone()))
         if s.smc and not refine:
             now = objective
             log_weight, potential = log_weight + s.weight_power * (potential - now), now
@@ -285,6 +290,8 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
                 picked = torch.where(low, systematic(log_weight, explorers), picked)
                 log_weight = torch.where(low, torch.zeros_like(log_weight), log_weight)
                 potential = potential.gather(0, picked)
+            if trace is not None:
+                trace[-1]["picked"] = picked.clone()
             rows = (picked[:, :, None] * frames + offsets).reshape(-1).to(device)
             x0, x0_hat, x = x0[rows], x0_hat[rows], x[rows]
             if last:
