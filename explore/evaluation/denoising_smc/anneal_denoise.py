@@ -54,11 +54,22 @@ the anneal's output is already smooth. Rule: the better of the two variants must
 with filter, similar frames, filter) by more than 0.3 mm of MPJPE or 0.5 mm of MPVPE at either level to become a test
 row; otherwise reported as measured. A run that stops resumes from valid_<mm>mm.partial.pt.
 
+The full validation (workstation1, 2026-12-21/22, smc_accel): the rule fails, the anneal with similar frames is +0.89
+[+0.50, +1.30] mm of MPJPE at 40 mm and +2.81 [+2.05, +3.62] at 100 mm behind the pipeline that stands. Without any
+filter it is the best row on the first 100 chunks: 16.20 / 29.51 mm MPJPE at 40 / 100 mm against RSGM "ours" (SDS of
+11-21) 18.57 / 30.79, DPoser 19.19 / 32.23 and PoseD-Flow 19.83 / 31.73. The 32 exploring particles meet within
+2-3 mm by the 10th of 26 exploring steps (failures.py), so the SMC may add little.
+
+Particle grid (--particles K, --explore E; fixed before it): (E, K) = (1, 1), (8, 1), (16, 1) against (32, 8) above,
+same 200 chunks, 40 and 100 mm, raw anneal without filter. Rule: the cheapest setting whose paired MPJPE is within
+0.3 mm of (32, 8) at both levels is taken; otherwise (32, 8) stays and K = 2, 4 may follow.
+
 Run from the root (Mac, MPS; the 57 x 57 linear algebra on the CPU in float64; --temporal velocity | acceleration):
     PYTHONPATH=src python explore/evaluation/denoising_smc/anneal_denoise.py --chunks 10 --levels 100 \\
         --device mps --out ~/data/experiments/denoising/smc_smoke
 """
 import argparse
+import dataclasses
 import json
 import sys
 import time
@@ -382,11 +393,16 @@ def main() -> int:
     parser.add_argument("--no-prior", action="store_true", help="diagnostic: fit data and temporal term alone")
     parser.add_argument("--frames-per-batch", type=int, default=25, help="per frame: frames per batch")
     parser.add_argument("--chunks-per-batch", type=int, default=1, help="temporal: chunks per batch")
+    parser.add_argument("--particles", type=int, default=CHOSEN.particles, help="particles K after exploring")
+    parser.add_argument("--explore", type=int, default=CHOSEN.explore_particles, help="exploring particles E")
     parser.add_argument("--device", default="mps")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
     order = 2 if args.temporal == "acceleration" else 1
+    if not 1 <= args.particles <= args.explore:
+        raise SystemExit("need 1 <= --particles <= --explore")
+    settings = dataclasses.replace(CHOSEN, particles=args.particles, explore_particles=args.explore)
     out = Path(args.out).expanduser()
     out.mkdir(parents=True, exist_ok=True)
     gt, names = sequences("valid", n_valid=200)
@@ -413,6 +429,8 @@ def main() -> int:
             per_batch = args.frames_per_batch
         file, partial = out / f"valid_{mm}mm.pt", out / f"valid_{mm}mm.partial.pt"
         what = dict(temporal=args.temporal, no_prior=args.no_prior, names=names)
+        if (args.particles, args.explore) != (CHOSEN.particles, CHOSEN.explore_particles):
+            what.update(n_particles=args.particles, n_explore=args.explore)  # the default (32, 8) has no such keys
         stats = {}
         if file.is_file():
             saved = torch.load(file, weights_only=True)
@@ -430,7 +448,7 @@ def main() -> int:
             start, seconds = time.time(), before
             for lo in range(done_groups, len(groups), per_batch):
                 parts.append(anneal_chunks(model, skeleton, groups[lo:lo + per_batch], mm / 1000, inv_var,
-                                           stats=stats, order=order, prior=not args.no_prior).cpu())
+                                           s=settings, stats=stats, order=order, prior=not args.no_prior).cpu())
                 done_groups = min(lo + per_batch, len(groups))
                 seconds = before + time.time() - start
                 torch.save(dict(particles=torch.cat(parts, 1), groups=done_groups, seconds=seconds, stats=stats,
