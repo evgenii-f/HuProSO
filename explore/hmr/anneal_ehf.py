@@ -35,6 +35,10 @@ all 330 3DPW validation images (explore/hmr/anneal_study.py --all --summary; rul
 results), rows 1 and 2 (best mean of 8 and best one fit) both trial 14, run on EHF once:
     kx123_330_14  SMC 64 -> 8, T 0.334, explore_until 0.251, sigma_y 0.113, lambda 0.208
     sh explore/hmr/anneal_ehf.sh ~/data/experiments/hmr/anneal_ehf kx123_330_14
+and row 3 (trial 14 with N = 16: on the 330 within 1 mm of trial 14, +0.20 one fit, +0.32 Karcher; cost 1096 against
+2872 score Jacobians per image), run on EHF once:
+    kx123_330_14_n16
+    sh explore/hmr/anneal_ehf.sh ~/data/experiments/hmr/anneal_ehf kx123_330_14_n16
 
 run writes <out>/<setting>_s<seed>.pt (per particle the fits, metrics, S; the metrics of the Karcher mean) and refuses
 to overwrite. --valid <file> (with --limit n) runs on a validation set instead: for timing.
@@ -70,7 +74,8 @@ CHOSEN = {"smc_t050": (8, dict(**SMC, temperature=0.5)),  # chosen on validation
           "kx123_330_14": (8, dict(SMC, **{  # trial 14 of anneal_kx123_330, as stored
               "temperature": 0.3340227956708541, "explore_particles": 64, "explore_until": 0.25087910054640206,
               "sigma_y": 0.11329737393432493, "weight_power": 0.20831816678074452}))}
-MODEL_OF = {"kx123_330_14": KX123}  # the prior of a setting; MODEL otherwise
+CHOSEN["kx123_330_14_n16"] = (8, {**CHOSEN["kx123_330_14"][1], "explore_particles": 16})  # row 3 of the rule
+MODEL_OF = {"kx123_330_14": KX123, "kx123_330_14_n16": KX123}  # the prior of a setting; MODEL otherwise
 WEIGHT = 10.0  # T_w of the weighted mean, chosen on validation
 SEEDS = (0, 1, 2)
 STORED = "~/data/experiments/hmr"
