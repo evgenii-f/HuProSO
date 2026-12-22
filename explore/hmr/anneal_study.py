@@ -44,6 +44,15 @@ about 46 mm. The check --confirm --like 17 --set sigma_y=0.1 (agreed on 2026-12-
 makes that tail: #17 with sigma_y as in t050, all else the same, on the same 264 images and seeds. It is a diagnosis,
 not a new candidate for EHF; its output name carries the override.
 
+The study on all 330 images --all (agreed on 2026-12-22, after the refine and the sigma_y check): the 66 images hold
+about 4 hard ones and chose sigma_y too low, so the choice moves to all 330 validation images at seeds 0, 1, 2.
+16 trials (TPE), the first #17 with sigma_y 0.1. Searched: temperature [0.3, 0.6]; explore_until [0.25, 0.45];
+sigma_y [0.07, 0.2] (log); weight_power [0.1, 0.5] (log); N fixed at 64. t050 on the 330 is not rerun: its rows are
+the first study's trial 0 (the 66) and the --confirm runs (the 264), the same code and seeds.
+The rule, fixed before the run: the best trial's one fit goes to the EHF test, once, if it is more than 1 mm below t050
+on the 330 (mean over images and seeds); otherwise EHF keeps t050. There is no held-out check before the test any more:
+every validation image has now helped to choose, and EHF is the check.
+
     # one worker per GPU; another worker on another GPU shares the database and the count of trials:
     CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 PYTHONPATH=src python -u explore/hmr/anneal_study.py --trials 30 --device cuda:0
     CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 PYTHONPATH=src python -u explore/hmr/anneal_study.py --control s10 --device cuda:0
@@ -53,6 +62,10 @@ not a new candidate for EHF; its output name carries the override.
     CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 PYTHONPATH=src python -u explore/hmr/anneal_study.py --confirm --like 17 --device cuda:0
     CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 PYTHONPATH=src python -u explore/hmr/anneal_study.py --confirm --like 17 --set sigma_y=0.1 --device cuda:0
     PYTHONPATH=src python explore/hmr/anneal_study.py --study anneal_kx123_refine --summary
+    # all 330: start the GPU 0 worker first (it adds the first trial), the second a minute later
+    CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 PYTHONPATH=src python -u explore/hmr/anneal_study.py --all --trials 16 --sampler-seed 0 --device cuda:0
+    CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 PYTHONPATH=src python -u explore/hmr/anneal_study.py --all --trials 16 --sampler-seed 1 --device cuda:0
+    PYTHONPATH=src python explore/hmr/anneal_study.py --all --summary
 """
 import argparse
 import dataclasses
@@ -82,6 +95,7 @@ MODELS = {"kx123": KX123, "s10": MODEL}
 HMR = Path("~/data/experiments/hmr").expanduser()
 STUDY = "anneal_kx123"
 REFINE, REFINE_START = "anneal_kx123_refine", 23  # the refining study and the trial of STUDY it starts from
+ALL, ALL_START = "anneal_kx123_330", (17, {"sigma_y": 0.1})  # the study on all 330 images; its first trial
 SEEDS = (0, 1, 2)
 ROWS = 800  # exploring rows per batch, as in the EHF test
 KEYS = ("root", "body_pose", "betas", "transl", "focal", "center")
@@ -107,6 +121,33 @@ def suggest_refine(trial) -> dict:
                 explore_until=trial.suggest_float("explore_until", 0.15, 0.4),
                 sigma_y=trial.suggest_float("sigma_y", 0.04, 0.1, log=True),
                 weight_power=trial.suggest_float("weight_power", 0.02, 0.5, log=True))
+
+
+def suggest_all(trial) -> dict:
+    return dict(temperature=trial.suggest_float("temperature", 0.3, 0.6),
+                explore_particles=trial.suggest_categorical("explore_particles", [64]),
+                explore_until=trial.suggest_float("explore_until", 0.25, 0.45),
+                sigma_y=trial.suggest_float("sigma_y", 0.07, 0.2, log=True),
+                weight_power=trial.suggest_float("weight_power", 0.1, 0.5, log=True))
+
+
+def all_start() -> dict:
+    number, override = ALL_START
+    return {**load(STUDY).trials[number].params, **override}
+
+
+def t050_330() -> dict:
+    """t050 with kx123 on all 330 images, per image (the mean of seeds 0-2), from the stored runs."""
+    first = load(STUDY).trials[0]
+    rest = torch.load(HMR / "valid3dpw" / f"{STUDY}_confirm_like17.pt", weights_only=True)
+    out = {}
+    for key in ("one", "karcher"):
+        rows = np.full(330, np.nan)
+        rows[0::5] = first.user_attrs[f"{key}_images"]
+        rows[rest["images"]] = rest[f"current_{key}"].numpy().mean(0)
+        assert not np.isnan(rows).any()
+        out[key] = rows
+    return out
 
 
 def evaluate(model, body, data, images: list, settings: AnnealSettings, device: str, seeds=SEEDS) -> dict:
@@ -155,10 +196,14 @@ def run_study(args, model, body, data, images):
     study = optuna.create_study(study_name=args.study, storage=storage(args.study), direction="minimize",
                                 sampler=sampler, load_if_exists=True)
     if not study.trials:
-        study.enqueue_trial(load(STUDY).trials[REFINE_START].params if args.refine else CURRENT)
+        if args.all:
+            if args.sampler_seed == 0:  # one worker adds the first trial
+                study.enqueue_trial(all_start())
+        else:
+            study.enqueue_trial(load(STUDY).trials[REFINE_START].params if args.refine else CURRENT)
 
     def objective(trial):
-        params = (suggest_refine if args.refine else suggest)(trial)
+        params = (suggest_all if args.all else suggest_refine if args.refine else suggest)(trial)
         r = evaluate(model, body, data, images, settings_of(params), args.device, args.seeds)
         trial.set_user_attr("one_by_seed", r["one"].mean(1).tolist())
         trial.set_user_attr("karcher_by_seed", r["karcher"].mean(1).tolist())
@@ -178,7 +223,8 @@ def summary(study_name: str):
     from optuna.trial import TrialState
     study = load(study_name)
     done = [t for t in study.trials if t.state == TrialState.COMPLETE]
-    print(f"{study_name}: {len(done)} trials done; 3DPW validation, 66 choice images, seeds 0-2; mm\n")
+    print(f"{study_name}: {len(done)} trials done; 3DPW validation, {330 if study_name == ALL else 66} images, "
+          "seeds 0-2; mm\n")
     print(f"{'#':>3s} {'one fit':>8s} {'Karcher':>8s} {'MPJPE':>7s} {'min':>5s}  T     N  until sigma_y lambda")
     first = done[0] if done and done[0].number == 0 else None
     top = sorted(done, key=lambda t: t.value)[:12]
@@ -187,8 +233,18 @@ def summary(study_name: str):
         print(f"{t.number:3d} {t.value:8.2f} {np.mean(a['karcher_by_seed']):8.2f} {np.mean(a['mpjpe_by_seed']):7.2f} "
               f"{a['minutes']:5.1f}  {p['temperature']:.2f} {p['explore_particles']:3d} {p['explore_until']:.2f}  "
               f"{p['sigma_y']:.3f}  {p['weight_power']:.2f}"
-              + (("   <- current (t050)" if study_name == STUDY else f"   <- #{REFINE_START} of {STUDY}")
-                 if t is first else ""))
+              + ((f"   <- #{ALL_START[0]} of {STUDY}, sigma_y 0.1" if study_name == ALL else "   <- current (t050)"
+                  if study_name == STUDY else f"   <- #{REFINE_START} of {STUDY}") if t is first else ""))
+    if study_name == ALL and done:
+        best, ref = study.best_trial, t050_330()
+        print(f"t050 on the 330: one fit {ref['one'].mean():.2f}, Karcher {ref['karcher'].mean():.2f}")
+        for label, key in (("one fit", "one_images"), ("Karcher", "karcher_images")):
+            diff = np.array(best.user_attrs[key]) - ref[key.split("_")[0]]
+            print(f"best (#{best.number}) - t050, {label}: {interval(diff)} (on the images it was chosen on)")
+        gain = best.value - ref["one"].mean()
+        print(f"rule: {'EHF, once, with #' + str(best.number) if gain < -MARGIN else 'no EHF; t050 stays'} "
+              f"(best - t050 {gain:+.2f} mm; it must be below -{MARGIN})")
+        return
     if first:
         best = study.best_trial
         for label, key in (("one fit", "one_images"), ("Karcher", "karcher_images")):
@@ -215,6 +271,7 @@ def main():
     parser.add_argument("--set", nargs="+", default=[], metavar="KEY=VALUE",
                         help="--confirm: override settings of the trial (floats)")
     parser.add_argument("--refine", action="store_true", help="the refining study (its own database)")
+    parser.add_argument("--all", action="store_true", help="the study on all 330 images (its own database)")
     parser.add_argument("--summary", action="store_true")
     parser.add_argument("--limit", type=int, help="first n images (smoke tests only)")
     parser.add_argument("--steps", type=int, help="anneal steps (smoke tests only)")
@@ -222,11 +279,13 @@ def main():
     args = parser.parse_args()
     if args.refine and args.study == STUDY:
         args.study = REFINE
+    if args.all and args.study == STUDY:
+        args.study = ALL
     if args.summary:
         return summary(args.study)
     data = load_valid(VALID)
     grid = set(range(0, len(data), 5))
-    images = [i for i in range(len(data)) if (i in grid) != args.confirm][:args.limit]
+    images = [i for i in range(len(data)) if args.all or (i in grid) != args.confirm][:args.limit]
     body = SMPLX(device=args.device)
     name = args.control or "kx123"
     model = load_model(Path(MODELS[name]).expanduser(), device=args.device, weights="weights_ema")
