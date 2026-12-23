@@ -40,6 +40,18 @@ and row 3 (trial 14 with N = 16: on the 330 within 1 mm of trial 14, +0.20 one f
     kx123_330_14_n16
     sh explore/hmr/anneal_ehf.sh ~/data/experiments/hmr/anneal_ehf kx123_330_14_n16
 
+And #14 with the shape prior at the baselines' weight (agreed on 2026-12-23): shape_weight 50 px^2, the weight of
+|beta|^2 against the data term in px^2 in D-Flow, PoseD-Flow and DPoser's last stage (ours, N(0, I), weighs 172 px^2 on
+3DPW validation and 300 on EHF). The session "hmr improvement" found that with the camera frozen the anneal keeps the
+body too small and leans the legs towards the camera instead; weight 50 fixed it with fact_RDW s10 at t050 (264 3DPW
+validation images: one particle -3.76 mm, legs lean +10.2 -> +3.8 deg). The weight is not chosen on our data.
+    kx123_330_14_w50  kx123_330_14 with shape_weight 50
+Rule, fixed before the run: on all 330 3DPW validation images at seed 0, against kx123_330_14 at seed 0 (both by
+`run --valid`, ~/data/experiments/hmr/valid3dpw/anneal_330_14/), it goes to the EHF test, once (seeds 0-2), if its
+Karcher mean is lower, the 95% interval of the paired difference below 0. One fit, MPJPE and the lean are recorded.
+    python explore/hmr/anneal_ehf.py run --setting kx123_330_14_w50 --seed 0 --valid ~/data/hmr_valid/3dpw_valid_330.pt --device cuda:0 --out ~/data/experiments/hmr/valid3dpw/anneal_330_14
+    python explore/hmr/anneal_ehf.py compare ~/data/experiments/hmr/valid3dpw/anneal_330_14/kx123_330_14_s0.pt ~/data/experiments/hmr/valid3dpw/anneal_330_14/kx123_330_14_w50_s0.pt
+
 run writes <out>/<setting>_s<seed>.pt (per particle the fits, metrics, S; the metrics of the Karcher mean) and refuses
 to overwrite. --valid <file> (with --limit n) runs on a validation set instead: for timing.
 """
@@ -75,7 +87,8 @@ CHOSEN = {"smc_t050": (8, dict(**SMC, temperature=0.5)),  # chosen on validation
               "temperature": 0.3340227956708541, "explore_particles": 64, "explore_until": 0.25087910054640206,
               "sigma_y": 0.11329737393432493, "weight_power": 0.20831816678074452}))}
 CHOSEN["kx123_330_14_n16"] = (8, {**CHOSEN["kx123_330_14"][1], "explore_particles": 16})  # row 3 of the rule
-MODEL_OF = {"kx123_330_14": KX123, "kx123_330_14_n16": KX123}  # the prior of a setting; MODEL otherwise
+CHOSEN["kx123_330_14_w50"] = (8, {**CHOSEN["kx123_330_14"][1], "shape_weight": 50.0})  # the baselines' shape weight
+MODEL_OF = {"kx123_330_14": KX123, "kx123_330_14_n16": KX123, "kx123_330_14_w50": KX123}  # MODEL otherwise
 WEIGHT = 10.0  # T_w of the weighted mean, chosen on validation
 SEEDS = (0, 1, 2)
 STORED = "~/data/experiments/hmr"
@@ -257,6 +270,35 @@ def table(args):
                                                           for key in ("pa_mpvpe", "mpjpe")))
 
 
+def compare(args):
+    """Two runs of `run --valid` on the same images and seed: the second minus the first, paired over the images (mean
+    [95% interval]): one fit (the particles' mean of PA-MPJPE), the Karcher mean, MPJPE of one fit, the lean of one fit
+    (pitch error, deg: anneal_polish.pitch_error, (torso - legs) / 2 against the truth) and |beta|."""
+    from anneal_polish import pitch_error
+    from hp.hmr.body import SMPLX
+    runs = [torch.load(Path(f).expanduser(), map_location="cpu", weights_only=True) for f in (args.first, args.second)]
+    assert runs[0]["names"] == runs[1]["names"] and runs[0]["seed"] == runs[1]["seed"]
+    data = load_valid(args.valid)
+    assert data.names == runs[0]["names"]
+    body, gt = SMPLX(device="cpu"), data.joints[:, :22].double()
+
+    def summary(r):
+        k, n = r["fits"]["root"].shape[:2]
+        flat = {key: r["fits"][key].reshape(k * n, *r["fits"][key].shape[2:]).float() for key in FIT}
+        return {"one fit": r["particles"]["pa_mpjpe"].double().mean(0).numpy(),
+                "Karcher": r["karcher"]["pa_mpjpe"].double().numpy(),
+                "MPJPE": r["particles"]["mpjpe"].double().mean(0).numpy(),
+                "pitch": pitch_error(body, flat, gt.repeat(k, 1, 1), False).reshape(k, n).mean(0),
+                "|beta|": r["fits"]["betas"].double().norm(dim=-1).mean(0).numpy()}
+
+    first, second = (summary(r) for r in runs)
+    print(f"{len(data.names)} images, seed {runs[0]['seed']}: {runs[1]['setting']} minus {runs[0]['setting']}")
+    for key in first:
+        print(f"  {key:8s} {first[key].mean():8.2f} -> {second[key].mean():8.2f}  {interval(second[key] - first[key])}")
+    print(f"  |pitch|  {np.abs(first['pitch']).mean():8.2f} -> {np.abs(second['pitch']).mean():8.2f}  "
+          f"{interval(np.abs(second['pitch']) - np.abs(first['pitch']))}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     commands = parser.add_subparsers(dest="command", required=True)
@@ -269,8 +311,12 @@ def main():
     p.add_argument("--limit", type=int, help="first n images (timing)")
     p.add_argument("--out", required=True)
     commands.add_parser("table").add_argument("folder")
+    c = commands.add_parser("compare")
+    c.add_argument("first")
+    c.add_argument("second")
+    c.add_argument("--valid", default="~/data/hmr_valid/3dpw_valid_330.pt")
     args = parser.parse_args()
-    run(args) if args.command == "run" else table(args)
+    {"run": run, "table": table, "compare": compare}[args.command](args)
 
 
 if __name__ == "__main__":

@@ -330,6 +330,39 @@ def test_anneal_moves_the_root_and_the_camera_only_when_asked():
         _toy_anneal(rows=1, joint=True, data_step="adam")
 
 
+def test_anneal_shape_weight_holds_the_shape():
+    from hp.hmr.anneal import AnnealSettings, anneal
+    from hp.models.rsgm import RSGM
+
+    def fitted(**options):
+        torch.manual_seed(0)
+        model = RSGM(19, hidden=(32, 32)).eval()
+        n = 2
+        tau = torch.tensor([[0.0, 0.0, 5.0]]).expand(n, 3)
+        focal, center = torch.full((n,), 1000.0), torch.full((n, 2), 500.0)
+        grow = torch.zeros(n, 10)
+        grow[:, 0] = 2.0  # the keypoints of a body twice as large as the mean along beta 0
+
+        def body(root, pose, betas):
+            return (torch.cat([pose[..., 0], pose[:, :4, :, 1]], 1) * 0.5 @ root.transpose(-1, -2)) \
+                * (1 + 0.25 * betas[:, :1, None])
+
+        pixels = project(body(torch.eye(3).expand(n, 3, 3), torch.eye(3).expand(n, 21, 3, 3), grow) + tau[:, None],
+                         focal, center)
+        keypoints = torch.cat([pixels, torch.ones(n, 25, 1)], -1)
+        settings = AnnealSettings(**{**dict(steps=12, gn_iters=2, data_step="isotropic", start_at=0.3), **options})
+        torch.manual_seed(1)
+        return anneal(model, body, keypoints, torch.zeros(n, 3), torch.zeros(n, 63), torch.zeros(n, 10), tau, focal,
+                      center, settings)
+
+    plain, light, heavy = fitted(), fitted(shape_weight=1e-3), fitted(shape_weight=1e6)
+    assert plain["betas"][:, 0].min() > 1.0 and light["betas"][:, 0].min() > 1.0  # the data grows the body
+    assert heavy["betas"].abs().max() < 0.05  # a heavy prior holds it at the mean
+    assert torch.isfinite(heavy["score"]).all()
+    with pytest.raises(ValueError):
+        fitted(shape_weight=50.0, data_step="adam")
+
+
 def test_anneal_resamples_the_root_with_its_particle():
     # explore_until 0: the last exploring step is the last step, so the result is the drawn particles themselves
     out, trace = _toy_anneal(rows=8, particles=2, explore_particles=8, smc=True, joint=True, explore_until=0.0)
