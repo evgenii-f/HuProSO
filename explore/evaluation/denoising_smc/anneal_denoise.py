@@ -145,7 +145,8 @@ def thomas(diag: torch.Tensor, upper: torch.Tensor, rhs: torch.Tensor) -> torch.
 
 def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, s: AnnealSettings = CHOSEN,
                   stats=None, order: int = 1, prior: bool = True, damping: float = 0.1, iters: int = 100,
-                  trace=None):
+                  trace=None, start=None, polish: int = 0, polish_floor: float = 1.0,
+                  polish_level: float = 0.1, polish_turn: float = 0.1):
     """The K particles [K, G * T, J, 3, 3] (on the model's joints) of G groups of T frames with noisy joints
     y [G, T, 22, 3] (m). inv_var [22] (1/m^2): the velocity term sum_f |J_{f+1} - J_f|^2_W / 2 joins the data step
     and a particle is a whole group (its frames are weighted and resampled together); None: no coupling (give T = 1
@@ -154,7 +155,10 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
     `iters` damped Gauss-Newton passes (Levenberg, damping I / rad^2 about the current pose) from the rest pose, the
     fit of the data and the temporal term alone through the kinematics; one particle comes back. trace: a list that
     gets, per step, sqrt(s), whether refining, x0_tilde of every row [n, J, 3, 3] (before any resampling), the
-    objective per particle and group, and while exploring the ancestors picked [P', G]."""
+    objective per particle and group, and while exploring the ancestors picked [P', G]. polish: after the anneal,
+    that many Newton steps on the anneal's objective data + temporal term - log p_t at the last time t of the
+    anneal (see polish_steps); start
+    [K, G * T, J, 3, 3]: particles to polish instead of annealing."""
     device, dtype = model.device, model.dtype
     # the float64 algebra (precision, Gauss-Newton, weights) on the GPU under CUDA; MPS has no float64: the CPU
     work = device if torch.device(device).type == "cuda" else torch.device("cpu")
@@ -226,14 +230,16 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
                 jac[:, below[j], :, a, :] = -hat(arm) @ (frames[j] @ right[:, a])[:, None]
         return jac.reshape(n, 66, dp), (joints - target).reshape(n, 66)
 
-    def gauss_newton(x, u, precision, target, particles):
+    def gauss_newton(x, u, precision, target, particles, v0=None, max_turn=None):
         """v* [n, dp] and the objective of each group [particles, G] (float64, on `work`) at it; precision
-        [n, dp, dp] float64 on `work`. Rows particle-major: p * frames + g * T + f."""
+        [n, dp, dp] float64 on `work`. Rows particle-major: p * frames + g * T + f. v0: the start (default u);
+        max_turn: rad per step (default the settings')."""
         n = len(x)
         shape = (particles, groups, steps_t)
         y64 = f64(target).reshape(*shape, 66)
         prec = precision.reshape(*shape, dp, dp)
-        v = u.clone()
+        v = (u if v0 is None else v0).clone()
+        turn = s.max_turn if max_turn is None else max_turn
 
         def diff(joints):  # [P, G, T, 66] -> the differences [P, G, T - order, 66]
             return sum(c * joints[:, :, i:steps_t - order + i] for i, c in enumerate(coef))
@@ -293,7 +299,7 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
                 step = -torch.linalg.solve(diag, grad[..., None])[..., 0]
             step = step.reshape(n, dp)
             biggest = step.reshape(n, -1, 3).norm(dim=-1).max(1).values
-            step = (step * (s.max_turn / biggest.clamp_min(1e-12)).clamp(max=1.0)[:, None]).to(device, dtype)
+            step = (step * (turn / biggest.clamp_min(1e-12)).clamp(max=1.0)[:, None]).to(device, dtype)
             best = total(v, e)
             share = torch.zeros(particles, groups, dtype=torch.float64, device=work)
             cuts = LINE if w is None else LINE_TEMPORAL
@@ -322,8 +328,71 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
             stats.setdefault("fit_rms_mm", []).append(float(fit.reshape(frames, 22, 3).norm(dim=-1).mean()) * 1000)
         return x.reshape(1, frames, len(own), 3, 3)
 
+    def finite_score(x, t):
+        """The score [n, J, 3] at x and its Jacobian [n, dp, dp] (float64, on `work`)."""
+        field, jac = score_jacobian(model, x, t)
+        jac = f64(jac)
+        # a row whose score or Jacobian is not finite (seen once on MPS, test 40 mm, 2026-12-23: eigh failed) gets
+        # score 0 and Jacobian 0 (the precision then 1 / s, the data step alone); counted in stats
+        bad = ~(torch.isfinite(jac).all((-1, -2)) & torch.isfinite(field).flatten(1).all(1).to(work))
+        if bool(bad.any()):
+            jac[bad] = 0.0
+            field = torch.where(bad.to(device)[:, None, None], torch.zeros_like(field), field)
+            if stats is not None:
+                stats["nonfinite_rows"] = stats.get("nonfinite_rows", 0) + int(bad.sum())
+        return field, jac
+
+    def prior_step(x, t, s_t):
+        """The score [n, J, 3] at x and the Tweedie precision [n, dp, dp] (float64, on `work`)."""
+        field, jac = finite_score(x, t)
+        try:
+            precision = tweedie_precision(jac, s_t, s.floor)[0]
+        except torch.linalg.LinAlgError:  # finite but eigh failed: once more with the Jacobian rounded to float32
+            precision = tweedie_precision(jac.float().double(), s_t, s.floor)[0]
+            if stats is not None:
+                stats["eigh_retries"] = stats.get("eigh_retries", 0) + 1
+        return field, precision
+
     times = anneal_times(model, s.steps, s.schedule)
     levels = [float(model.s(t)) for t in times]
+
+    def polish_steps(x0, target, particles):
+        """Gauss-Newton steps on S = data + temporal term - log p, as explore/hmr/anneal_polish.py (HMR session,
+        2026-12-23): -log p by its quadratic model at x0 from the score and its Jacobian at the noise level
+        sqrt(s) = polish_level (rad), the curvature -sym(d score) with its eigenvalues clipped from below at
+        polish_floor (rad^-2); each step from v = 0, cut to polish_turn rad per joint, then the line search.
+        Not the Tweedie precision (at least 1 / s, so each step is about s * score: 0.007 deg per step at the last
+        time, smoke 2026-12-23), and not the last time itself: sqrt(s) = 0.0007 rad there, the curvature has
+        eigenvalues down to -4000 and the steps blew up (smoke, floor 1). u = curvature^-1 score, so the step's
+        prior gradient at v = 0 is -score."""
+        n = len(x0)
+        grid = torch.linspace(float(model.eps), 1.0, 200001, dtype=torch.float64)
+        t = grid[(model.s(grid).sqrt() - polish_level).abs().argmin()].to(device, dtype).expand(n)
+        turns = []
+        for i in range(polish):
+            field, jac = finite_score(x0, t)
+            values, vectors = torch.linalg.eigh(-0.5 * (jac + jac.transpose(-1, -2)))
+            values = values.clamp(min=polish_floor)
+            precision = (vectors * values[..., None, :]) @ vectors.transpose(-1, -2)
+            g = f64(field).reshape(n, dp, 1)
+            u = (vectors @ ((vectors.transpose(-1, -2) @ g) / values[..., None]))[..., 0]
+            v, _ = gauss_newton(x0, u.to(device, dtype), precision, target, particles,
+                                v0=torch.zeros(n, dp, device=device, dtype=dtype), max_turn=polish_turn)
+            x0 = exp_frame(x0, v.reshape(n, -1, 3))
+            turns.append(float(v.reshape(n, -1, 3).norm(dim=-1).mean()) * 57.29578)  # mean turn, deg
+        if stats is not None:
+            stats.setdefault("polish_deg", []).append(turns)
+        return x0
+
+    if start is not None:
+        particles = len(start)
+        x0 = start.reshape(-1, len(own), 3, 3).to(device, dtype)
+        target = y.reshape(frames, 22, 3).to(device, dtype).repeat(particles, 1, 1)
+        x0 = polish_steps(x0, target, particles)
+        if stats is not None:
+            fit = vmap(residual)(torch.zeros(len(x0), dp, device=device, dtype=dtype), x0, target)
+            stats.setdefault("fit_rms_mm", []).append(float(fit.reshape(len(x0), 22, 3).norm(dim=-1).mean()) * 1000)
+        return x0.reshape(particles, frames, len(own), 3, 3)
     until = s.explore_until if s.explore_until is not None else s.sigma_data
     exploring = sum(level ** 0.5 > until for level in levels[:-1])
     particles = explorers
@@ -338,22 +407,7 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
     for step, (t64, s_t, s_next) in enumerate(zip(times[:-1], levels[:-1], levels[1:])):
         t = t64.to(device, dtype).expand(n)
         refine = step >= exploring
-        field, jac = score_jacobian(model, x, t)
-        jac = f64(jac)
-        # a row whose score or Jacobian is not finite (seen once on MPS, test 40 mm, 2026-12-23: eigh failed) gets
-        # score 0 and Jacobian 0 (the precision then 1 / s, the data step alone); counted in stats
-        bad = ~(torch.isfinite(jac).all((-1, -2)) & torch.isfinite(field).flatten(1).all(1).to(work))
-        if bool(bad.any()):
-            jac[bad] = 0.0
-            field = torch.where(bad.to(device)[:, None, None], torch.zeros_like(field), field)
-            if stats is not None:
-                stats["nonfinite_rows"] = stats.get("nonfinite_rows", 0) + int(bad.sum())
-        try:
-            precision = tweedie_precision(jac, s_t, s.floor)[0]
-        except torch.linalg.LinAlgError:  # finite but eigh failed: once more with the Jacobian rounded to float32
-            precision = tweedie_precision(jac.float().double(), s_t, s.floor)[0]
-            if stats is not None:
-                stats["eigh_retries"] = stats.get("eigh_retries", 0) + 1
+        field, precision = prior_step(x, t, s_t)
         u = (s_t * field).reshape(n, dp)
         v, objective = gauss_newton(x, u, precision, target, particles)
         x0_hat, x0 = exp_frame(x, u.reshape(n, -1, 3)), exp_frame(x, v.reshape(n, -1, 3))
@@ -395,6 +449,8 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
         stats["exploring_steps"] = exploring
         fit = vmap(residual)(torch.zeros(n, dp, device=device, dtype=dtype), x0, target)
         stats.setdefault("fit_rms_mm", []).append(float(fit.reshape(n, 22, 3).norm(dim=-1).mean()) * 1000)
+    if polish:
+        x0 = polish_steps(x0, target, particles)
     return x0.reshape(s.particles, frames, len(own), 3, 3)
 
 
@@ -420,6 +476,12 @@ def main() -> int:
                         help="test: the 190 HumanEva chunks, once per row (W still from validation)")
     parser.add_argument("--model", type=Path, default=PRIOR, help="the prior's run folder (default fact_RDW s10)")
     parser.add_argument("--scale", type=float, default=1.0, help="factor on the temporal weights W")
+    parser.add_argument("--polish", type=int, default=0, help="Newton steps on S at the last time after the anneal")
+    parser.add_argument("--polish-floor", type=float, default=1.0, help="lowest prior curvature (rad^-2) in --polish")
+    parser.add_argument("--polish-level", type=float, default=0.1, help="sqrt(s) (rad) of the score in --polish")
+    parser.add_argument("--polish-turn", type=float, default=0.1, help="largest turn (rad) per --polish step")
+    parser.add_argument("--start", type=Path, default=None,
+                        help="a run folder whose particles are polished instead of annealed (needs --polish)")
     parser.add_argument("--weights", default="weights", help="weights file of --model (kx123: weights_ema)")
     parser.add_argument("--device", default="mps")
     parser.add_argument("--seed", type=int, default=0)
@@ -461,6 +523,16 @@ def main() -> int:
             what.update(model=str(args.model.expanduser()), weights=args.weights)  # the default has no such keys
         if args.scale != 1.0:
             what.update(scale=args.scale)
+        polished = None
+        if args.polish:
+            what.update(polish=args.polish, polish_floor=args.polish_floor, polish_level=args.polish_level,
+                        polish_turn=args.polish_turn, start=None if args.start is None else str(args.start.expanduser()))
+        if args.start is not None:
+            if not args.polish or args.temporal == "none":
+                raise SystemExit("--start needs --polish and a temporal term")
+            polished = torch.load(args.start.expanduser() / f"{args.split}_{mm}mm.pt", weights_only=True)["particles"]
+            if polished.shape[1] < len(flat):
+                raise SystemExit(f"{args.start}: fewer frames than asked")
         stats = {}
         if file.is_file():
             saved = torch.load(file, weights_only=True)
@@ -477,8 +549,13 @@ def main() -> int:
                 print(f"  {mm} mm: resumed after {done_groups} groups", flush=True)
             start, seconds = time.time(), before
             for lo in range(done_groups, len(groups), per_batch):
+                frames_per = gt.shape[1]
+                first = None if polished is None else polished[:, lo * frames_per:(lo + per_batch) * frames_per]
                 parts.append(anneal_chunks(model, skeleton, groups[lo:lo + per_batch], mm / 1000, inv_var,
-                                           s=settings, stats=stats, order=order, prior=not args.no_prior).cpu())
+                                           s=settings, stats=stats, order=order, prior=not args.no_prior,
+                                           start=first, polish=args.polish,
+                                           polish_floor=args.polish_floor, polish_level=args.polish_level,
+                                           polish_turn=args.polish_turn).cpu())
                 done_groups = min(lo + per_batch, len(groups))
                 seconds = before + time.time() - start
                 torch.save(dict(particles=torch.cat(parts, 1), groups=done_groups, seconds=seconds, stats=stats,
