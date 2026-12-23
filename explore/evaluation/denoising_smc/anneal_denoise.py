@@ -146,7 +146,7 @@ def thomas(diag: torch.Tensor, upper: torch.Tensor, rhs: torch.Tensor) -> torch.
 def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, s: AnnealSettings = CHOSEN,
                   stats=None, order: int = 1, prior: bool = True, damping: float = 0.1, iters: int = 100,
                   trace=None, start=None, polish: int = 0, polish_floor: float = 1.0,
-                  polish_level: float = 0.1, polish_turn: float = 0.1):
+                  polish_level: float = 0.1, polish_turn: float = 0.1, init=None, sds_window=None):
     """The K particles [K, G * T, J, 3, 3] (on the model's joints) of G groups of T frames with noisy joints
     y [G, T, 22, 3] (m). inv_var [22] (1/m^2): the velocity term sum_f |J_{f+1} - J_f|^2_W / 2 joins the data step
     and a particle is a whole group (its frames are weighted and resampled together); None: no coupling (give T = 1
@@ -158,7 +158,12 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
     objective per particle and group, and while exploring the ancestors picked [P', G]. polish: after the anneal,
     that many Newton steps on the anneal's objective data + temporal term - log p_t at the last time t of the
     anneal (see polish_steps); start
-    [K, G * T, J, 3, 3]: particles to polish instead of annealing."""
+    [K, G * T, J, 3, 3]: particles to polish instead of annealing. init [G * T, J, 3, 3]: the start of the anneal
+    with s.start_at (rad of sqrt(s)): init times IGSO(3) noise of s(t) at that time, instead of uniform rotations at
+    t = 1. sds_window (t_hi, t_lo): no anneal but score distillation with this solver (ablation.py), from init:
+    s.steps steps, t from t_hi down to t_lo (DPoser's linear schedule); each step draws x_t = x exp(noise of s(t)),
+    takes the Tweedie mean x0_hat of x_t and makes the Gauss-Newton data step about x with the prior term
+    |log(x^T x0_hat) - v|^2 / (2 s(t)) (the Tweedie precision with H = 0); one particle."""
     device, dtype = model.device, model.dtype
     # the float64 algebra (precision, Gauss-Newton, weights) on the GPU under CUDA; MPS has no float64: the CPU
     work = device if torch.device(device).type == "cuda" else torch.device("cpu")
@@ -353,7 +358,7 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
                 stats["eigh_retries"] = stats.get("eigh_retries", 0) + 1
         return field, precision
 
-    times = anneal_times(model, s.steps, s.schedule)
+    times = anneal_times(model, s.steps, s.schedule, s.start_at)
     levels = [float(model.s(t)) for t in times]
 
     def polish_steps(x0, target, particles):
@@ -384,6 +389,26 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
             stats.setdefault("polish_deg", []).append(turns)
         return x0
 
+    if sds_window is not None:
+        x = init.reshape(frames, len(own), 3, 3).to(device, dtype)
+        target = y.reshape(frames, 22, 3).to(device, dtype)
+        t_hi, t_lo = sds_window
+        for i in range(s.steps):
+            tt = t_lo + (s.steps - i - 1) / s.steps * (t_hi - t_lo)
+            t64 = torch.tensor(tt, dtype=torch.float64)
+            s_t = float(model.s(t64))
+            x_t = exp_frame(x, _igso3_noise(model, s_t, (frames, len(own))).to(dtype))
+            with torch.no_grad():
+                field = model.score(x_t, t64.to(device, dtype).expand(frames))
+            x0_hat = exp_frame(x_t, s_t * field)
+            u = roma.rotmat_to_rotvec(x.transpose(-1, -2) @ x0_hat).reshape(frames, dp)
+            precision = torch.eye(dp, dtype=torch.float64, device=work).expand(frames, dp, dp) / s_t
+            v, _ = gauss_newton(x, u, precision, target, 1, v0=torch.zeros_like(u))
+            x = exp_frame(x, v.reshape(frames, -1, 3))
+        if stats is not None:
+            fit = vmap(residual)(torch.zeros(frames, dp, device=device, dtype=dtype), x, target)
+            stats.setdefault("fit_rms_mm", []).append(float(fit.reshape(frames, 22, 3).norm(dim=-1).mean()) * 1000)
+        return x.reshape(1, frames, len(own), 3, 3)
     if start is not None:
         particles = len(start)
         x0 = start.reshape(-1, len(own), 3, 3).to(device, dtype)
@@ -398,7 +423,11 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
     particles = explorers
     n = particles * frames
     target = y.reshape(frames, 22, 3).to(device, dtype).repeat(explorers, 1, 1)
-    x = roma.random_rotmat(n * len(own), device=device, dtype=dtype).reshape(n, len(own), 3, 3)
+    if init is None:
+        x = roma.random_rotmat(n * len(own), device=device, dtype=dtype).reshape(n, len(own), 3, 3)
+    else:  # the start pose times IGSO(3) noise of s at the first time (s.start_at)
+        x = exp_frame(init.reshape(frames, len(own), 3, 3).to(device, dtype).repeat(explorers, 1, 1, 1),
+                      _igso3_noise(model, levels[0], (n, len(own))).to(dtype))
     log_weight = torch.zeros(explorers, groups, dtype=torch.float64, device=work)
     potential = torch.zeros_like(log_weight)
     resampled = 0
