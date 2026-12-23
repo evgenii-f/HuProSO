@@ -52,6 +52,15 @@ Rule, fixed before the run: on all 330 3DPW validation images at seed 0, against
 Karcher mean is lower, the 95% interval of the paired difference below 0. One fit, MPJPE and the lean are recorded.
     python explore/hmr/anneal_ehf.py run --setting kx123_330_14_w50 --seed 0 --valid ~/data/hmr_valid/3dpw_valid_330.pt --device cuda:0 --out ~/data/experiments/hmr/valid3dpw/anneal_330_14
     python explore/hmr/anneal_ehf.py compare ~/data/experiments/hmr/valid3dpw/anneal_330_14/kx123_330_14_s0.pt ~/data/experiments/hmr/valid3dpw/anneal_330_14/kx123_330_14_w50_s0.pt
+It passed (Karcher -2.40 [-3.48, -1.34]); on EHF MPJPE fell by 16.34 mm. Then a grid over the weight (agreed on
+2026-12-23), validation only: --shape-weight w for w in 6, 12, 25, 100 (50 is the row above), #14 otherwise, seeds 0
+and 1, all 330 3DPW validation images (explore/hmr/anneal_shape_grid.sh). Rule, fixed before the runs: per image the
+Karcher mean's PA-MPJPE averaged over the two seeds; the weight with the lowest mean is chosen. If it is not 50, it
+goes to the EHF test once (seeds 0-2) only if its paired difference to 50 has a 95% interval below 0; otherwise 50
+stays and EHF is not run. One fit, MPJPE, the lean and |beta| are recorded only.
+    SEEDS="0 1" sh explore/hmr/anneal_shape_grid.sh ~/data/experiments/hmr/valid3dpw/anneal_330_14 6 12 50
+    SEEDS="0 1" sh explore/hmr/anneal_shape_grid.sh ~/data/experiments/hmr/valid3dpw/anneal_330_14 25 100
+    python explore/hmr/anneal_ehf.py compare --seeds 0,1 ~/data/experiments/hmr/valid3dpw/anneal_330_14/kx123_330_14_w{50,6,12,25,100}_s{}.pt
 
 run writes <out>/<setting>_s<seed>.pt (per particle the fits, metrics, S; the metrics of the Karcher mean) and refuses
 to overwrite. --valid <file> (with --limit n) runs on a validation set instead: for timing.
@@ -120,7 +129,8 @@ def mean_fit(fits: dict, weights: torch.Tensor = None) -> dict:
 
 
 def run(args):
-    out = Path(args.out).expanduser() / f"{args.setting}_s{args.seed}.pt"
+    name = args.setting if args.shape_weight is None else f"{args.setting}_w{args.shape_weight:g}"
+    out = Path(args.out).expanduser() / f"{name}_s{args.seed}.pt"
     if out.exists():
         raise SystemExit(f"exists: {out}")
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -128,6 +138,9 @@ def run(args):
     data = data.take(args.limit) if args.limit else data
     rotation = [0.0, 0.0, 0.0] if args.valid else EHF_ROTATION
     k, options = {**SETTINGS, **CHOSEN}[args.setting]
+    if args.shape_weight is not None:
+        assert "shape_weight" not in options, f"{args.setting} has a shape weight already"
+        options = {**options, "shape_weight": args.shape_weight}
     settings = AnnealSettings(**options)
     n, explorers = len(data), settings.explore_particles or k
     body = SMPLX(device=args.device)
@@ -135,7 +148,7 @@ def run(args):
     weights = "weights_ema" if (path / "weights_ema.pt").is_file() else "weights"
     model = load_model(path, device=args.device, weights=weights)
     fitter = AnnealFitter(body, FitSettings(camera_lr=0.1), model, settings)
-    print(args.setting, settings, f"{n} images, {k} particles, seed {args.seed}", flush=True)
+    print(name, settings, f"{n} images, {k} particles, seed {args.seed}", flush=True)
     torch.manual_seed(args.seed)
     size = max(1, args.rows // explorers)  # images per batch
     tic, parts, metrics = time.time(), [], []
@@ -152,10 +165,11 @@ def run(args):
     join = lambda found: {key: torch.cat([p[key] for p in found], 1) for key in found[0]}
     fits, particles = join(parts), join(metrics)
     mean = score(body, mean_fit(fits), data, rotation)
-    torch.save({"setting": args.setting, "settings": dataclasses.asdict(settings), "seed": args.seed,
-                "model": str(path),
+    part = out.parent / (out.name + ".part")  # written whole, then renamed
+    torch.save({"setting": name, "settings": dataclasses.asdict(settings), "seed": args.seed, "model": str(path),
                 "weights": weights, "names": data.names, "minutes": minutes, "fits": fits, "particles": particles,
-                "karcher": mean}, out)
+                "karcher": mean}, part)
+    part.replace(out)
     print(f"{minutes:.1f} min | PA-MPJPE (mm): one particle {particles['pa_mpjpe'].mean():.2f}, Karcher mean "
           f"{mean['pa_mpjpe'].mean():.2f}\nwritten {out}", flush=True)
 
@@ -272,20 +286,21 @@ def table(args):
 
 
 def compare(args):
-    """Two runs on the same images, the second minus the first, paired over the images (mean [95% interval]): one fit
+    """Runs on the same images, each later one minus the first, paired over the images (mean [95% interval]): one fit
     (the particles' mean of PA-MPJPE), the Karcher mean, MPJPE of one fit (and PA-MPVPE where stored), the lean of one
-    fit (pitch error, deg: anneal_polish.pitch_error, (torso - legs) / 2 against the truth) and |beta|. Two files of
-    `run --valid` at one seed, or two EHF patterns with {} for the seed (seeds 0-2, averaged over the seeds):
-    python explore/hmr/anneal_ehf.py compare ~/data/experiments/hmr/anneal_ehf/kx123_330_14_s{}.pt ~/data/experiments/hmr/anneal_ehf/kx123_330_14_w50_s{}.pt
+    fit (pitch error, deg: anneal_polish.pitch_error, (torso - legs) / 2 against the truth) and |beta|. Files of
+    `run --valid`, or EHF runs (--ehf); a path with {} stands for the seeds (--seeds; EHF: 0-2), averaged per image:
+    python explore/hmr/anneal_ehf.py compare --ehf ~/data/experiments/hmr/anneal_ehf/kx123_330_14_s{}.pt ~/data/experiments/hmr/anneal_ehf/kx123_330_14_w50_s{}.pt
     """
     from anneal_polish import pitch_error
     from hp.hmr.body import SMPLX
-    ehf = "{}" in args.first
-    seeds = SEEDS if ehf else (None,)
-    runs = [[torch.load(Path(f.format(seed) if ehf else f).expanduser(), map_location="cpu", weights_only=True)
-             for seed in seeds] for f in (args.first, args.second)]
+    ehf = args.ehf
+    seeds = args.seeds or (list(SEEDS) if ehf else [None])
+    files = [args.first] + args.others
+    runs = [[torch.load(Path(f.format(seed) if "{}" in f else f).expanduser(), map_location="cpu", weights_only=True)
+             for seed in seeds] for f in files]
     assert all(r["names"] == runs[0][0]["names"] for found in runs for r in found)
-    assert ehf or runs[0][0]["seed"] == runs[1][0]["seed"]
+    assert all([r["seed"] for r in found] == [r["seed"] for r in runs[0]] for found in runs), "other seeds"
     body = SMPLX(device="cpu")
     if ehf:
         data = load_ehf(KEYPOINTS, IMAGES)
@@ -313,13 +328,16 @@ def compare(args):
         each = [summary(r) for r in found]
         return {key: np.mean([e[key] for e in each], 0) for key in each[0]}
 
-    first, second = (over_seeds(found) for found in runs)
-    where = "EHF, seeds 0-2" if ehf else f"seed {runs[0][0]['seed']}"
-    print(f"{len(data.names)} images, {where}: {runs[1][0]['setting']} minus {runs[0][0]['setting']}")
-    for key in first:
-        print(f"  {key:8s} {first[key].mean():8.2f} -> {second[key].mean():8.2f}  {interval(second[key] - first[key])}")
-    print(f"  |pitch|  {np.abs(first['pitch']).mean():8.2f} -> {np.abs(second['pitch']).mean():8.2f}  "
-          f"{interval(np.abs(second['pitch']) - np.abs(first['pitch']))}")
+    first = over_seeds(runs[0])
+    where = ("EHF" if ehf else "3DPW validation") + ", seeds " + " ".join(str(r["seed"]) for r in runs[0])
+    for found in runs[1:]:
+        second = over_seeds(found)
+        print(f"{len(data.names)} images, {where}: {found[0]['setting']} minus {runs[0][0]['setting']}")
+        for key in first:
+            print(f"  {key:8s} {first[key].mean():8.2f} -> {second[key].mean():8.2f}  "
+                  f"{interval(second[key] - first[key])}")
+        print(f"  |pitch|  {np.abs(first['pitch']).mean():8.2f} -> {np.abs(second['pitch']).mean():8.2f}  "
+              f"{interval(np.abs(second['pitch']) - np.abs(first['pitch']))}")
 
 
 def main():
@@ -333,10 +351,14 @@ def main():
     p.add_argument("--valid", help="a validation set instead of EHF (timing)")
     p.add_argument("--limit", type=int, help="first n images (timing)")
     p.add_argument("--out", required=True)
+    p.add_argument("--shape-weight", type=float, help="the setting with this shape weight (px^2); named <setting>_w<w>")
     commands.add_parser("table").add_argument("folder")
     c = commands.add_parser("compare")
     c.add_argument("first")
-    c.add_argument("second")
+    c.add_argument("others", nargs="+")
+    c.add_argument("--ehf", action="store_true", help="EHF runs (default: 3DPW validation)")
+    c.add_argument("--seeds", type=lambda v: [int(x) for x in v.split(",")],
+                   help="the seeds a {} in a path stands for, e.g. 0,1 (EHF: 0,1,2)")
     c.add_argument("--valid", default="~/data/hmr_valid/3dpw_valid_330.pt")
     args = parser.parse_args()
     {"run": run, "table": table, "compare": compare}[args.command](args)
