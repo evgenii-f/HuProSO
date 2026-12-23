@@ -31,6 +31,12 @@ protocol, the published rows and SDS "ours" are from there).
 - **Not better than everything.** Our SDS with the filters and the averaging of similar frames chosen on validation is
   still better on the test at 100 mm (24.47 / 37.17 mm), and DPoser and SDS with tuned weights and a filter (12-06)
   have 2.7-2.8 mm better MPVPE. The comparison without filters is the one this line makes.
+- **2026-12-23, ablation (validation): the anneal from high noise is part of the gain, not only the solver and the
+  term.** With the same solver, term and 100 network calls: the full anneal against the same anneal started at small
+  noise from the fit without prior is −1.69 [−1.92, −1.44] / −4.42 mm (MPJPE / MPVPE) at 100 mm and +0.11 [+0.06,
+  +0.16] / −1.45 mm at 40 mm, so the rule (both levels) fails only on 40 mm MPJPE. SDS with this solver and the
+  Tweedie weight 1/s is worse than no prior at all (+5.5 / +7.6 mm). At 40 mm the solver and term alone already beat
+  DPoser and our SDS by 2.3 / 1.7 mm of MPJPE (first 100 chunks). See section 11.
 - **Decision.** The adaptive SMC on kx123, (1, 1), is our denoising procedure for the comparison without post-hoc
   filters. Open: the MPVPE at 100 mm, filters on top of the anneal, and the unknown $\sigma$ outside the protocol.
 
@@ -195,6 +201,41 @@ Newton steps on the anneal's objective at $\sqrt{s} = 0.1$ rad (the HMR setting)
 rule (+0.73 / +0.83 mm MPJPE / MPVPE at 40 mm, +1.29 / +2.23 at 100 mm). Gated by the fit residual (gate made after
 seeing those chunks) it gives −0.09 / −0.63 and −0.19 / −0.33 mm; no test run, no decision.
 
+### 11. Is it the anneal? (validation, 2026-12-23, `ablation.py`)
+
+The comparison with the published procedures mixes three things: the term (acceleration against velocity), the
+solver (exact Gauss-Newton against Adam) and the use of the prior (anneal from t = 1 with the Tweedie covariance
+against SDS at small noise). Same solver, term (scale 1), kx123 and 100 network calls in every row, one setting each:
+A no prior (damped Gauss-Newton from the rest pose); B SDS with this solver (from A, t from the top to the bottom of
+our SDS's window, sqrt(s) 0.115-0.045 rad at 40 mm and 0.100-0.088 at 100 mm, a pull to the Tweedie mean of a fresh
+noisy copy with the isotropic weight 1/s); C the anneal from the top of that window, started from A; D the full
+anneal (section 4). Rule, written before B and C ran: the anneal gives an advantage if D − B and D − C are below 0
+with the interval below 0 at both levels.
+
+| row (200 chunks) | 40 mm | 100 mm |
+|---|---|---|
+| A no prior | 17.09 / 36.57 | 33.91 / 57.12 |
+| B SDS, this solver | 22.59 / 43.30 | 41.52 / 68.85 |
+| C anneal at small noise | 16.33 / 34.93 | 31.73 / 53.96 |
+| D full anneal | 16.44 / 33.48 | 30.05 / 49.54 |
+
+| paired, MPJPE / MPVPE (mm) | 40 mm | 100 mm |
+|---|---|---|
+| D − B | −6.15 [−6.56, −5.76] / −9.81 | −11.48 [−12.46, −10.52] / −19.31 |
+| D − C | +0.11 [+0.06, +0.16] / −1.45 [−1.95, −0.94] | −1.69 [−1.92, −1.44] / −4.42 [−5.18, −3.67] |
+| C − B | −6.26 / −8.36 | −9.79 / −14.89 |
+| C − A | −0.76 [−0.81, −0.71] / −1.64 | −2.17 [−2.31, −2.02] / −3.15 |
+| D − A | −0.65 [−0.72, −0.58] / −3.09 | −3.86 [−4.13, −3.59] / −7.57 |
+
+The rule fails on one cell: at 40 mm the full anneal is 0.11 mm of MPJPE behind the anneal at small noise, while
+its MPVPE is 1.45 mm better; at 100 mm the high-noise part adds 1.7 mm of MPJPE and 4.4 mm of MPVPE. The Tweedie
+covariance is what makes the prior help at small noise: with the isotropic pull (B) the prior makes things worse than
+none, by 5.5 / 7.6 mm. B and C cost the same (7-8 min per level on workstation1, the fit A included).
+
+On the first 100 chunks the fit without prior (A) is better than DPoser and our SDS at 40 mm (−2.30 [−2.80, −1.77]
+and −1.68 [−2.19, −1.13] mm of MPJPE) and worse at 100 mm (+1.08 and +2.52): at 40 mm most of the lead over the
+published procedures is the term and the solver; at 100 mm it is the prior, used by the anneal.
+
 ## Conclusions
 
 - An exact second-order data step with an acceleration term turns the anneal from far behind SDS (per frame, velocity)
@@ -202,6 +243,9 @@ seeing those chunks) it gives −0.09 / −0.63 and −0.19 / −0.33 mm; no tes
 - The weight of the term matters chunk by chunk, and the discrepancy principle sets it without the truth: on the test
   −1.0 / −1.6 mm MPJPE and −0.3 / −0.5 mm MPVPE.
 - One particle suffices; the SMC's exploration adds 0.6-0.8 mm of MPVPE only.
+- The anneal from high noise matters at 100 mm (−1.7 mm MPJPE, −4.4 mm MPVPE against starting at small noise) and
+  for MPVPE at 40 mm; the claim "the anneal helps" holds with that 40 mm MPJPE exception (+0.11 mm). At 40 mm the lead
+  over the published procedures is mostly the term and the exact solver.
 - Against the published procedures run as published, without filters: 2.6-2.7 mm better MPJPE than DPoser, 3.4-7.2 mm
   than PoseD-Flow, level MPVPE with DPoser and our SDS at 100 mm, at a cost of the same order as DPoser.
 - Next, if pursued: MPVPE at 100 mm (end bones with one particle), the filters or the similar-frame averaging on top
@@ -215,6 +259,9 @@ seeing those chunks) it gives −0.09 / −0.63 and −0.19 / −0.33 mm; no tes
 - **More was printed on the test than the rows.** `anneal_denoise.py --split test` also prints the anneal with the
   pipeline and with similar frames, and SDS + pipeline as its reference; none of them was chosen. The SDS + pipeline
   numbers are, for RSGM, the test planned (not yet run) in the 11-16 report's 12-17 section: they have now been seen.
+- **The ablation's SDS (B) is one untuned variant** (weight 1/s, our SDS's window). A tuned weight might bring SDS
+  with this solver close to the anneal; that would be a search, not run. "The anneal beats SDS" holds for this
+  variant only.
 - **$\sigma$ is known** (the protocol). In use it would have to be estimated.
 - **One seed** of each run; the validation (HDM05, SFU, MoSh) and the test (HumanEva) differ in motion.
 - **Not with filters.** Our SDS with the validated pipeline is still better on the test at 100 mm (24.47 against 26.53
@@ -227,10 +274,10 @@ seeing those chunks) it gives −0.09 / −0.63 and −0.19 / −0.33 mm; no tes
 - Code: branch `experimental/smc-denoise`, `explore/evaluation/denoising_smc/`: `anneal_denoise.py` (the procedure;
   `--temporal acceleration --particles 1 --explore 1 --model <kx123> --scale s --split valid|test`), `failures.py`,
   `grid.py`, `scale_check.py`, `accel_rows.py` (first-order check), `adaptive.py` (rule and rows, `--split test` with
-  the published rows), `test_rows.py`, `benchmark.py`, `polish.py`; `hp.hmr.anneal` (anneal, Jacobian, Tweedie
+  the published rows), `test_rows.py`, `benchmark.py`, `polish.py`, `ablation.py`; `hp.hmr.anneal` (anneal, Jacobian, Tweedie
   precision); `hp.models.motion_denoising` (`accel` option).
 - Runs (`~/data/experiments/denoising/`, on the Mac): `smc_accel` ((32, 8), s10), `smc_noprior`, `smc_p1_e1` ((1, 1),
   s10), `smc_kx123_p1_e1` (+ `_s025`, `_s010`, each with `_test`), `smc_failures`, `smc_scale`,
-  `smc_kx123_p1_e1_polish`; each has `valid|test_<mm>mm.pt` (key `particles`) and `report.json`; the benchmark
+  `smc_kx123_p1_e1_polish`, `smc_ablation_low`, `smc_ablation_sds`; each has `valid|test_<mm>mm.pt` (key `particles`) and `report.json`; the benchmark
   `benchmark_ws1.json` (copied next to this report) and `.log`.
 - Published rows: `~/data/experiments/denoising/cache/<label>/test_<mm>mm.pt`.
