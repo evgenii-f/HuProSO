@@ -54,6 +54,21 @@ sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "explore/noise_expert"),
 CACHE = Path("~/data/experiments/completion/cache/valid").expanduser()
 OUT = Path("~/data/experiments/completion/smc_modes").expanduser()
 V4 = "~/data/AMASS_rotations_v4"
+
+
+def source(split: str, poses: int):
+    """(folder of a row of samples, folder of the rows compared with, true poses [n, 21, 3, 3], name of the split in
+    the titles, its tag in the names of rows, suffix of the output files). valid: V4. test: the first `poses` test poses; a row of
+    fewer than all of them is in test_first<n>, the rows compared with are whole test rows, read up to n."""
+    from hp.evaluation.completion import test_poses, valid_poses
+
+    if split == "valid":
+        return CACHE, CACHE, valid_poses(V4)[:poses], "validation V4", "V4", ""
+    whole = len(test_poses())
+    if poses >= whole:
+        return CACHE.parent, CACHE.parent, test_poses(), f"TEST, all {whole} poses", "T", ""
+    return (CACHE.parent / f"test_first{poses}", CACHE.parent, test_poses(n=poses), f"TEST, the first {poses} poses",
+            "T", f"_first{poses}")
 TAUS = (0.0, 0.2, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0)
 CLUSTERS, CLUSTER_TAUS = (2, 3, 4), (0.0, 0.5)
 
