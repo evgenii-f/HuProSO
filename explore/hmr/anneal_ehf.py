@@ -41,10 +41,11 @@ and row 3 (trial 14 with N = 16: on the 330 within 1 mm of trial 14, +0.20 one f
     sh explore/hmr/anneal_ehf.sh ~/data/experiments/hmr/anneal_ehf kx123_330_14_n16
 
 And #14 with the shape prior at the baselines' weight (agreed on 2026-12-23): shape_weight 50 px^2, the weight of
-|beta|^2 against the data term in px^2 in D-Flow, PoseD-Flow and DPoser's last stage (ours, N(0, I), weighs 172 px^2 on
-3DPW validation and 300 on EHF). The session "hmr improvement" found that with the camera frozen the anneal keeps the
-body too small and leans the legs towards the camera instead; weight 50 fixed it with fact_RDW s10 at t050 (264 3DPW
-validation images: one particle -3.76 mm, legs lean +10.2 -> +3.8 deg). The weight is not chosen on our data.
+|beta|^2 against the data term in px^2 in PoseD-Flow's body stage and our D-Flow rows (DPoser's SMPLify steps it from
+2500 to 4 px^2 over five stages; ours, N(0, I), weighs 172 px^2 on 3DPW validation and 300 on EHF). The session
+"hmr improvement" found that with the camera frozen the anneal keeps the body too small and leans the legs towards
+the camera instead; weight 50 fixed it with fact_RDW s10 at t050 (264 3DPW validation images: one particle -3.76 mm,
+legs lean +10.2 -> +3.8 deg). The weight is not chosen on our data.
     kx123_330_14_w50  kx123_330_14 with shape_weight 50
 Rule, fixed before the run: on all 330 3DPW validation images at seed 0, against kx123_330_14 at seed 0 (both by
 `run --valid`, ~/data/experiments/hmr/valid3dpw/anneal_330_14/), it goes to the EHF test, once (seeds 0-2), if its
@@ -271,28 +272,50 @@ def table(args):
 
 
 def compare(args):
-    """Two runs of `run --valid` on the same images and seed: the second minus the first, paired over the images (mean
-    [95% interval]): one fit (the particles' mean of PA-MPJPE), the Karcher mean, MPJPE of one fit, the lean of one fit
-    (pitch error, deg: anneal_polish.pitch_error, (torso - legs) / 2 against the truth) and |beta|."""
+    """Two runs on the same images, the second minus the first, paired over the images (mean [95% interval]): one fit
+    (the particles' mean of PA-MPJPE), the Karcher mean, MPJPE of one fit (and PA-MPVPE where stored), the lean of one
+    fit (pitch error, deg: anneal_polish.pitch_error, (torso - legs) / 2 against the truth) and |beta|. Two files of
+    `run --valid` at one seed, or two EHF patterns with {} for the seed (seeds 0-2, averaged over the seeds):
+    python explore/hmr/anneal_ehf.py compare ~/data/experiments/hmr/anneal_ehf/kx123_330_14_s{}.pt ~/data/experiments/hmr/anneal_ehf/kx123_330_14_w50_s{}.pt
+    """
     from anneal_polish import pitch_error
     from hp.hmr.body import SMPLX
-    runs = [torch.load(Path(f).expanduser(), map_location="cpu", weights_only=True) for f in (args.first, args.second)]
-    assert runs[0]["names"] == runs[1]["names"] and runs[0]["seed"] == runs[1]["seed"]
-    data = load_valid(args.valid)
-    assert data.names == runs[0]["names"]
-    body, gt = SMPLX(device="cpu"), data.joints[:, :22].double()
+    ehf = "{}" in args.first
+    seeds = SEEDS if ehf else (None,)
+    runs = [[torch.load(Path(f.format(seed) if ehf else f).expanduser(), map_location="cpu", weights_only=True)
+             for seed in seeds] for f in (args.first, args.second)]
+    assert all(r["names"] == runs[0][0]["names"] for found in runs for r in found)
+    assert ehf or runs[0][0]["seed"] == runs[1][0]["seed"]
+    body = SMPLX(device="cpu")
+    if ehf:
+        data = load_ehf(KEYPOINTS, IMAGES)
+        with torch.no_grad():
+            verts = data.vertices @ roma.rotvec_to_rotmat(torch.tensor(EHF_ROTATION, dtype=torch.float32)).T
+            gt = body.body_joints(verts).double()
+    else:
+        data = load_valid(args.valid)
+        gt = data.joints[:, :22].double()
+    assert data.names == runs[0][0]["names"]
 
     def summary(r):
         k, n = r["fits"]["root"].shape[:2]
         flat = {key: r["fits"][key].reshape(k * n, *r["fits"][key].shape[2:]).float() for key in FIT}
-        return {"one fit": r["particles"]["pa_mpjpe"].double().mean(0).numpy(),
-                "Karcher": r["karcher"]["pa_mpjpe"].double().numpy(),
-                "MPJPE": r["particles"]["mpjpe"].double().mean(0).numpy(),
-                "pitch": pitch_error(body, flat, gt.repeat(k, 1, 1), False).reshape(k, n).mean(0),
-                "|beta|": r["fits"]["betas"].double().norm(dim=-1).mean(0).numpy()}
+        out = {"one fit": r["particles"]["pa_mpjpe"].double().mean(0).numpy(),
+               "Karcher": r["karcher"]["pa_mpjpe"].double().numpy(),
+               "MPJPE": r["particles"]["mpjpe"].double().mean(0).numpy()}
+        if "pa_mpvpe" in r["particles"]:
+            out["PA-MPVPE"] = r["particles"]["pa_mpvpe"].double().mean(0).numpy()
+        out["pitch"] = pitch_error(body, flat, gt.repeat(k, 1, 1), ehf).reshape(k, n).mean(0)
+        out["|beta|"] = r["fits"]["betas"].double().norm(dim=-1).mean(0).numpy()
+        return out
 
-    first, second = (summary(r) for r in runs)
-    print(f"{len(data.names)} images, seed {runs[0]['seed']}: {runs[1]['setting']} minus {runs[0]['setting']}")
+    def over_seeds(found):
+        each = [summary(r) for r in found]
+        return {key: np.mean([e[key] for e in each], 0) for key in each[0]}
+
+    first, second = (over_seeds(found) for found in runs)
+    where = "EHF, seeds 0-2" if ehf else f"seed {runs[0][0]['seed']}"
+    print(f"{len(data.names)} images, {where}: {runs[1][0]['setting']} minus {runs[0][0]['setting']}")
     for key in first:
         print(f"  {key:8s} {first[key].mean():8.2f} -> {second[key].mean():8.2f}  {interval(second[key] - first[key])}")
     print(f"  |pitch|  {np.abs(first['pitch']).mean():8.2f} -> {np.abs(second['pitch']).mean():8.2f}  "

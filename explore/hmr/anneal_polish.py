@@ -54,6 +54,16 @@ Outcome: 264 images, polish kept for 92% of the particles, one fit -8.93 [-10.41
     PYTHONPATH=src python explore/hmr/anneal_polish.py ehf --level 0.1 --steps 8 --gate
     PYTHONPATH=src python explore/hmr/anneal_polish.py valid --images other --level 0.1 --steps 8 --ranks  # and ehf
     PYTHONPATH=src python explore/hmr/anneal_polish.py valid --images other --level 0.1 --steps 8 --baselines
+Other stored fits of the 330 (explore/hmr/anneal_ehf.py run --valid, e.g. the EHF setting kx123_330_14 on 3DPW, a
+diagnostic of 2026-12-23: is the EHF loss the data or the anneal setting?) with --fits <file>; outputs carry its stem:
+    PYTHONPATH=src python explore/hmr/anneal_polish.py valid --images other --level 0.1 --steps 8 --fits <file>
+    PYTHONPATH=src python explore/hmr/anneal_polish.py valid --images other --level 0.1 --steps 8 --gate --fits <file>
+On EHF --fits is a pattern with {} for the seed. t050's EHF row (smc_t050) was fit with fact_RDW s10, not kx123: the
+polish and the gate use kx123, the model of the tests, so --rescore recomputes the stored S with kx123's log p (the data
+and shape terms are the same). An EHF row of 2026-12-23, asked by the user after the 3DPW comparison (t050 polished
+77.15 against #14 82.33 on the 264), not by a rule fixed before; run once:
+    PYTHONPATH=src python explore/hmr/anneal_polish.py ehf --level 0.1 --steps 8 --gate --rescore --fits ~/data/experiments/hmr/anneal_ehf/smc_t050_s{}.pt
+    PYTHONPATH=src python explore/hmr/anneal_polish.py ehf --level 0.1 --steps 8 --baselines --fits ~/data/experiments/hmr/anneal_ehf/smc_t050_s{}.pt
 Writes ~/data/experiments/hmr/polish/{valid_choice,valid_other,ehf}_<level>.pt (the metrics per checkpoint) and
 ..._gate_<level>_<steps>.pt (stored, polished, gated); refuses to overwrite.
 """
@@ -269,9 +279,14 @@ def metrics(body, data, fits, gt, rotation, regress) -> dict:
                 karcher=score(body, mean_fit(fits), data, rotation=rotation)["pa_mpjpe"].double().numpy())
 
 
+def tag(args) -> str:
+    """The suffix of the outputs of other stored fits (--fits)."""
+    return f"_{Path(args.fits).stem.replace('_s{}', '')}" if getattr(args, "fits", None) else ""
+
+
 def output(args) -> Path:
     name = f"valid_{args.images}" if args.what == "valid" else "ehf"
-    return HMR / "polish" / f"{name}_{args.level if args.level is not None else 'eps'}.pt"
+    return HMR / "polish" / f"{name}_{args.level if args.level is not None else 'eps'}{tag(args)}.pt"
 
 
 def load(args, body) -> tuple:
@@ -286,10 +301,17 @@ def load(args, body) -> tuple:
         images = images[:args.limit]
         data = take(full, images)
         gt, rotation, bend, sigma_y = data.joints[:, :22].double(), [0.0, 0.0, 0.0], None, 0.1
-        stored = torch.load(ORACLE, map_location="cpu", weights_only=True)
-        assert stored["images"] == list(range(len(full.names)))
-        runs.append({key: stored[key][0][:, images].float() for key in FIT})  # seed 0, [K, N, ...]
-        scores.append(stored["score"][0][:, images].double().numpy())
+        if args.fits:  # a run of explore/hmr/anneal_ehf.py on the 330
+            r = torch.load(Path(args.fits).expanduser(), map_location="cpu", weights_only=True)
+            assert r["names"] == full.names
+            sigma_y = r["settings"]["sigma_y"]
+            runs.append({key: r["fits"][key][:, images].float() for key in FIT})
+            scores.append(r["fits"]["score"][:, images].double().numpy())
+        else:
+            stored = torch.load(ORACLE, map_location="cpu", weights_only=True)
+            assert stored["images"] == list(range(len(full.names)))
+            runs.append({key: stored[key][0][:, images].float() for key in FIT})  # seed 0, [K, N, ...]
+            scores.append(stored["score"][0][:, images].double().numpy())
     else:
         data = load_ehf(KEYPOINTS, IMAGES)
         with torch.no_grad():
@@ -297,7 +319,8 @@ def load(args, body) -> tuple:
             gt = body.body_joints(verts).double()
         rotation, bend = EHF_ROTATION, BEND_POSE
         for seed in (0, 1, 2):
-            r = torch.load(str(EHF_RUN).format(seed), map_location="cpu", weights_only=True)
+            pattern = str(Path(args.fits).expanduser()) if args.fits else str(EHF_RUN)
+            r = torch.load(pattern.format(seed), map_location="cpu", weights_only=True)
             assert r["names"] == data.names
             sigma_y = r["settings"]["sigma_y"]
             runs.append({key: r["fits"][key][:, :args.limit].float() for key in FIT})
@@ -473,7 +496,7 @@ def gate(args):
     """The polish of each particle kept only where it lowers that particle's exact S, else the anneal's fit (see the
     docstring); the stored, polished and gated fits side by side, paired over the images."""
     name = f"valid_{args.images}" if args.what == "valid" else "ehf"
-    out = HMR / "polish" / f"{name}_gate_{args.level}_{args.steps}.pt"
+    out = HMR / "polish" / f"{name}_gate_{args.level}_{args.steps}{tag(args)}.pt"
     if out.exists() and not args.limit:
         raise SystemExit(f"exists: {out}")
     body = SMPLX(device="cpu")
@@ -490,8 +513,15 @@ def gate(args):
     check = exact_score(model, kbody, data.keypoints[:16], last, {k: v[:16] for k, v in cam.items()}, sigma_y)["S"]
     print(f"  particle {K - 1} as stored, first 16 images: S recomputed minus stored, largest "
           f"{np.abs(check - scores[0][K - 1, :16]).max():.4f} nats", flush=True)
+    if args.rescore:  # the stored fits' S with the polish's model (kx123)
+        for r, fits in enumerate(runs):
+            again = np.stack([exact_score(model, kbody, data.keypoints, {key: v[i] for key, v in fits.items()}, cam,
+                                          sigma_y)["S"] for i in range(K)])
+            print(f"  run {r}: S of the stored fits rescored with kx123 minus stored {np.mean(again - scores[r]):+.2f} "
+                  "nats", flush=True)
+            scores[r] = again
     fits_of = lambda f: {key: v.reshape(K, n, *v.shape[1:]) for key, v in f.items()}
-    result = dict(images=data.names, level=args.level, steps=args.steps, runs=[])
+    result = dict(images=data.names, level=args.level, steps=args.steps, rescored=bool(args.rescore), runs=[])
     for r, fits in enumerate(runs):
         tic = time.time()
         flat = {key: v.reshape(K * n, *v.shape[2:]) for key, v in fits.items()}
@@ -543,7 +573,8 @@ def ranks(args):
     mean (diagnostic, chooses nothing; the exact S from the gate's file of the same images and level)."""
     from scipy.stats import spearmanr
     name = f"valid_{args.images}" if args.what == "valid" else "ehf"
-    g = torch.load(HMR / "polish" / f"{name}_gate_{args.level}_{args.steps}.pt", map_location="cpu", weights_only=True)
+    g = torch.load(HMR / "polish" / f"{name}_gate_{args.level}_{args.steps}{tag(args)}.pt", map_location="cpu",
+                   weights_only=True)
     body = SMPLX(device="cpu")
     kbody = KeypointBody(body)
     model = load_model(Path(KX123).expanduser(), device="cpu", weights="weights_ema")
@@ -576,8 +607,10 @@ def baselines(args):
     stored 3DPW rows, starts at seeds 0-2): one fit against one start, the Karcher mean of 8 against that of the 3
     starts (from the gate's file; diagnostic)."""
     from hp.hmr.results import load_row
+    if args.what == "ehf":
+        return baselines_ehf(args)
     assert args.what == "valid" and args.images == "other"
-    g = torch.load(HMR / "polish" / f"valid_other_gate_{args.level}_{args.steps}.pt", map_location="cpu",
+    g = torch.load(HMR / "polish" / f"valid_other_gate_{args.level}_{args.steps}{tag(args)}.pt", map_location="cpu",
                    weights_only=True)
     full, body = load_valid(VALID), SMPLX(device="cpu")
     choice = set(range(0, len(full.names), 5))
@@ -600,6 +633,45 @@ def baselines(args):
                   f"{o['karcher'].mean():6.2f}, minus theirs {interval(o['karcher'] - three)}")
 
 
+def baselines_ehf(args):
+    """EHF: the stored, polished and gated fits of a gate's file against the stored rows of anneal_ehf.py (PoseD-Flow,
+    fact_RDW D-Flow and SDS: one fit against one start, the Karcher mean of 8 against that of their 3 starts) and
+    against the other anneal rows polished here (their stored and gated fits), paired over the images."""
+    from anneal_ehf import REFERENCES, STORED
+    from hp.hmr.results import load_row
+    body = SMPLX(device="cpu")
+    data = load_ehf(KEYPOINTS, IMAGES)
+    files = {Path(f).stem: f for f in sorted((HMR / "polish").glob(f"ehf_gate_{args.level}_{args.steps}*.pt"))}
+    mine = f"ehf_gate_{args.level}_{args.steps}{tag(args)}"
+    rows = {}
+    for stem, f in files.items():
+        g = torch.load(f, map_location="cpu", weights_only=True)
+        assert list(g["images"]) == data.names
+        label = stem.replace(f"ehf_gate_{args.level}_{args.steps}", "") or "_kx123_330_14"
+        for kind in ("stored", "polished", "gated"):
+            rows[f"{label[1:]} {kind}"] = {key: np.mean([r[kind][key].numpy() for r in g["runs"]], 0)
+                                            for key in ("one", "karcher", "mpjpe")}
+    own = (tag(args) or "_kx123_330_14")[1:]
+    print(f"EHF, 100 images, seeds 0-2; PA-MPJPE mm (MPJPE in the last column); the row of this run: {own}")
+    for name, r in rows.items():
+        print(f"  {name:24s} one fit {r['one'].mean():6.2f}  Karcher {r['karcher'].mean():6.2f}  MPJPE {r['mpjpe'].mean():6.2f}")
+    for label, name in REFERENCES.items():
+        row = load_row(STORED, [name])
+        assert row.images == data.names
+        one = np.asarray(row.metrics["pa_mpjpe"], dtype=float).mean(0)
+        mp = np.asarray(row.metrics["mpjpe"], dtype=float).mean(0)
+        three = score(body, mean_fit({key: row.fits[key] for key in FIT}), data)["pa_mpjpe"].double().numpy()
+        rows[label] = dict(one=one, karcher=three, mpjpe=mp)
+        print(f"  {label:24s} one start {one.mean():6.2f}  Karcher of 3 {three.mean():6.2f}  MPJPE {mp.mean():6.2f}")
+    print(f"\n{own} gated minus (paired over the images):")
+    for name, r in rows.items():
+        if name == f"{own} gated":
+            continue
+        print(f"  {name:24s} one fit {interval(rows[own + ' gated']['one'] - r['one'])}; Karcher "
+              f"{interval(rows[own + ' gated']['karcher'] - r['karcher'])}; MPJPE "
+              f"{interval(rows[own + ' gated']['mpjpe'] - r['mpjpe'])}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("what", choices=("valid", "ehf", "parts"))
@@ -612,6 +684,9 @@ def main():
     parser.add_argument("--gate", action="store_true", help="keep the polish only where the exact S falls")
     parser.add_argument("--ranks", action="store_true", help="does S rank the particles (needs the gate's file)")
     parser.add_argument("--baselines", action="store_true", help="against D-Flow on the 264 (needs the gate's file)")
+    parser.add_argument("--fits", help="stored fits from anneal_ehf.py run: valid, a file of the 330 (default ORACLE); "
+                        "ehf, a pattern with {} for the seed (default EHF_RUN)")
+    parser.add_argument("--rescore", action="store_true", help="gate: the stored S recomputed with kx123")
     args = parser.parse_args()
     if args.what == "parts":
         return parts(args)

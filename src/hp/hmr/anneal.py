@@ -170,10 +170,11 @@ class AnnealSettings:
     temperature: float = 1.0  # the std of the fresh noise of the exploring steps, in units of sqrt(s(t_next))
     weight_power: float = 1.0  # smc: lambda, the factor of the potential's change in the log weights
     shape_weight: Optional[float] = None  # px^2: the shape prior weighs lambda |beta|^2 / 2 with lambda = shape_weight
-    # * depth / sigma_y^2 per image, i.e. shape_weight against the data term in px^2 (50 in D-Flow, PoseD-Flow and
-    # DPoser's last stage); None: N(0, I), which weighs sigma_y^2 / depth px^2 (median 172 on 3DPW validation, 300 on
-    # EHF). Gauss-Newton data steps only (session "hmr improvement", 2026-12-23: 50 gains 3 to 4 mm on 3DPW
-    # validation with smc_t050 and fact_RDW s10, and fixes the lean of the legs)
+    # * depth / sigma_y^2 per image, i.e. shape_weight against the data term in px^2 (50 in PoseD-Flow's body stage
+    # and our D-Flow rows; DPoser's SMPLify steps it from 2500 to 4 over its five stages); None: N(0, I), which weighs
+    # sigma_y^2 / depth px^2 (median 172 on 3DPW validation, 300 on EHF). Gauss-Newton data steps only (session "hmr
+    # improvement", 2026-12-23: 50 gains 3 to 4 mm on 3DPW validation with smc_t050 and fact_RDW s10, and fixes the
+    # lean of the legs)
 
 
 def anneal_times(model: RSGM, steps: int, schedule: str, start_at: Optional[float] = None) -> torch.Tensor:
