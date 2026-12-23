@@ -17,6 +17,7 @@ Run from the root (Mac):
     PYTHONPATH=src python explore/evaluation/denoising_smc/adaptive.py
 """
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -24,8 +25,9 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from anneal_denoise import to_body  # noqa: E402
+from test_rows import CACHE, PUBLISHED  # noqa: E402
 
-from hp.evaluation.denoising import Body, gt_joints, metrics, noisy_joints, sequences  # noqa: E402
+from hp.evaluation.denoising import Body, cache_path, gt_joints, metrics, noisy_joints, sequences  # noqa: E402
 from hp.evaluation.denoising_results import paired  # noqa: E402
 from hp.hmr.priors import joints_of  # noqa: E402
 from hp.models.io import load_model  # noqa: E402
@@ -44,7 +46,7 @@ def main() -> None:
     parser.add_argument("--data", type=Path, default=DATA, help="where the run folders are")
     args = parser.parse_args()
     own = joints_of(load_model(KX123))
-    gt, _ = sequences(args.split, n_valid=200)
+    gt, names = sequences(args.split, n_valid=200)
     gt = gt[:args.chunks]
     body = Body(device="cpu")
     suffix = "" if args.split == "valid" else "_test"
@@ -66,6 +68,12 @@ def main() -> None:
         adaptive = torch.stack([preds[scales[k]][i] for i, k in enumerate(pick.tolist())])
         rows = {f"scale {s:g}": preds[s] for s in sorted(RUNS, reverse=True)}
         rows["adaptive (residual <= 1)"] = adaptive
+        if args.split == "test":  # the published rows on the same chunks and noise
+            for label, row in PUBLISHED.items():
+                saved = torch.load(cache_path(CACHE, row, "test", sigma), weights_only=True)
+                if json.loads(saved["key"])["names"] != names[:args.chunks]:
+                    raise SystemExit(f"{row}: other chunks")
+                rows[label] = saved["pred"]
         errors = {}
         print(f"== {args.split}, {len(gt)} chunks, {mm} mm, no filter; MPJPE / MPVPE (mm) ==")
         print("  chunks per scale: " + ", ".join(f"{s:g}: {int((chosen == s).sum())}" for s in sorted(RUNS, reverse=True)))
@@ -74,11 +82,16 @@ def main() -> None:
             errors[label] = {key: m[key].mean(1) for key in ("mpjpe", "mpvpe")}
             print(f"  {label:26s} {errors[label]['mpjpe'].mean():6.2f} / {errors[label]['mpvpe'].mean():6.2f}")
         for label in rows:
-            if label != "scale 1":
+            if label.startswith(("scale 0", "adaptive")):
                 text = "  ".join(
                     f"{key} {p['mean']:+.2f} [{p['lo']:+.2f}, {p['hi']:+.2f}] {p['a_better']:.0%}"
                     for key in ("mpjpe", "mpvpe") for p in [paired(errors[label][key], errors["scale 1"][key])])
                 print(f"  {label} - scale 1: {text}")
+        for label in PUBLISHED if args.split == "test" else []:
+            text = "  ".join(
+                f"{key} {p['mean']:+.2f} [{p['lo']:+.2f}, {p['hi']:+.2f}] {p['a_better']:.0%}"
+                for key in ("mpjpe", "mpvpe") for p in [paired(errors["adaptive (residual <= 1)"][key], errors[label][key])])
+            print(f"  adaptive - {label}: {text}")
 
 
 if __name__ == "__main__":
