@@ -30,6 +30,12 @@
   Mac (MPS): P5 16 s against 55 s for t91r5, and P3 r5 97-109 s against 174 s for t14.
 - Decision: TDS closed (user, 2026-12-20). The corrector is kept as a cheaper way to t14's point; RePaint with DPS
   stays the completion sampler, and no setting is changed without a test (2026-12-22).
+- **2026-12-23, selection of finished samples** (section of that date). Collapsing clusters of the hypotheses is
+  worse than the spread dial: there are no modes with removable noise. 30 samples of t91r5 reduced to 10 cluster
+  centres improve best of 10 by about 3 mm against their own samples (V4 and test). The exact density of the model
+  ranks samples beyond their geometry. At the same sampler calls none of it beats 15 repeats in the mean on the
+  test (first 1000 poses): the best variant on V4 (mean equal, best of 10 −3.3 mm) is there 3.0 mm worse in mean
+  and 1.9 mm better in best of 10. Line closed (user, 2026-12-23).
 
 ## Setup
 
@@ -201,6 +207,194 @@ always 0 (S was the plain mean of Δ mean and Δ best). `v4.py` is fixed here; `
 are handled by the session "Fix V4 front axes, recheck past S against the test" (branch `claude/sleepy-kapitsa-2d94c6`).
 That session found that the fixed S agrees with the test no better than the old one (Kendall 0.53 against 0.46,
 21 rows; pairs ordered alike 89 against 91 of 123).
+
+## 2026-12-23: selection and reduction of finished samples
+
+**Question.** An SMC seeks modes, which hurt completion when it was done inside the sampler (TDS above). Can the
+same parts be used on the finished samples of inpainting + DPS instead: collapse the noise inside modes, reduce N
+samples to K well-placed hypotheses, or weight the samples by the density of the model?
+
+### Setup
+
+- Model kx123, samples of t91r5 (r = 5 repeats, guidance 0.0333, 2000 network calls per sample). Everything is
+  compared with t14 (r = 15, 6000 calls per hypothesis), the same sampler calls as 30 samples for 10 hypotheses.
+- **Validation V4**, 1000 poses × 4 occlusions, K = 10, MPVPE in mm, APD in cm, unless a table says test.
+- **Spread dial.** Hypotheses moved along geodesics towards their Karcher mean,
+  $x_k(\tau) = m \exp(\tau \log(m^{-1} x_k))$. It lowers the APD and the mean and raises best of K. Two sets of
+  hypotheses are compared at the same APD, the wider one dialled down; differences are paired over the poses, with
+  95% bootstrap intervals.
+- **Clusters.** k-means (farthest-point start) on the positions of the hidden joints; the hypothesis of a cluster is
+  the Karcher mean of its members.
+- **Density.** $\log p_t(\text{pose})$ of kx123 (weights_ema) by the probability-flow ODE from t to 1 (100 midpoint
+  steps, exact divergence), at the model's eps = 0.0002 and at the smoothed levels t = 0.01 and 0.03. The visible
+  joints of a hypothesis are those of the truth, so differences within a pose are those of
+  $\log p(\text{hidden} \mid \text{visible})$. The calls of the density are not counted in any budget below.
+- Rows: `kx123_V4_t91r5` and `kx123_V4_t14` (cached), and a new row with 30 samples per pose, `kx123_V4_t91r5_k30`
+  (mean 86.73 mm, best of 30 37.79 mm, APD 6.28 cm; its first 10 samples are the row `kx123_V4_t91r5`).
+- Rules were written in the docstrings of the scripts before each run; they are quoted with the results.
+
+### Is there noise inside modes to remove?
+
+Clusters of the 10 hypotheses collapsed to their centres, against the spread dial of the same row at the same APD
+(`kx123_V4_t91r5`: 86.83 / 47.34 / 6.27).
+
+| clusters | APD | Δ mean [95%] | Δ best of 10 [95%] |
+|---|---|---|---|
+| 2 | 2.82 | +3.40 [+3.22, +3.59] | +6.68 [+6.17, +7.19] |
+| 3 | 4.15 | +2.82 [+2.69, +2.96] | +6.23 [+5.83, +6.63] |
+| 4 | 4.92 | +2.05 [+1.95, +2.14] | +4.86 [+4.55, +5.17] |
+| 6 | 5.72 | +0.93 [+0.89, +0.98] | +2.44 [+2.26, +2.62] |
+| 8 | 6.10 | +0.30 [+0.28, +0.32] | +0.89 [+0.79, +0.98] |
+
+Collapsing clusters is worse than the plain dial at every number of clusters and on every occlusion (same on
+`kx123_V4_t14`). On synthetic Euclidean data with three true modes the same procedure beats the dial in best of K,
+so the test can see modes; on the real hypotheses it sees none. The hypotheses look like one elongated cloud: the
+largest 2 directions hold 82-94% of the variance of the hidden joints, the error grows steadily with the distance
+from the centre (75.8 mm for the most central hypothesis, 113.2 mm for the least), and the best of 10 is the least
+central one as often as the most central one (12.1% against 8.4%).
+
+### Fewer, better placed hypotheses
+
+m centres of the clusters of the 10 hypotheses against m of the 10 at random, at the same APD:
+
+| row | m | Δ mean [95%] | Δ best of m [95%] |
+|---|---|---|---|
+| kx123_V4_t91r5 | 3 | −1.70 [−2.27, −1.12] | −5.60 [−6.07, −5.11] |
+| kx123_V4_t91r5 | 5 | −1.10 [−1.48, −0.73] | −3.56 [−3.87, −3.22] |
+| kx123_V4_t91r5 | 7 | −0.77 [−0.99, −0.54] | −2.14 [−2.31, −1.95] |
+| kx123_V4_t14 | 5 | −1.19 [−1.46, −0.94] | −3.13 [−3.40, −2.86] |
+
+Centres cover the cloud better than random members. For the protocol's K = 10 this needs more samples: N samples
+of t91r5 reduced to 10 centres. Rule: the reduction goes on if 30 → 10 at t14's APD has a mean that is not worse
+than t14's and a lower best of 10.
+
+| hypotheses | calls | at t14's APD (5.66): Δ mean | Δ best of 10 | at the row's APD (6.27): Δ mean | Δ best of 10 |
+|---|---|---|---|---|---|
+| first 10 | 2000 | +2.29 [+1.43, +3.13] | +0.85 [+0.12, +1.59] | 0 | 0 |
+| 20 → 10 | 4000 | +1.95 [+1.11, +2.82] | −1.11 [−1.78, −0.46] | −0.55 [−0.99, −0.14] | −2.55 [−3.01, −2.11] |
+| 30 → 10 | 6000 | +2.21 [+1.34, +3.11] | −1.52 [−2.17, −0.83] | −0.38 [−0.93, +0.16] | −3.22 [−3.71, −2.73] |
+
+The rule is not met: at the same sampler calls the reduction has a better best of 10 than t14 (−1.5 mm) and a worse
+mean (+2.2 mm). The reduction buys best of 10, repeats buy the mean.
+
+### Does the density of the model tell hypotheses apart?
+
+| level t | log p, truth | log p, hypotheses | truth below all 10 hypotheses | Spearman of log p with MPVPE |
+|---|---|---|---|---|
+| 0.0002 | 141.34 | 146.30 | 39.0% | −0.24 [−0.25, −0.22] |
+| 0.01 | 137.85 | 141.44 | 34.8% | −0.20 [−0.21, −0.19] |
+| 0.03 | 127.96 | 129.97 | 26.1% | −0.16 [−0.18, −0.15] |
+
+log p in nats, relative to the uniform distribution; "below all 10" would be 9.1% if the truth looked like one more
+sample. The hypotheses sit in denser places than the truth.
+
+Selection of 5 of the 10 hypotheses (rule: the density knows more than the samples if the 5 of highest log p have a
+lower mean than 5 at random and a best of 5 that is not worse, which the 5 most central do not have):
+
+| chosen | mean | best of 5 | Δ mean against random | Δ best against random | at the same APD: Δ mean | Δ best of 5 |
+|---|---|---|---|---|---|---|
+| 5 at random | 86.83 | 55.49 | | | | |
+| 5 most central | 78.96 | 60.46 | −7.87 [−8.33, −7.41] | +4.96 [+4.37, +5.56] | +0.31 [−0.23, +0.86] | +2.43 [+1.76, +3.09] |
+| highest log p, t = 0.0002 | 79.75 | 54.83 | −7.08 [−7.59, −6.60] | −0.66 [−1.16, −0.18] | −1.88 [−2.51, −1.29] | −1.22 [−1.94, −0.51] |
+| highest log p, t = 0.01 | 80.92 | 55.83 | −5.91 [−6.40, −5.40] | +0.34 [−0.18, +0.83] | −0.73 [−1.33, −0.12] | −0.22 [−0.92, +0.47] |
+| highest log p, t = 0.03 | 82.06 | 56.71 | −4.77 [−5.30, −4.28] | +1.22 [+0.64, +1.76] | +0.24 [−0.39, +0.87] | +0.73 [−0.01, +1.44] |
+
+"At the same APD": against the first 5 hypotheses dialled to the APD of the selection. The rule is met at the exact
+density only. Most of the −7 mm is narrowing; beyond the dial the exact density gains 1.9 mm in mean and 1.2 mm in
+best of 5, and the gain is gone when the density is smoothed over 0.03.
+
+### Selection by density at K = 10
+
+The exact density of all 30 samples. Rule: the selection goes on if 30 → 10 against t14 at the same APD gains in one
+of the mean and best of 10 and does not lose in the other. The last row (the 20 of highest log p, then 10 centres of
+their clusters) was read next to it, not by the rule.
+
+| hypotheses | sampler calls | mean | best of 10 | APD | against t14 at the same APD: Δ mean | Δ best of 10 |
+|---|---|---|---|---|---|---|
+| first 10 | 2000 | 86.83 | 47.34 | 6.27 | | |
+| kx123_V4_t14 | 6000 | 81.95 | 46.80 | 5.66 | | |
+| 20 → 10 by log p | 4000 | 79.31 | 47.60 | 4.78 | +0.90 [+0.05, +1.72] | +0.19 [−0.56, +0.90] |
+| 30 → 10 by log p | 6000 | 77.90 | 48.57 | 4.37 | +0.94 [+0.09, +1.80] | +0.57 [−0.24, +1.39] |
+| 30 → 20 by log p, then 10 centres | 6000 | 81.93 | 43.50 | 5.84 | −0.02 [−0.79, +0.72] | −3.30 [−4.01, −2.62] |
+
+The rule is not met for 30 → 10 by log p. The last row has t14's mean and a best of 10 that is 3.3 mm lower; its
+APD is above t14's, so it is compared with t14 itself.
+
+### The same on the test (first 1000 test poses, run once)
+
+Differences between models have been about twice as large on the test as on V4 (rows of the completion cache: s10
+against kx123 at t14 is +3.3 mm in mean on V4 and +7.3 mm on the test), so the row of 30 samples and its density
+were computed once on the first 1000 test poses, `kx123_T_t91r5_k30`, against the first 1000 poses of
+`kx123_T_t14`. Its first 10 samples are the first 1000 poses of the row `kx123_T_t91r5`.
+Nothing was chosen by it. Rule, written before the run: what V4 showed holds on the test if "30 → 20 by log p, then
+10 centres" against `kx123_T_t14` has a lower best of 10 and a mean that is not worse.
+
+| hypotheses (TEST, first 1000 poses) | sampler calls | mean | best of 10 | APD |
+|---|---|---|---|---|
+| first 10 | 2000 | 85.08 | 45.61 | 6.61 |
+| kx123_T_t14 | 6000 | 77.26 | 43.55 | 5.73 |
+| 20 → 10 by log p | 4000 | 76.45 | 44.27 | 5.23 |
+| 30 → 10 by log p | 6000 | 74.36 | 44.19 | 4.84 |
+| 30 → 20 by log p, then 10 centres | 6000 | 80.28 | 41.70 | 6.25 |
+
+Differences at the same APD, V4 and test side by side (the last row against t14 itself on both: its APD is above
+t14's, by 0.18 cm on V4 and by 0.52 cm on the test):
+
+| hypotheses | against t14: Δ mean, V4 | Δ mean, test | Δ best of 10, V4 | Δ best of 10, test |
+|---|---|---|---|---|
+| first 10 | +2.29 | +4.04 [+3.19, +4.82] | +0.85 | +2.20 [+1.52, +2.81] |
+| 30 → 10 centres | +2.21 | +4.60 [+3.79, +5.36] | −1.52 | +0.25 [−0.37, +0.86] |
+| 30 → 10 by log p | +0.94 | +0.78 [+0.07, +1.49] | +0.57 | +0.32 [−0.29, +0.92] |
+| 30 → 20 by log p, then 10 centres | −0.02 | +3.02 [+2.29, +3.70] | −3.30 | −1.85 [−2.46, −1.28] |
+
+| hypotheses | against the first 10: Δ mean, V4 | Δ mean, test | Δ best of 10, V4 | Δ best of 10, test |
+|---|---|---|---|---|
+| 30 → 10 centres | −0.38 | +0.29 [−0.15, +0.73] | −3.22 | −2.97 [−3.43, −2.53] |
+| 30 → 10 by log p | −1.70 | −3.56 [−4.04, −3.04] | −1.13 | −2.47 [−2.98, −1.92] |
+| 30 → 20 by log p, then 10 centres | −3.06 | −3.23 [−3.61, −2.85] | −4.05 | −3.91 [−4.34, −3.47] |
+
+The rule is not met on the test: the best of 10 is 1.9 mm lower, the mean is 3.0 mm worse. Against their own
+samples the effects carry over (the centres) or double (the density). What changes is the value of repeats: going
+from 5 to 15 repeats is worth 2.3 mm of mean beyond narrowing on V4 and 4.0 mm on the test, and no reordering of
+5-repeat samples closes that. The closest is 30 → 10 by log p, 0.8 mm behind t14 in mean at the same sampler calls.
+
+### Conclusions of this section
+
+- Mode seeking as a collapse of the hypotheses does not help: there are no modes with removable noise at K = 10.
+- Reduction to cluster centres improves the coverage (best of 10 by about 3 mm against the same samples, on V4 and
+  on the test) and leaves the mean to the sampler.
+- The exact density of the model ranks the samples beyond what their geometry gives, more strongly on the test than
+  on V4. It is expensive as computed here and was not counted.
+- At the same sampler calls none of the variants is better than 15 repeats on the test in the mean; the mean is the
+  measure that decides. Inpainting with repeats stays ahead even with the density counted as free, so a cheaper
+  density would not change this.
+- **Decision (user, 2026-12-23): the line is closed.** RePaint with DPS and repeats stays the completion sampler.
+  Selection on top of samples of 15 repeats, against more repeats at that larger budget, was not run.
+
+### What this section does not show
+
+- One model, one seed of the sampler. The test numbers are the first 1000 of the 5000 test poses (levels there are
+  about 3 mm above the whole test for `kx123_T_t14`: 77.26 against 74.41 mm).
+- The cost of the density in network calls was not measured (wall time on a GPU of workstation1: 120 000 poses in
+  6 minutes).
+- The last row of the selection has a wider APD than t14 and was not dialled down to it, so part of its +3.0 mm in
+  mean on the test is spread.
+- Not tried: the reduction or the weight inside the sampler (at a middle noise level), on samples of 15 repeats, or
+  together with the Langevin corrector; a cheaper density (fewer steps, a stochastic divergence).
+- The test rows of these variants have now been looked at; a later test of one of them is not a first look.
+
+### Where this section's things are
+
+- **Branch** `experimental/smc-modes`; **scripts** in `explore/evaluation/smc_modes/`: `cluster_dial.py`
+  (`synthetic`, `rows`, `centrality`, `quantize`), `reduce.py` (`run`, `summary`), `density_rank.py` (`run`,
+  `summary`, `front`, `select`); `--split test --poses 1000` for the test. The commands are in the docstrings.
+- **Rows:** `~/data/experiments/completion/cache/valid/kx123_V4_t91r5_k30/` and
+  `cache/test_first1000/kx123_T_t91r5_k30/` (Mac and workstation1).
+- **Outputs and logs:** `~/data/experiments/completion/smc_modes/` on the Mac: `cluster_dial*.log`,
+  `centrality.log`, `quantize.log`, `synthetic.log`, `reduce_k30.log`, `density_rank.log`, `density_front.log`,
+  `density_select.log`, `reduce_test_first1000.log`, `select_test_first1000.log`, and the per-pose `.pt` files of
+  each (`density_*.pt` hold the log p of every sample).
+- **Server:** the worktree `~/repos/HuProSO-smc-modes` on workstation1 (2403749).
 
 ## Conclusions
 
