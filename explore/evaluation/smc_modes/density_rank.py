@@ -26,7 +26,25 @@ the 5 most central do not have (mean -7.9 mm, best of 5 +5.0 mm on this row).
 
     python explore/evaluation/smc_modes/density_rank.py run --device cuda:0
     python explore/evaluation/smc_modes/density_rank.py summary
-Output: ~/data/experiments/completion/smc_modes/density_<row>.pt.
+    python explore/evaluation/smc_modes/density_rank.py front      # the selection against the dial at the same APD
+
+`front` places the selection on the front: the 5 of highest log p (and the 5 most central) have a lower APD than 5
+at random, so they are compared with the first 5 hypotheses (5 at random) moved towards their Karcher mean until the
+APD is the same (the dial of reduce.py).
+
+`select` is the protocol's K = 10 at the calls of RePaint's repeats: the exact density of all 30 samples of the row
+(run --k 30 --levels 0), and of the first N samples the 10 of highest log p are the hypotheses (N = 20: 4000 calls
+of the sampler per hypothesis, N = 30: 6000, as kx123 V4 t14 with r = 15; the calls of the density itself are not
+counted). The selection lowers the APD, so kx123 V4 t14 and the first 10 samples are moved towards their Karcher mean
+until their APD is that of the selection (the dial of reduce.py).
+
+Rule of `select`, written before the run: the selection by density goes on if 30 -> 10 against kx123 V4 t14 at the
+same APD gains in one of the mean and best of 10 (interval excluding 0) and does not lose in the other (interval). The
+row "30 -> 20 by log p, then 10 centres" (the clusters of reduce.py on the 20 kept) is read next to it, not by the rule.
+
+    python explore/evaluation/smc_modes/density_rank.py run --k 30 --levels 0 --device cuda:0
+    python explore/evaluation/smc_modes/density_rank.py select
+Output: ~/data/experiments/completion/smc_modes/density_<row>.pt (K = 10), density_<row>_n<K>.pt (other K).
 """
 import argparse
 import math
@@ -43,6 +61,10 @@ from cluster_dial import CACHE, OUT, V4, interval  # noqa: E402
 MODEL = Path("~/data/experiments/noise_expert/band/kx123").expanduser()
 ROW = "kx123_V4_t91r5_k30"
 LEVELS = (0.0, 0.01, 0.03)  # 0: the eps of the model
+
+
+def density_file(row: str, k: int) -> Path:
+    return OUT / f"density_{row}{'' if k == 10 else f'_n{k}'}.pt"
 
 
 def log_density(model, x: torch.Tensor, start: float, steps: int = 100) -> torch.Tensor:
@@ -91,8 +113,8 @@ def cmd_run(args):
             out["hypotheses"].setdefault(t, {})[occlusion] = density(x, t).view(len(pred), args.k)
             print(f"t = {t:g}: {occlusion}, log p {out['hypotheses'][t][occlusion].mean():.2f} nats", flush=True)
         OUT.mkdir(parents=True, exist_ok=True)
-        torch.save(out, OUT / f"density_{args.row}.pt")
-    print(f"written {OUT / f'density_{args.row}.pt'}", flush=True)
+        torch.save(out, density_file(args.row, args.k))
+    print(f"written {density_file(args.row, args.k)}", flush=True)
 
 
 def spearman(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -106,7 +128,7 @@ def cmd_summary(args):
     from hp.evaluation.completion import OCCLUSIONS, Body
     from spread_dial import clean, hidden_positions
 
-    data = torch.load(OUT / f"density_{args.row}.pt", weights_only=True)
+    data = torch.load(density_file(args.row, args.k), weights_only=True)
     k, levels, body = data["k"], data["levels"], Body()
     n = len(data["truth"][levels[0]])
     half = k // 2
@@ -169,17 +191,145 @@ def cmd_summary(args):
               f"{interval(s[1] - central[1])} |")
 
 
+def cmd_front(args):
+    from hp.evaluation.completion import OCCLUSIONS, Body, valid_poses
+    from reduce import TAUS, at_apd, dialled, measure
+    from spread_dial import clean, hidden_positions
+
+    data = torch.load(density_file(args.row, args.k), weights_only=True)
+    k, levels, body = data["k"], data["levels"], Body()
+    n, half = len(data["truth"][levels[0]]), data["k"] // 2
+    gt = valid_poses(V4)[:n]
+    names = ["most central"] + [f"highest log p, t = {t:g}" for t in levels]
+    chosen, plain = {name: [] for name in names}, []  # per occlusion: [3, n] and [taus, 3, n]
+    for occlusion in OCCLUSIONS:
+        pred = torch.load(CACHE / args.row / f"{occlusion}.pt", weights_only=True)["pred"][:n, :k]
+        parts, dial = {name: [] for name in names}, []
+        for i in range(0, n, args.batch):
+            x = clean(pred[i:i + args.batch])
+            v_gt, _ = hidden_positions(gt[i:i + args.batch], occlusion, body)
+            v, j = hidden_positions(x, occlusion, body)
+            far = (j[:, :, None] - j[:, None]).norm(dim=-1).mean(-1).sum(2)
+            scores = {names[0]: far} | {name: -data["hypotheses"][t][occlusion][i:i + args.batch]
+                                        for name, t in zip(names[1:], levels)}
+            everything = torch.ones(len(x), half, dtype=torch.bool)
+            for name, score in scores.items():
+                pick = score.argsort(1)[:, :half]
+                index = pick[:, :, None, None]
+                parts[name].append(measure(v.gather(1, index.expand(-1, -1, *v.shape[2:])),
+                                           j.gather(1, index.expand(-1, -1, *j.shape[2:])), v_gt, everything))
+            dial.append(torch.stack([measure(*hidden_positions(moved, occlusion, body), v_gt, everything)
+                                     for moved in dialled(x[:, :half], everything, TAUS)]))
+        for name in names:
+            chosen[name].append(torch.cat(parts[name], -1))
+        plain.append(torch.cat(dial, -1))
+        print(f"{occlusion}: done", file=sys.stderr, flush=True)
+    plain = torch.stack(plain).mean(0).numpy()  # [taus, 3, n]
+    apd = plain[:, 2].mean(1)
+    print(f"{args.row}, {half} of the first {k} hypotheses: validation V4, {n} poses x {len(OCCLUSIONS)} occlusions "
+          f"(MPVPE mm, APD cm). The first {half}: " + " / ".join(f"{z.mean():.2f}" for z in plain[-1])
+          + f"\n\n| chosen | mean | best of {half} | APD | the first {half} at that APD: tau | mean | best | Δ mean "
+          "[95%] | Δ best [95%] |\n|---|---|---|---|---|---|---|---|---|")
+    for name in names:
+        z = torch.stack(chosen[name]).mean(0).numpy()
+        i, w = at_apd(apd, z[2].mean())
+        same = (1 - w) * plain[i] + w * plain[i + 1]
+        tau = (1 - w) * TAUS[i] + w * TAUS[i + 1]
+        print(f"| {name} | " + " | ".join(f"{q.mean():.2f}" for q in z) + f" | {tau:.2f} | {same[0].mean():.2f} | "
+              f"{same[1].mean():.2f} | {interval(z[0] - same[0])} | {interval(z[1] - same[1])} |")
+
+
+def cmd_select(args):
+    from cluster_dial import kmeans
+    from hp.evaluation.completion import OCCLUSIONS, Body, valid_poses
+    from reduce import CALLS, TAUS, at_apd, centres_of, dialled, measure
+    from spread_dial import clean, hidden_positions
+
+    data = torch.load(density_file(args.row, args.samples), weights_only=True)
+    level, body, k = data["levels"][0], Body(), args.keep
+    n = len(data["truth"][level])
+    gt = valid_poses(V4)[:n]
+    counts = [c for c in args.counts if k < c <= data["k"]]
+    names = [f"{c} -> {k} by log p" for c in counts] + [f"{max(counts)} -> {2 * k} by log p, then {k} centres"]
+    refs = {"first": f"first {k} of the row"} | {r: r for r in args.references}
+    chosen, moved = {name: [] for name in names}, {r: [] for r in refs}  # per occlusion: [3, n] and [taus, 3, n]
+    everything = None
+    for occlusion in OCCLUSIONS:
+        pred = torch.load(CACHE / args.row / f"{occlusion}.pt", weights_only=True)["pred"][:n]
+        others = {r: torch.load(CACHE / r / f"{occlusion}.pt", weights_only=True)["pred"][:n, :k]
+                  for r in args.references}
+        log_p = data["hypotheses"][level][occlusion]
+        parts, dial = {name: [] for name in names}, {r: [] for r in refs}
+        for i in range(0, n, args.batch):
+            x = clean(pred[i:i + args.batch])
+            v_gt, _ = hidden_positions(gt[i:i + args.batch], occlusion, body)
+            everything = torch.ones(len(x), k, dtype=torch.bool)
+
+            def best(count, keep):  # the `keep` samples of highest log p among the first `count`
+                pick = (-log_p[i:i + args.batch, :count]).argsort(1)[:, :keep]
+                return x.gather(1, pick[:, :, None, None, None].expand(-1, -1, *x.shape[2:]))
+
+            for name, count in zip(names, counts):
+                parts[name].append(measure(*hidden_positions(best(count, k), occlusion, body), v_gt, everything))
+            kept = best(max(counts), 2 * k)
+            _, j = hidden_positions(kept, occlusion, body)
+            centres, used = centres_of(kept, kmeans(j.flatten(2).double(), k), k)
+            parts[names[-1]].append(measure(*hidden_positions(centres, occlusion, body), v_gt, used))
+            for r in refs:
+                poses = x[:, :k] if r == "first" else clean(others[r][i:i + args.batch])
+                dial[r].append(torch.stack([measure(*hidden_positions(z, occlusion, body), v_gt, everything)
+                                            for z in dialled(poses, everything, TAUS)]))
+        for name in names:
+            chosen[name].append(torch.cat(parts[name], -1))
+        for r in refs:
+            moved[r].append(torch.cat(dial[r], -1))
+        print(f"{occlusion}: done", file=sys.stderr, flush=True)
+    chosen = {name: torch.stack(z).mean(0).numpy() for name, z in chosen.items()}  # over the occlusions
+    moved = {r: torch.stack(z).mean(0).numpy() for r, z in moved.items()}
+    calls = dict(zip(names, [CALLS * c // k for c in counts] + [CALLS * max(counts) // k]))
+    print(f"{args.row}: validation V4, {n} poses x {len(OCCLUSIONS)} occlusions, K = {k} hypotheses (MPVPE mm, APD "
+          f"cm); log p at t = {level:g}. Calls: those of the sampler per hypothesis.\n\n| hypotheses | calls | mean | "
+          f"best of {k} | APD |\n|---|---|---|---|---|")
+    for r, label in refs.items():
+        print(f"| {label} | {CALLS if r == 'first' else ''} | " + " | ".join(f"{z.mean():.2f}" for z in moved[r][-1])
+              + " |")
+    for name in names:
+        print(f"| {name} | {calls[name]} | " + " | ".join(f"{z.mean():.2f}" for z in chosen[name]) + " |")
+    for r, label in refs.items():
+        apd = moved[r][:, 2].mean(1)
+        print(f"\nAgainst {label} moved to the same APD, paired over the poses\n\n| hypotheses | calls | APD | tau of "
+              f"{label} | its mean | its best of {k} | Δ mean [95%] | Δ best [95%] |\n"
+              "|---|---|---|---|---|---|---|---|")
+        for name in names:
+            z = chosen[name]
+            i, w = at_apd(apd, z[2].mean())
+            same = (1 - w) * moved[r][i] + w * moved[r][i + 1]
+            tau = (1 - w) * TAUS[i] + w * TAUS[i + 1]
+            note = "" if apd[0] <= z[2].mean() <= apd[-1] else " (outside the taus)"
+            print(f"| {name} | {calls[name]} | {z[2].mean():.2f} | {tau:.2f}{note} | {same[0].mean():.2f} | "
+                  f"{same[1].mean():.2f} | {interval(z[0] - same[0])} | {interval(z[1] - same[1])} |")
+    torch.save({"chosen": {name: torch.from_numpy(z) for name, z in chosen.items()},
+                "moved": {r: torch.from_numpy(z) for r, z in moved.items()}, "taus": TAUS},
+               OUT / f"select_{args.row}.pt")
+    print(f"\nwritten {OUT / f'select_{args.row}.pt'}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=["run", "summary"])
+    parser.add_argument("command", choices=["run", "summary", "front", "select"])
     parser.add_argument("--row", default=ROW)
     parser.add_argument("--k", type=int, default=10, help="the first K hypotheses of the row")
+    parser.add_argument("--samples", type=int, default=30, help="select: the K of the density file to read")
+    parser.add_argument("--keep", type=int, default=10, help="select: hypotheses kept")
+    parser.add_argument("--counts", type=int, nargs="+", default=[20, 30], help="select: among the first n samples")
+    parser.add_argument("--references", nargs="*", default=["kx123_V4_t14"], help="select: rows to compare with")
     parser.add_argument("--levels", type=float, nargs="+", default=list(LEVELS), help="noise levels t; 0: model.eps")
     parser.add_argument("--poses", type=int, default=1000)
     parser.add_argument("--batch", type=int, default=1000)
     parser.add_argument("--device", default="cuda:0")
     args = parser.parse_args()
-    {"run": cmd_run, "summary": cmd_summary}[args.command](args)
+    commands = {"run": cmd_run, "summary": cmd_summary, "front": cmd_front, "select": cmd_select}
+    commands[args.command](args)
 
 
 if __name__ == "__main__":
