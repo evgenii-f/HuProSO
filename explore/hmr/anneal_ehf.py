@@ -61,6 +61,18 @@ stays and EHF is not run. One fit, MPJPE, the lean and |beta| are recorded only.
     SEEDS="0 1" sh explore/hmr/anneal_shape_grid.sh ~/data/experiments/hmr/valid3dpw/anneal_330_14 6 12 50
     SEEDS="0 1" sh explore/hmr/anneal_shape_grid.sh ~/data/experiments/hmr/valid3dpw/anneal_330_14 25 100
     python explore/hmr/anneal_ehf.py compare --seeds 0,1 ~/data/experiments/hmr/valid3dpw/anneal_330_14/kx123_330_14_w{50,6,12,25,100}_s{}.pt
+The grid kept 50. Then the toes at rest (agreed on 2026-12-23): w50 with toes_at_rest, the two joints the prior does
+not have held at the identity, as 91.9% of the toe joints of the training poses are. The session "hmr improvement"
+tested it on validation with a copy of the code built in memory (~/data/experiments/hmr/diagnostics/anneal_toes/,
+Mac CPU, seed 0). Rule "not worse", fixed before the runs: PA-MPJPE of one fit, toes at rest minus free, paired over
+the images; passes if the upper end of the 95% interval is below +1 mm. It passed on 66 images (-1.79 [-5.81, +0.39])
+and on the other 264 (-0.35 [-1.16, +0.31]).
+    kx123_330_14_w50_toes  kx123_330_14_w50 with toes_at_rest
+The same rule on all 330 images with this code on the GPU, seeds 0 and 1 (one fit averaged over the seeds per
+image), against kx123_330_14_w50; if it passes, the EHF test once (seeds 0-2).
+    for s in 0 1; do python explore/hmr/anneal_ehf.py run --setting kx123_330_14_w50_toes --seed $s --valid ~/data/hmr_valid/3dpw_valid_330.pt --device cuda:0 --out ~/data/experiments/hmr/valid3dpw/anneal_330_14; done
+    python explore/hmr/anneal_ehf.py compare --seeds 0,1 ~/data/experiments/hmr/valid3dpw/anneal_330_14/kx123_330_14_w50{,_toes}_s{}.pt
+    sh explore/hmr/anneal_ehf.sh ~/data/experiments/hmr/anneal_ehf kx123_330_14_w50_toes
 
 run writes <out>/<setting>_s<seed>.pt (per particle the fits, metrics, S; the metrics of the Karcher mean) and refuses
 to overwrite. --valid <file> (with --limit n) runs on a validation set instead: for timing.
@@ -98,7 +110,9 @@ CHOSEN = {"smc_t050": (8, dict(**SMC, temperature=0.5)),  # chosen on validation
               "sigma_y": 0.11329737393432493, "weight_power": 0.20831816678074452}))}
 CHOSEN["kx123_330_14_n16"] = (8, {**CHOSEN["kx123_330_14"][1], "explore_particles": 16})  # row 3 of the rule
 CHOSEN["kx123_330_14_w50"] = (8, {**CHOSEN["kx123_330_14"][1], "shape_weight": 50.0})  # the baselines' shape weight
-MODEL_OF = {"kx123_330_14": KX123, "kx123_330_14_n16": KX123, "kx123_330_14_w50": KX123}  # MODEL otherwise
+CHOSEN["kx123_330_14_w50_toes"] = (8, {**CHOSEN["kx123_330_14_w50"][1], "toes_at_rest": True})
+MODEL_OF = {"kx123_330_14": KX123, "kx123_330_14_n16": KX123, "kx123_330_14_w50": KX123,
+            "kx123_330_14_w50_toes": KX123}  # MODEL otherwise
 WEIGHT = 10.0  # T_w of the weighted mean, chosen on validation
 SEEDS = (0, 1, 2)
 STORED = "~/data/experiments/hmr"

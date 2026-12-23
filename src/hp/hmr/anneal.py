@@ -59,8 +59,12 @@ nothing but the time: N > K needs smc.
 The camera translation stays that of the camera stage (as in every body stage here). The root orientation, the shape
 and the joints the prior does not have (the toes of a 19-joint model) are frozen while exploring; while refining they
 join the data step, with the prior |beta|^2 / 2 on the shape and none on the others (Gauss-Newton: more blocks of the
-same step; adam: Adam steps with lr). Two options change what moves (Gauss-Newton only, off by default; first used in
-explore/hmr/anneal_free.sh):
+same step; adam: Adam steps with lr). One option keeps the toes out (Gauss-Newton only, off by default):
+    toes_at_rest: the joints the prior does not have stay at rest (the identity) from start to end, as 91.9% of the
+       toe joints of the training poses. Free, they turn by 27.5 deg on average on the 3DPW validation set, where no
+       keypoint of the feet is seen: the face keypoints move them through the pose blend shapes of SMPL-X (session
+       "hmr improvement", 2026-12-23; ~/data/experiments/hmr/diagnostics/anneal_toes/).
+Two options change what moves (Gauss-Newton only, off by default; first used in explore/hmr/anneal_free.sh):
     joint: root and shape join the data step from the first step on, while the pose is still loose (as in SDS and
        D-Flow, which move them with the pose from the start); the toes still wait for refining;
     free_transl: the camera translation joins the data step while refining, without a prior (unit damping, as the
@@ -175,6 +179,7 @@ class AnnealSettings:
     # sigma_y^2 / depth px^2 (median 172 on 3DPW validation, 300 on EHF). Gauss-Newton data steps only (session "hmr
     # improvement", 2026-12-23: 50 gains 3 to 4 mm on 3DPW validation with smc_t050 and fact_RDW s10, and fixes the
     # lean of the legs)
+    toes_at_rest: bool = False  # the joints the prior does not have stay at the identity; Gauss-Newton data steps only
 
 
 def anneal_times(model: RSGM, steps: int, schedule: str, start_at: Optional[float] = None) -> torch.Tensor:
@@ -273,6 +278,8 @@ def anneal(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, root: torch
         raise ValueError("sample needs a Gauss-Newton data step with gn_iters >= 1.")
     if s.shape_weight is not None and (s.data_step == "adam" or s.shape_weight <= 0):
         raise ValueError(f"shape_weight must be positive and needs a Gauss-Newton data step, got {s.shape_weight}.")
+    if s.toes_at_rest and s.data_step == "adam":
+        raise ValueError("toes_at_rest needs a Gauss-Newton data step (tweedie or isotropic).")
     if s.explore_repeats < 1:
         raise ValueError(f"explore_repeats must be at least 1, got {s.explore_repeats}.")
     explorers = s.explore_particles or s.particles
@@ -296,11 +303,13 @@ def anneal(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, root: torch
     depth = (tau[:, 2] / focal / UNIT) ** 2
     until = s.explore_until if s.explore_until is not None else s.sigma_data
     # what the prior of the pose does not cover: root [n, 3, 3], shape [n, 10], toes [n, len(rest), 3, 3], camera [n, 3]
-    state = dict(root=roma.rotvec_to_rotmat(root.to(dtype)), betas=betas.to(dtype).clone(),
-                 toes=start[:, rest].clone(), transl=tau.clone())
+    toes = torch.eye(3, device=start.device, dtype=start.dtype).expand(n, nr, 3, 3).clone() if s.toes_at_rest \
+        else start[:, rest].clone()
+    state = dict(root=roma.rotvec_to_rotmat(root.to(dtype)), betas=betas.to(dtype).clone(), toes=toes,
+                 transl=tau.clone())
     camera = ("transl",) if s.free_transl else ()
     exploring_moves = ("root", "betas") + camera if s.joint else ()
-    refining_moves = ("root", "betas") + (("toes",) if rest else ()) + camera
+    refining_moves = ("root", "betas") + (("toes",) if rest and not s.toes_at_rest else ()) + camera
 
     place = torch.tensor([(own + rest).index(j) for j in range(21)], device=device)  # [own, rest] -> the 21 joints
 
