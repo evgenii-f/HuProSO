@@ -339,7 +339,21 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
         t = t64.to(device, dtype).expand(n)
         refine = step >= exploring
         field, jac = score_jacobian(model, x, t)
-        precision = tweedie_precision(f64(jac), s_t, s.floor)[0]
+        jac = f64(jac)
+        # a row whose score or Jacobian is not finite (seen once on MPS, test 40 mm, 2026-12-23: eigh failed) gets
+        # score 0 and Jacobian 0 (the precision then 1 / s, the data step alone); counted in stats
+        bad = ~(torch.isfinite(jac).all((-1, -2)) & torch.isfinite(field).flatten(1).all(1).to(work))
+        if bool(bad.any()):
+            jac[bad] = 0.0
+            field = torch.where(bad.to(device)[:, None, None], torch.zeros_like(field), field)
+            if stats is not None:
+                stats["nonfinite_rows"] = stats.get("nonfinite_rows", 0) + int(bad.sum())
+        try:
+            precision = tweedie_precision(jac, s_t, s.floor)[0]
+        except torch.linalg.LinAlgError:  # finite but eigh failed: once more with the Jacobian rounded to float32
+            precision = tweedie_precision(jac.float().double(), s_t, s.floor)[0]
+            if stats is not None:
+                stats["eigh_retries"] = stats.get("eigh_retries", 0) + 1
         u = (s_t * field).reshape(n, dp)
         v, objective = gauss_newton(x, u, precision, target, particles)
         x0_hat, x0 = exp_frame(x, u.reshape(n, -1, 3)), exp_frame(x, v.reshape(n, -1, 3))
@@ -405,6 +419,7 @@ def main() -> int:
     parser.add_argument("--split", choices=["valid", "test"], default="valid",
                         help="test: the 190 HumanEva chunks, once per row (W still from validation)")
     parser.add_argument("--model", type=Path, default=PRIOR, help="the prior's run folder (default fact_RDW s10)")
+    parser.add_argument("--scale", type=float, default=1.0, help="factor on the temporal weights W")
     parser.add_argument("--weights", default="weights", help="weights file of --model (kx123: weights_ema)")
     parser.add_argument("--device", default="mps")
     parser.add_argument("--seed", type=int, default=0)
@@ -430,7 +445,7 @@ def main() -> int:
         inv_var = None
         if args.temporal != "none":  # from the true joints of all 200 validation chunks (validation chooses)
             all_gt, _ = sequences("valid", n_valid=200)
-            inv_var = velocity_precision(gt_joints(all_gt, body), order=order)
+            inv_var = velocity_precision(gt_joints(all_gt, body), order=order) * args.scale
             if args.chunks_per_batch < 1:
                 raise SystemExit("--chunks-per-batch must be at least 1")
             groups = noisy  # [S, T, 22, 3]
@@ -444,6 +459,8 @@ def main() -> int:
             what.update(n_particles=args.particles, n_explore=args.explore)  # the default (32, 8) has no such keys
         if args.model.expanduser() != PRIOR or args.weights != "weights":
             what.update(model=str(args.model.expanduser()), weights=args.weights)  # the default has no such keys
+        if args.scale != 1.0:
+            what.update(scale=args.scale)
         stats = {}
         if file.is_file():
             saved = torch.load(file, weights_only=True)
