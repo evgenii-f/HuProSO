@@ -12,7 +12,8 @@ Parts per anneal step (each timed between device synchronizations, which add a l
   resample + noise    the rest of a step: the answers, SMC weights, noise for the next level
 The total is the wall time of the whole call; "other" is what the parts do not cover (outside the loop).
 
-Per noise level and batch size B: chunks 0 ... B-1; one untimed warm-up batch of one chunk first.
+Per block solver (--solvers, block_solve.py), noise level and batch size B: chunks 0 ... B-1; one untimed warm-up
+batch of one chunk first.
 
 Run from the root (workstation1, one free GPU):
     CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 PYTHONPATH=src python \\
@@ -44,6 +45,8 @@ def main() -> int:
     parser.add_argument("--levels", type=int, nargs="+", default=[40, 100])
     parser.add_argument("--batches", type=int, nargs="+", default=[1, 10, 30], help="chunks per batch")
     parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--solvers", nargs="+", default=["thomas"], choices=["thomas", "thomas32", "cr64", "cr32"],
+                        help="block solves of the Gauss-Newton step to time (block_solve.py)")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
     device = args.device
@@ -60,26 +63,29 @@ def main() -> int:
     warm = noisy_joints(gt_joints(gt[:1], cpu_body), 0.1)
     torch.manual_seed(0)
     anneal_chunks(model, skeleton, warm.to(device), 0.1, inv_var, s=settings, order=2)
-    for mm in args.levels:
-        sigma = mm / 1000
-        noisy = noisy_joints(gt_joints(gt, cpu_body), sigma)
-        for b in args.batches:
-            profile = {}
-            torch.manual_seed(0)
-            sync(device)
-            t0 = time.perf_counter()
-            anneal_chunks(model, skeleton, noisy[:b].to(device), sigma, inv_var, s=settings, order=2,
-                          profile=profile)
-            sync(device)
-            total = time.perf_counter() - t0
-            profile["other"] = total - sum(profile.values())
-            report["rows"][f"{mm}mm B{b}"] = dict(mm=mm, batch=b, total=total, parts=profile)
-            print(f"== {mm} mm, B {b}: {total:.2f} s per batch, {total / b:.3f} s per chunk ==", flush=True)
-            for name, sec in sorted(profile.items(), key=lambda kv: -kv[1]):
-                print(f"  {name:20s} {sec:8.3f} s  {100 * sec / total:5.1f} %", flush=True)
-            if args.out:
-                args.out.expanduser().parent.mkdir(parents=True, exist_ok=True)
-                args.out.expanduser().write_text(json.dumps(report, indent=1))
+    for solver in args.solvers:
+        for mm in args.levels:
+            sigma = mm / 1000
+            noisy = noisy_joints(gt_joints(gt, cpu_body), sigma)
+            for b in args.batches:
+                profile = {}
+                torch.manual_seed(0)
+                sync(device)
+                t0 = time.perf_counter()
+                anneal_chunks(model, skeleton, noisy[:b].to(device), sigma, inv_var, s=settings, order=2,
+                              profile=profile, solver=solver)
+                sync(device)
+                total = time.perf_counter() - t0
+                profile["other"] = total - sum(profile.values())
+                key = f"{mm}mm B{b}" if solver == "thomas" else f"{solver} {mm}mm B{b}"
+                report["rows"][key] = dict(solver=solver, mm=mm, batch=b, total=total, parts=profile)
+                print(f"== {solver}, {mm} mm, B {b}: {total:.2f} s per batch, {total / b:.3f} s per chunk ==",
+                      flush=True)
+                for name, sec in sorted(profile.items(), key=lambda kv: -kv[1]):
+                    print(f"  {name:20s} {sec:8.3f} s  {100 * sec / total:5.1f} %", flush=True)
+                if args.out:
+                    args.out.expanduser().parent.mkdir(parents=True, exist_ok=True)
+                    args.out.expanduser().write_text(json.dumps(report, indent=1))
     return 0
 
 

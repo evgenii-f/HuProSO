@@ -82,6 +82,8 @@ from torch.func import vmap
 ROOT = Path(__file__).resolve().parents[1] / "denoising_weights"
 sys.path.insert(0, str(ROOT))
 from filter_probes import H, filtered, nonlocal_average  # noqa: E402
+
+import block_solve  # noqa: E402
 from test_filter import ROWS, load  # noqa: E402
 
 from hp.evaluation.denoising import Body, gt_joints, metrics, noisy_joints, sequences  # noqa: E402
@@ -147,7 +149,7 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
                   stats=None, order: int = 1, prior: bool = True, damping: float = 0.1, iters: int = 100,
                   trace=None, start=None, polish: int = 0, polish_floor: float = 1.0,
                   polish_level: float = 0.1, polish_turn: float = 0.1, init=None, sds_window=None,
-                  sds_weight: float = 1.0, profile=None):
+                  sds_weight: float = 1.0, profile=None, solver: str = "thomas"):
     """The K particles [K, G * T, J, 3, 3] (on the model's joints) of G groups of T frames with noisy joints
     y [G, T, 22, 3] (m). inv_var [22] (1/m^2): the velocity term sum_f |J_{f+1} - J_f|^2_W / 2 joins the data step
     and a particle is a whole group (its frames are weighted and resampled together); None: no coupling (give T = 1
@@ -166,7 +168,10 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
     takes the Tweedie mean x0_hat of x_t and makes the Gauss-Newton data step about x with the prior term
     sds_weight |log(x^T x0_hat) - v|^2 / (2 s(t)) (at 1, the Tweedie precision with H = 0); one particle. profile: a
     dict that gets the seconds spent per part of the anneal's steps (profile.py), the device synchronized at each
-    boundary; None (default): no timing and no synchronization."""
+    boundary; None (default): no timing and no synchronization. solver: the block-tridiagonal solve of the Gauss-Newton
+    step with the temporal term, "thomas" (default, float64, sequential) or one of block_solve.py ("thomas32", "cr64",
+    "cr32"; float32 ones with one step of refinement; systems whose float32 Cholesky fails are solved in float64,
+    counted in stats["solver_fallbacks"])."""
     device, dtype = model.device, model.dtype
     # the float64 algebra (precision, Gauss-Newton, weights) on the GPU under CUDA; MPS has no float64: the CPU
     work = device if torch.device(device).type == "cuda" else torch.device("cpu")
@@ -180,6 +185,14 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
                 torch.cuda.synchronize(d)
             elif d.type == "mps":
                 torch.mps.synchronize()
+
+    def block(diag, upper, rhs):
+        if solver == "thomas":
+            return thomas(diag, upper, rhs)
+        x, fallbacks = block_solve.solve(diag, upper, rhs, solver)
+        if stats is not None and fallbacks:
+            stats["solver_fallbacks"] = stats.get("solver_fallbacks", 0) + fallbacks
+        return x
 
     class clock:  # adds the seconds of its block to profile[name]; nothing when profile is None
         def __init__(self, name):
@@ -312,10 +325,10 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
                 diag = diag + factor(0) * (jt @ (jac * w[:, None]))
                 bands = [factor(delta) * (jt[:, :, :-delta] @ (jac[:, :, delta:] * w[:, None]))
                          for delta in range(1, order + 1)]
-                assemble.__exit__()
                 if order == 1:
+                    assemble.__exit__()
                     with clock("gn solve"):
-                        step = -thomas(diag, bands[0], grad)
+                        step = -block(diag, bands[0], grad)
                 else:  # pentadiagonal: pairs of frames as blocks of 2 dp, then block-tridiagonal
                     if steps_t % 2:
                         raise ValueError("order 2 needs an even number of frames.")
@@ -330,7 +343,7 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
                     up[..., dp:, dp:] = bands[1][:, :, 1::2]
                     assemble.__exit__()
                     with clock("gn solve"):
-                        step = -thomas(big, up, grad.reshape(*shape[:2], half, 2 * dp)).reshape(*shape, dp)
+                        step = -block(big, up, grad.reshape(*shape[:2], half, 2 * dp)).reshape(*shape, dp)
             else:
                 assemble.__exit__()
                 with clock("gn solve"):
@@ -553,6 +566,8 @@ def main() -> int:
     parser.add_argument("--start", type=Path, default=None,
                         help="a run folder whose particles are polished instead of annealed (needs --polish)")
     parser.add_argument("--weights", default="weights", help="weights file of --model (kx123: weights_ema)")
+    parser.add_argument("--solver", default="thomas", choices=["thomas", "thomas32", "cr64", "cr32"],
+                        help="block solve of the Gauss-Newton step (block_solve.py; default float64 Thomas)")
     parser.add_argument("--device", default="mps")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", required=True)
@@ -593,6 +608,8 @@ def main() -> int:
             what.update(model=str(args.model.expanduser()), weights=args.weights)  # the default has no such keys
         if args.scale != 1.0:
             what.update(scale=args.scale)
+        if args.solver != "thomas":
+            what.update(solver=args.solver)  # the default has no such key
         polished = None
         if args.polish:
             what.update(polish=args.polish, polish_floor=args.polish_floor, polish_level=args.polish_level,
@@ -625,7 +642,7 @@ def main() -> int:
                                            s=settings, stats=stats, order=order, prior=not args.no_prior,
                                            start=first, polish=args.polish,
                                            polish_floor=args.polish_floor, polish_level=args.polish_level,
-                                           polish_turn=args.polish_turn).cpu())
+                                           polish_turn=args.polish_turn, solver=args.solver).cpu())
                 done_groups = min(lo + per_batch, len(groups))
                 seconds = before + time.time() - start
                 torch.save(dict(particles=torch.cat(parts, 1), groups=done_groups, seconds=seconds, stats=stats,
