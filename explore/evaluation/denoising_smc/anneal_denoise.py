@@ -147,7 +147,7 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
                   stats=None, order: int = 1, prior: bool = True, damping: float = 0.1, iters: int = 100,
                   trace=None, start=None, polish: int = 0, polish_floor: float = 1.0,
                   polish_level: float = 0.1, polish_turn: float = 0.1, init=None, sds_window=None,
-                  sds_weight: float = 1.0):
+                  sds_weight: float = 1.0, profile=None):
     """The K particles [K, G * T, J, 3, 3] (on the model's joints) of G groups of T frames with noisy joints
     y [G, T, 22, 3] (m). inv_var [22] (1/m^2): the velocity term sum_f |J_{f+1} - J_f|^2_W / 2 joins the data step
     and a particle is a whole group (its frames are weighted and resampled together); None: no coupling (give T = 1
@@ -164,13 +164,36 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
     t = 1. sds_window (t_hi, t_lo): no anneal but score distillation with this solver (ablation.py), from init:
     s.steps steps, t from t_hi down to t_lo (DPoser's linear schedule); each step draws x_t = x exp(noise of s(t)),
     takes the Tweedie mean x0_hat of x_t and makes the Gauss-Newton data step about x with the prior term
-    sds_weight |log(x^T x0_hat) - v|^2 / (2 s(t)) (at 1, the Tweedie precision with H = 0); one particle."""
+    sds_weight |log(x^T x0_hat) - v|^2 / (2 s(t)) (at 1, the Tweedie precision with H = 0); one particle. profile: a
+    dict that gets the seconds spent per part of the anneal's steps (profile.py), the device synchronized at each
+    boundary; None (default): no timing and no synchronization."""
     device, dtype = model.device, model.dtype
     # the float64 algebra (precision, Gauss-Newton, weights) on the GPU under CUDA; MPS has no float64: the CPU
     work = device if torch.device(device).type == "cuda" else torch.device("cpu")
 
     def f64(z):
         return z.to(work).double()  # moved first: MPS cannot cast to float64
+
+    def sync():
+        for d in {torch.device(device), torch.device(work)}:
+            if d.type == "cuda":
+                torch.cuda.synchronize(d)
+            elif d.type == "mps":
+                torch.mps.synchronize()
+
+    class clock:  # adds the seconds of its block to profile[name]; nothing when profile is None
+        def __init__(self, name):
+            self.name = name
+
+        def __enter__(self):
+            if profile is not None:
+                sync()
+                self.t0 = time.perf_counter()
+
+        def __exit__(self, *exc):
+            if profile is not None:
+                sync()
+                profile[self.name] = profile.get(self.name, 0.0) + time.perf_counter() - self.t0
 
     own = joints_of(model)
     rest = [j for j in range(21) if j not in own]
@@ -261,8 +284,11 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
 
         best = None
         for _ in range(s.gn_iters):
-            jac, e = kinematics(v, x, target)
-            jac, e64 = f64(jac).reshape(*shape, 66, dp), f64(e).reshape(*shape, 66)
+            with clock("gn kinematics"):
+                jac, e = kinematics(v, x, target)
+                jac, e64 = f64(jac).reshape(*shape, 66, dp), f64(e).reshape(*shape, 66)
+            assemble = clock("gn assemble")
+            assemble.__enter__()
             jt = jac.transpose(-1, -2)
             grad = (jt @ e64[..., None])[..., 0] / sigma ** 2
             grad = grad + (prec @ f64(v - u).reshape(*shape, dp, 1))[..., 0]
@@ -286,8 +312,10 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
                 diag = diag + factor(0) * (jt @ (jac * w[:, None]))
                 bands = [factor(delta) * (jt[:, :, :-delta] @ (jac[:, :, delta:] * w[:, None]))
                          for delta in range(1, order + 1)]
+                assemble.__exit__()
                 if order == 1:
-                    step = -thomas(diag, bands[0], grad)
+                    with clock("gn solve"):
+                        step = -thomas(diag, bands[0], grad)
                 else:  # pentadiagonal: pairs of frames as blocks of 2 dp, then block-tridiagonal
                     if steps_t % 2:
                         raise ValueError("order 2 needs an even number of frames.")
@@ -300,9 +328,15 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
                     up[..., :dp, :dp] = bands[1][:, :, 0::2]
                     up[..., dp:, :dp] = bands[0][:, :, 1::2][:, :, :half - 1]
                     up[..., dp:, dp:] = bands[1][:, :, 1::2]
-                    step = -thomas(big, up, grad.reshape(*shape[:2], half, 2 * dp)).reshape(*shape, dp)
+                    assemble.__exit__()
+                    with clock("gn solve"):
+                        step = -thomas(big, up, grad.reshape(*shape[:2], half, 2 * dp)).reshape(*shape, dp)
             else:
-                step = -torch.linalg.solve(diag, grad[..., None])[..., 0]
+                assemble.__exit__()
+                with clock("gn solve"):
+                    step = -torch.linalg.solve(diag, grad[..., None])[..., 0]
+            line = clock("gn line search")
+            line.__enter__()
             step = step.reshape(n, dp)
             biggest = step.reshape(n, -1, 3).norm(dim=-1).max(1).values
             step = (step * (turn / biggest.clamp_min(1e-12)).clamp(max=1.0)[:, None]).to(device, dtype)
@@ -319,6 +353,7 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
                 best = torch.minimum(f, best)
             per_row = share[:, :, None].expand(*shape).reshape(n)
             v = v + per_row.to(device, dtype)[:, None] * step
+            line.__exit__()
         return v, best
 
     if not prior:
@@ -350,13 +385,15 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
 
     def prior_step(x, t, s_t):
         """The score [n, J, 3] at x and the Tweedie precision [n, dp, dp] (float64, on `work`)."""
-        field, jac = finite_score(x, t)
-        try:
-            precision = tweedie_precision(jac, s_t, s.floor)[0]
-        except torch.linalg.LinAlgError:  # finite but eigh failed: once more with the Jacobian rounded to float32
-            precision = tweedie_precision(jac.float().double(), s_t, s.floor)[0]
-            if stats is not None:
-                stats["eigh_retries"] = stats.get("eigh_retries", 0) + 1
+        with clock("score + jacobian"):
+            field, jac = finite_score(x, t)
+        with clock("tweedie precision"):
+            try:
+                precision = tweedie_precision(jac, s_t, s.floor)[0]
+            except torch.linalg.LinAlgError:  # finite but eigh failed: once more with the Jacobian rounded to float32
+                precision = tweedie_precision(jac.float().double(), s_t, s.floor)[0]
+                if stats is not None:
+                    stats["eigh_retries"] = stats.get("eigh_retries", 0) + 1
         return field, precision
 
     times = anneal_times(model, s.steps, s.schedule, s.start_at)
@@ -440,6 +477,8 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
         field, precision = prior_step(x, t, s_t)
         u = (s_t * field).reshape(n, dp)
         v, objective = gauss_newton(x, u, precision, target, particles)
+        rest_of_step = clock("resample + noise")
+        rest_of_step.__enter__()
         x0_hat, x0 = exp_frame(x, u.reshape(n, -1, 3)), exp_frame(x, v.reshape(n, -1, 3))
         if trace is not None:
             trace.append(dict(sqrt_s=s_t ** 0.5, refine=refine, x0=x0.cpu(), objective=objective.cpu()))
@@ -474,6 +513,7 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
         else:
             noise = _igso3_noise(model, s.temperature ** 2 * s_next, (n, len(own))).to(dtype)
             x = exp_frame(x0, noise)
+        rest_of_step.__exit__()
     if stats is not None:
         stats["resampled_group_steps"] = stats.get("resampled_group_steps", 0) + resampled
         stats["exploring_steps"] = exploring
