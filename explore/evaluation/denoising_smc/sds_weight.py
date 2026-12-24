@@ -14,6 +14,9 @@ Run (one GPU):
     CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 PYTHONPATH=src python \
         explore/evaluation/denoising_smc/sds_weight.py --weights 0.1 0.03 0.01 --device cuda:0 \
         --out ~/data/experiments/denoising/smc_sds_weight
+With --scale s the acceleration term's weights are s W (the start A is then the fit at s W too) and the files get
+the suffix _s<s>; the adaptive weight of these runs is applied by adaptive.py --family sds (2026-12-24).
+
 Evaluate (Mac, where A and D are):
     PYTHONPATH=src python explore/evaluation/denoising_smc/sds_weight.py --evaluate
 """
@@ -42,8 +45,8 @@ KX123 = Path("~/data/experiments/noise_expert/band/kx123").expanduser()
 OUT = "smc_sds_weight"
 
 
-def tag(c: float) -> str:
-    return f"{c:g}"
+def tag(c: float, scale: float = 1.0) -> str:
+    return f"{c:g}" if scale == 1.0 else f"{c:g}_s{scale:g}"
 
 
 def run(args) -> None:
@@ -54,14 +57,14 @@ def run(args) -> None:
     model = load_model(KX123, device=args.device)
     skeleton = body.skeleton.to(args.device)
     all_gt, _ = sequences("valid", n_valid=200)
-    inv_var = velocity_precision(gt_joints(all_gt, body), order=2)
+    inv_var = velocity_precision(gt_joints(all_gt, body), order=2) * args.scale
     out = args.out.expanduser()
     out.mkdir(parents=True, exist_ok=True)
     report_file = out / "report.json"
     report = json.loads(report_file.read_text()) if report_file.is_file() else {}
     for mm in args.levels:
         sigma = mm / 1000
-        todo = [c for c in args.weights if not (out / f"valid_{mm}mm_c{tag(c)}.pt").is_file()]
+        todo = [c for c in args.weights if not (out / f"valid_{mm}mm_c{tag(c, args.scale)}.pt").is_file()]
         if not todo:
             continue
         window = (SDS[sigma]["t_max"], SDS[sigma]["t_min"])
@@ -82,12 +85,12 @@ def run(args) -> None:
             print(f"  {mm} mm: {min(lo + args.chunks_per_batch, len(gt))}/{len(gt)} chunks, "
                   f"{time.time() - start:.0f} s", flush=True)
         for c in todo:
-            file = out / f"valid_{mm}mm_c{tag(c)}.pt"
+            file = out / f"valid_{mm}mm_c{tag(c, args.scale)}.pt"
             tmp = file.with_suffix(".tmp")
             torch.save(dict(particles=torch.cat(parts[c], 1), seconds=seconds[c], names=names, weight=c,
-                            window=window), tmp)
+                            window=window, scale=args.scale), tmp)
             tmp.rename(file)
-            report[f"{mm}mm_c{tag(c)}"] = dict(seconds=seconds[c], weight=c, window=window)
+            report[f"{mm}mm_c{tag(c, args.scale)}"] = dict(seconds=seconds[c], weight=c, window=window, scale=args.scale)
         report_file.write_text(json.dumps(report, indent=1))
     print("written", out)
 
@@ -109,8 +112,8 @@ def evaluate(args) -> None:
         print(f"== validation, {len(gt)} chunks, {mm} mm, no filter; MPJPE / MPVPE (mm) ==")
         rows = {"A no prior": DATA / "smc_noprior" / f"valid_{mm}mm.pt",
                 "B c=1": DATA / "smc_ablation_sds" / f"valid_{mm}mm.pt"}
-        for file in sorted((DATA / OUT).glob(f"valid_{mm}mm_c*.pt"),
-                           key=lambda f: -float(f.stem.split("_c")[1])):
+        scale_one = [f for f in (DATA / OUT).glob(f"valid_{mm}mm_c*.pt") if "_s" not in f.stem.split("_c")[1]]
+        for file in sorted(scale_one, key=lambda f: -float(f.stem.split("_c")[1])):
             rows[f"B c={file.stem.split('_c')[1]}"] = file
         rows["D full anneal"] = DATA / "smc_kx123_p1_e1" / f"valid_{mm}mm.pt"
         table = {label: errors(file) for label, file in rows.items() if file.is_file()}
@@ -134,6 +137,7 @@ def main() -> int:
     parser.add_argument("--chunks-per-batch", type=int, default=10)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--scale", type=float, default=1.0, help="factor on the term's weights W")
     parser.add_argument("--out", type=Path, default=DATA / OUT)
     args = parser.parse_args()
     if args.evaluate:

@@ -15,6 +15,13 @@ Runs (anneal_denoise.py --model kx123 --particles 1 --explore 1 --temporal accel
 
 Run from the root (Mac):
     PYTHONPATH=src python explore/evaluation/denoising_smc/adaptive.py
+
+--family sds (2026-12-24): the same rule on SDS with our solver at the weight 0.07 / s (sds_weight.py, c chosen at
+scale 1 in section 12 of the report, kept at the other scales), validation only. Rule (written 2026-12-24 before the
+runs at 0.25 W and 0.1 W): the adaptive SDS row is taken if its paired MPJPE - that of SDS at scale 1 is below 0 with
+the interval below 0 at both levels. It then replaces the adaptive SMC as our denoising procedure if adaptive SDS -
+adaptive SMC, paired MPJPE, is below 0 with the interval below 0 at both levels; otherwise the adaptive SMC stays.
+MPVPE reported as measured. The row so chosen gets its test, once.
 """
 import argparse
 import json
@@ -35,6 +42,10 @@ from hp.models.io import load_model  # noqa: E402
 DATA = Path("~/data/experiments/denoising").expanduser()
 KX123 = Path("~/data/experiments/noise_expert/band/kx123").expanduser()
 RUNS = {1.0: "smc_kx123_p1_e1", 0.25: "smc_kx123_p1_e1_s025", 0.1: "smc_kx123_p1_e1_s010"}
+SDS_C = 0.07
+SDS_RUNS = {1.0: f"smc_sds_weight/valid_{{mm}}mm_c{SDS_C:g}.pt",
+            0.25: f"smc_sds_weight/valid_{{mm}}mm_c{SDS_C:g}_s0.25.pt",
+            0.1: f"smc_sds_weight/valid_{{mm}}mm_c{SDS_C:g}_s0.1.pt"}
 LIMIT = 1.0  # sigma^2 per coordinate
 
 
@@ -44,7 +55,10 @@ def main() -> None:
     parser.add_argument("--levels", type=int, nargs="+", default=[40, 100])
     parser.add_argument("--chunks", type=int, default=None, help="the first n only (a smoke run)")
     parser.add_argument("--data", type=Path, default=DATA, help="where the run folders are")
+    parser.add_argument("--family", choices=["smc", "sds"], default="smc")
     args = parser.parse_args()
+    if args.family == "sds" and args.split != "valid":
+        raise SystemExit("--family sds: validation only so far")
     own = joints_of(load_model(KX123))
     gt, names = sequences(args.split, n_valid=200)
     gt = gt[:args.chunks]
@@ -53,21 +67,30 @@ def main() -> None:
     for mm in args.levels:
         sigma = mm / 1000
         noisy = noisy_joints(gt_joints(gt, body), sigma)
-        preds, residual = {}, {}
-        for scale, folder in RUNS.items():
-            particles = torch.load(args.data.expanduser() / f"{folder}{suffix}" / f"{args.split}_{mm}mm.pt", weights_only=True)["particles"]
-            pred = to_body(particles[0].double(), own).view(*gt.shape[:2], 21, 3, 3)  # K = 1: the particle itself
-            joints = gt_joints(pred.float(), body)
-            preds[scale] = pred
-            residual[scale] = ((joints - noisy) ** 2)[:, :, 4:].mean((1, 2, 3)) / sigma ** 2  # [S]
-        scales = sorted(RUNS)  # ascending, so the largest scale within the limit wins
-        pick = torch.zeros(len(gt), dtype=torch.long)
-        for i, scale in enumerate(scales):
-            pick = torch.where(residual[scale] <= LIMIT, i, pick)
-        chosen = torch.tensor(scales, dtype=torch.float64)[pick]
-        adaptive = torch.stack([preds[scales[k]][i] for i, k in enumerate(pick.tolist())])
-        rows = {f"scale {s:g}": preds[s] for s in sorted(RUNS, reverse=True)}
+
+        def family(files):  # {scale: file} -> the predictions per scale, the adaptive one, the scale per chunk
+            preds, residual = {}, {}
+            for scale, file in files.items():
+                particles = torch.load(file, weights_only=True)["particles"]
+                pred = to_body(particles[0].double(), own).view(-1, gt.shape[1], 21, 3, 3)[:len(gt)]  # K = 1
+                joints = gt_joints(pred.float(), body)
+                preds[scale] = pred
+                residual[scale] = ((joints - noisy) ** 2)[:, :, 4:].mean((1, 2, 3)) / sigma ** 2  # [S]
+            scales = sorted(files)  # ascending, so the largest scale within the limit wins
+            pick = torch.zeros(len(gt), dtype=torch.long)
+            for i, scale in enumerate(scales):
+                pick = torch.where(residual[scale] <= LIMIT, i, pick)
+            chosen = torch.tensor(scales, dtype=torch.float64)[pick]
+            return preds, torch.stack([preds[scales[k]][i] for i, k in enumerate(pick.tolist())]), chosen
+
+        data = args.data.expanduser()
+        smc_files = {scale: data / f"{folder}{suffix}" / f"{args.split}_{mm}mm.pt" for scale, folder in RUNS.items()}
+        preds, adaptive, chosen = family(smc_files if args.family == "smc" else
+                                         {scale: data / f.format(mm=mm) for scale, f in SDS_RUNS.items()})
+        rows = {f"scale {s:g}": preds[s] for s in sorted(preds, reverse=True)}
         rows["adaptive (residual <= 1)"] = adaptive
+        if args.family == "sds":
+            rows["SMC adaptive"] = family(smc_files)[1]
         if args.split == "test":  # the published rows on the same chunks and noise
             for label, row in PUBLISHED.items():
                 saved = torch.load(cache_path(CACHE, row, "test", sigma), weights_only=True)
@@ -76,7 +99,8 @@ def main() -> None:
                 rows[label] = saved["pred"]
         errors = {}
         print(f"== {args.split}, {len(gt)} chunks, {mm} mm, no filter; MPJPE / MPVPE (mm) ==")
-        print("  chunks per scale: " + ", ".join(f"{s:g}: {int((chosen == s).sum())}" for s in sorted(RUNS, reverse=True)))
+        print(f"  {args.family}; chunks per scale: "
+              + ", ".join(f"{s:g}: {int((chosen == s).sum())}" for s in sorted(RUNS, reverse=True)))
         for label, pred in rows.items():
             m = metrics(pred.float(), gt, noisy, body)
             errors[label] = {key: m[key].mean(1) for key in ("mpjpe", "mpvpe")}
@@ -87,6 +111,12 @@ def main() -> None:
                     f"{key} {p['mean']:+.2f} [{p['lo']:+.2f}, {p['hi']:+.2f}] {p['a_better']:.0%}"
                     for key in ("mpjpe", "mpvpe") for p in [paired(errors[label][key], errors["scale 1"][key])])
                 print(f"  {label} - scale 1: {text}")
+        if args.family == "sds":
+            text = "  ".join(
+                f"{key} {p['mean']:+.2f} [{p['lo']:+.2f}, {p['hi']:+.2f}] {p['a_better']:.0%}"
+                for key in ("mpjpe", "mpvpe")
+                for p in [paired(errors["adaptive (residual <= 1)"][key], errors["SMC adaptive"][key])])
+            print(f"  adaptive - SMC adaptive: {text}")
         for label in PUBLISHED if args.split == "test" else []:
             text = "  ".join(
                 f"{key} {p['mean']:+.2f} [{p['lo']:+.2f}, {p['hi']:+.2f}] {p['a_better']:.0%}"
