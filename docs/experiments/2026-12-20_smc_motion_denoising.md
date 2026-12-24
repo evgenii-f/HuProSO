@@ -37,8 +37,16 @@ protocol, the published rows and SDS "ours" are from there).
   +0.16] / −1.45 mm at 40 mm, so the rule (both levels) fails only on 40 mm MPJPE. SDS with this solver and the
   Tweedie weight 1/s is worse than no prior at all (+5.5 / +7.6 mm). At 40 mm the solver and term alone already beat
   DPoser and our SDS by 2.3 / 1.7 mm of MPJPE (first 100 chunks). See section 11.
+- **2026-12-24, tuned (validation): SDS with this solver and a tuned weight beats the anneal, tuned or not, at both
+  levels; the ablation's "anneal beats SDS" held for the weight 1/s only.** With the prior term $0.07/s$ instead of
+  $1/s$ (grid of 6, flat between 0.05 and 0.1): 15.56 / 31.47 mm at 40 mm and 28.73 / 47.51 at 100 mm, against the
+  anneal 16.44 / 33.48 and 30.05 / 49.54 and the best of a 15-trial study of the anneal 16.11 / 32.02 and 30.01 /
+  50.18. Tuned anneal − tuned SDS: MPJPE +0.55 [+0.49, +0.60] and +1.29 [+1.10, +1.50] mm, MPVPE +0.55 and +2.68 mm;
+  SDS is better on 92 % and 88 % of the chunks. Both at the term's scale 1, chosen on the chunks they are compared on.
+  See section 12.
 - **Decision.** The adaptive SMC on kx123, (1, 1), is our denoising procedure for the comparison without post-hoc
-  filters. Open: the MPVPE at 100 mm, filters on top of the anneal, and the unknown $\sigma$ outside the protocol.
+  filters (its test rows stand). Reopened by section 12: SDS with this solver and the weight $0.07/s$ is better on
+  validation at the term's scale 1; with the adaptive weight and on the test it has not run. Open: the MPVPE at 100 mm, filters on top of the anneal, and the unknown $\sigma$ outside the protocol.
 
 ## Setup
 
@@ -236,6 +244,48 @@ On the first 100 chunks the fit without prior (A) is better than DPoser and our 
 and −1.68 [−2.19, −1.13] mm of MPJPE) and worse at 100 mm (+1.08 and +2.52): at 40 mm most of the lead over the
 published procedures is the term and the solver; at 100 mm it is the prior, used by the anneal.
 
+### 12. SDS with a tuned weight against a tuned anneal (validation, 2026-12-24, `sds_weight.py`, `anneal_study.py`)
+
+Section 11 compared the anneal with SDS at one untuned weight. Both were tuned here, on the 200 validation chunks,
+the term at scale 1, (E, K) = (1, 1), 100 steps, kx123 (workstation2, both GPUs shared with other jobs).
+
+- **SDS (B) weight.** The prior term $c\,|\log(x^\top \hat x_0) - v|^2 / (2s)$, $c$ on a grid of 6 placed by a pilot
+  on 10 chunks ($c$ from 0.3 to $10^{-4}$: minimum about 0.03-0.1, $c \le 10^{-3}$ is the fit without prior). Rule
+  written before: $c^*$ is the lowest mean MPJPE per level; "the anneal beats SDS with a tuned weight" if D − B($c^*$)
+  is below 0 with the interval below 0 at both levels.
+- **Anneal (D) study.** Optuna TPE, 15 trials per level, objective mean MPJPE; trial 0 the current settings (it
+  reproduced D within 0.02 mm); ranges explore_until 0.25-1.0 rad, temperature 0.25-1.0, gn_iters 1-4, floor
+  $10^{-4}$-$10^{-2}$ (log), max_turn 0.3-1.5 rad. The best trial per level is "D tuned".
+
+| row (200 chunks), MPJPE / MPVPE (mm) | 40 mm | 100 mm |
+|---|---|---|
+| A no prior | 17.09 / 36.57 | 33.91 / 57.12 |
+| B, $c = 1$ (section 11) | 22.59 / 43.30 | 41.52 / 68.85 |
+| B, $c = 0.14$ | 15.94 / 32.08 | 29.18 / 49.00 |
+| B, $c = 0.1$ | 15.67 / 31.64 | 28.79 / 47.87 |
+| **B, $c = 0.07$** ($c^*$ at both levels) | **15.56 / 31.47** | **28.73 / 47.51** |
+| B, $c = 0.05$ | 15.57 / 31.53 | 28.87 / 47.67 |
+| B, $c = 0.035$ | 15.66 / 31.82 | 29.21 / 48.31 |
+| B, $c = 0.025$ | 15.78 / 32.18 | 29.64 / 49.12 |
+| D full anneal | 16.44 / 33.48 | 30.05 / 49.54 |
+| D tuned (40 mm trial 13, 100 mm trial 14) | 16.11 / 32.02 | 30.01 / 50.18 |
+
+| paired, MPJPE / MPVPE (mm) | 40 mm | 100 mm |
+|---|---|---|
+| D − B($c^*$) | +0.88 [+0.81, +0.94] / +2.01 [+1.63, +2.39] | +1.32 [+1.17, +1.48] / +2.04 [+1.51, +2.58] |
+| D tuned − B($c^*$) | +0.55 [+0.49, +0.60] / +0.55 [+0.23, +0.87] | +1.29 [+1.10, +1.50] / +2.68 [+2.13, +3.23] |
+| D tuned − D | −0.33 [−0.38, −0.27] / −1.46 [−1.79, −1.12] | −0.04 [−0.13, +0.07] / +0.64 [+0.35, +0.93] |
+| B($c^*$) − A | −1.53 [−1.62, −1.44] / −5.10 | −5.18 [−5.41, −4.96] / −9.61 |
+
+The rule fails the other way: SDS with the tuned weight is better than the anneal and than the tuned anneal at both
+levels, on 92 % (40 mm) and 88 % (100 mm) of the chunks by MPJPE. The grid is flat at its minimum (0.05-0.1 within
+0.15 mm), so choosing $c^*$ on these chunks favours B by little. The study gained at 40 mm only (best trials with
+explore_until 0.27-0.36 rad and 4 Gauss-Newton passes) and nothing at 100 mm. Read with section 11: with the term in
+an exact Gauss-Newton step, a weak isotropic pull to the Tweedie mean at small noise does better here than the anneal
+from $t = 1$ with the Tweedie covariance; the weight $1/s$ was about 14 times too strong. SDS uses forward calls of
+the network only (no Jacobian); its cost was not measured on a free GPU (the times on the shared workstation2, about
+900 s per weight and level for B and 200-1100 s per trial for D, are not a benchmark).
+
 ## Conclusions
 
 - An exact second-order data step with an acceleration term turns the anneal from far behind SDS (per frame, velocity)
@@ -246,6 +296,11 @@ published procedures is the term and the solver; at 100 mm it is the prior, used
 - The anneal from high noise matters at 100 mm (−1.7 mm MPJPE, −4.4 mm MPVPE against starting at small noise) and
   for MPVPE at 40 mm; the claim "the anneal helps" holds with that 40 mm MPJPE exception (+0.11 mm). At 40 mm the lead
   over the published procedures is mostly the term and the exact solver.
+- That held against SDS at the weight $1/s$ only. With the weight tuned ($0.07/s$), SDS with the same solver is better
+  than the anneal and than a tuned anneal at both levels (validation, term at scale 1): −0.55 / −1.29 mm MPJPE against
+  the tuned anneal. For denoising the gain is the term in the exact second-order step plus a weak pull of the prior;
+  the anneal's own part is not needed there. Whether that holds with the adaptive weight and on the test, and for
+  mesh recovery, is open.
 - Against the published procedures run as published, without filters: 2.6-2.7 mm better MPJPE than DPoser, 3.4-7.2 mm
   than PoseD-Flow, level MPVPE with DPoser and our SDS at 100 mm, at a cost of the same order as DPoser.
 - Next, if pursued: MPVPE at 100 mm (end bones with one particle), the filters or the similar-frame averaging on top
@@ -259,9 +314,10 @@ published procedures is the term and the solver; at 100 mm it is the prior, used
 - **More was printed on the test than the rows.** `anneal_denoise.py --split test` also prints the anneal with the
   pipeline and with similar frames, and SDS + pipeline as its reference; none of them was chosen. The SDS + pipeline
   numbers are, for RSGM, the test planned (not yet run) in the 11-16 report's 12-17 section: they have now been seen.
-- **The ablation's SDS (B) is one untuned variant** (weight 1/s, our SDS's window). A tuned weight might bring SDS
-  with this solver close to the anneal; that would be a search, not run. "The anneal beats SDS" holds for this
-  variant only.
+- **The ablation's SDS (B) was one untuned variant** (weight 1/s); section 12 tuned it and the conclusion turned.
+  Tuned in section 12 is the weight only: SDS's window (of 11-21, chosen for Adam) and its 100 steps were kept.
+- **Section 12 chooses on the chunks it reports** (both B's weight and D's study), and only at the term's scale 1;
+  the adaptive weight of section 7 was not combined with B, and B has no test row.
 - **$\sigma$ is known** (the protocol). In use it would have to be estimated.
 - **One seed** of each run; the validation (HDM05, SFU, MoSh) and the test (HumanEva) differ in motion.
 - **Not with filters.** Our SDS with the validated pipeline is still better on the test at 100 mm (24.47 against 26.53
@@ -274,10 +330,11 @@ published procedures is the term and the solver; at 100 mm it is the prior, used
 - Code: branch `experimental/smc-denoise`, `explore/evaluation/denoising_smc/`: `anneal_denoise.py` (the procedure;
   `--temporal acceleration --particles 1 --explore 1 --model <kx123> --scale s --split valid|test`), `failures.py`,
   `grid.py`, `scale_check.py`, `accel_rows.py` (first-order check), `adaptive.py` (rule and rows, `--split test` with
-  the published rows), `test_rows.py`, `benchmark.py`, `polish.py`, `ablation.py`; `hp.hmr.anneal` (anneal, Jacobian, Tweedie
+  the published rows), `test_rows.py`, `benchmark.py`, `polish.py`, `ablation.py`, `sds_weight.py`, `anneal_study.py`; `hp.hmr.anneal` (anneal, Jacobian, Tweedie
   precision); `hp.models.motion_denoising` (`accel` option).
 - Runs (`~/data/experiments/denoising/`, on the Mac): `smc_accel` ((32, 8), s10), `smc_noprior`, `smc_p1_e1` ((1, 1),
   s10), `smc_kx123_p1_e1` (+ `_s025`, `_s010`, each with `_test`), `smc_failures`, `smc_scale`,
-  `smc_kx123_p1_e1_polish`, `smc_ablation_low`, `smc_ablation_sds`; each has `valid|test_<mm>mm.pt` (key `particles`) and `report.json`; the benchmark
+  `smc_kx123_p1_e1_polish`, `smc_ablation_low`, `smc_ablation_sds`, `smc_sds_weight` (`valid_<mm>mm_c<c>.pt`), `smc_anneal_study`
+  (`valid_<mm>mm_trial<n>.pt`; Optuna `optuna/smc_anneal_<mm>mm.db`); each has `valid|test_<mm>mm.pt` (key `particles`) and `report.json`; the benchmark
   `benchmark_ws1.json` (copied next to this report) and `.log`.
 - Published rows: `~/data/experiments/denoising/cache/<label>/test_<mm>mm.pt`.
