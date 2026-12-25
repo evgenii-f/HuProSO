@@ -35,6 +35,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from hp.evaluation.data import load_reference  # noqa: E402
 from hp.models.io import load_model  # noqa: E402
+from hp.utils.device import resolve_device  # noqa: E402
 from hp.models.ace_features import AceFeatures, ace_statistics  # noqa: E402
 from hp.models.band import log_bands  # noqa: E402
 from hp.models.rsgm import fit_joint_scale, joint_cov_power, joint_covariance, z_statistics  # noqa: E402
@@ -469,6 +470,7 @@ def main() -> int:
     parser.add_argument("--check", type=int, default=N_CHECK, help="valid poses of the quick check (0: none)")
     parser.add_argument("--dry-run", action="store_true", help="print the configuration and the plan, train nothing")
     args, overrides = parser.parse_known_args()
+    args.device = resolve_device(args.device)  # the trainer falls back the same way; the quick check must follow
     bad = [o for o in overrides if "=" not in o or o.startswith("-")]
     if bad:
         parser.error(f"unknown arguments {bad}; settings of train_model.py are given as key=value")
