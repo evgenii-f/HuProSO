@@ -59,8 +59,12 @@ nothing but the time: N > K needs smc.
 The camera translation stays that of the camera stage (as in every body stage here). The root orientation, the shape
 and the joints the prior does not have (the toes of a 19-joint model) are frozen while exploring; while refining they
 join the data step, with the prior |beta|^2 / 2 on the shape and none on the others (Gauss-Newton: more blocks of the
-same step; adam: Adam steps with lr). Two options change what moves (Gauss-Newton only, off by default; first used in
-explore/hmr/anneal_free.sh):
+same step; adam: Adam steps with lr). One option keeps the toes out (Gauss-Newton only, off by default):
+    toes_at_rest: the joints the prior does not have stay at rest (the identity) from start to end, as 91.9% of the
+       toe joints of the training poses. Free, they turn by 27.5 deg on average on the 3DPW validation set, where no
+       keypoint of the feet is seen: the face keypoints move them through the pose blend shapes of SMPL-X (session
+       "hmr improvement", 2026-12-23; ~/data/experiments/hmr/diagnostics/anneal_toes/).
+Two options change what moves (Gauss-Newton only, off by default; first used in explore/hmr/anneal_free.sh):
     joint: root and shape join the data step from the first step on, while the pose is still loose (as in SDS and
        D-Flow, which move them with the pose from the start); the toes still wait for refining;
     free_transl: the camera translation joins the data step while refining, without a prior (unit damping, as the
@@ -169,6 +173,13 @@ class AnnealSettings:
     sample: bool = False  # the data step draws from its Laplace approximation instead of taking the minimum
     temperature: float = 1.0  # the std of the fresh noise of the exploring steps, in units of sqrt(s(t_next))
     weight_power: float = 1.0  # smc: lambda, the factor of the potential's change in the log weights
+    shape_weight: Optional[float] = None  # px^2: the shape prior weighs lambda |beta|^2 / 2 with lambda = shape_weight
+    # * depth / sigma_y^2 per image, i.e. shape_weight against the data term in px^2 (50 in PoseD-Flow's body stage
+    # and our D-Flow rows; DPoser's SMPLify steps it from 2500 to 4 over its five stages); None: N(0, I), which weighs
+    # sigma_y^2 / depth px^2 (median 172 on 3DPW validation, 300 on EHF). Gauss-Newton data steps only (session "hmr
+    # improvement", 2026-12-23: 50 gains 3 to 4 mm on 3DPW validation with smc_t050 and fact_RDW s10, and fixes the
+    # lean of the legs)
+    toes_at_rest: bool = False  # the joints the prior does not have stay at the identity; Gauss-Newton data steps only
 
 
 def anneal_times(model: RSGM, steps: int, schedule: str, start_at: Optional[float] = None) -> torch.Tensor:
@@ -265,6 +276,10 @@ def anneal(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, root: torch
         raise ValueError("joint and free_transl need a Gauss-Newton data step (tweedie or isotropic).")
     if s.sample and (s.data_step == "adam" or s.gn_iters < 1):
         raise ValueError("sample needs a Gauss-Newton data step with gn_iters >= 1.")
+    if s.shape_weight is not None and (s.data_step == "adam" or s.shape_weight <= 0):
+        raise ValueError(f"shape_weight must be positive and needs a Gauss-Newton data step, got {s.shape_weight}.")
+    if s.toes_at_rest and s.data_step == "adam":
+        raise ValueError("toes_at_rest needs a Gauss-Newton data step (tweedie or isotropic).")
     if s.explore_repeats < 1:
         raise ValueError(f"explore_repeats must be at least 1, got {s.explore_repeats}.")
     explorers = s.explore_particles or s.particles
@@ -288,11 +303,13 @@ def anneal(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, root: torch
     depth = (tau[:, 2] / focal / UNIT) ** 2
     until = s.explore_until if s.explore_until is not None else s.sigma_data
     # what the prior of the pose does not cover: root [n, 3, 3], shape [n, 10], toes [n, len(rest), 3, 3], camera [n, 3]
-    state = dict(root=roma.rotvec_to_rotmat(root.to(dtype)), betas=betas.to(dtype).clone(),
-                 toes=start[:, rest].clone(), transl=tau.clone())
+    toes = torch.eye(3, device=start.device, dtype=start.dtype).expand(n, nr, 3, 3).clone() if s.toes_at_rest \
+        else start[:, rest].clone()
+    state = dict(root=roma.rotvec_to_rotmat(root.to(dtype)), betas=betas.to(dtype).clone(), toes=toes,
+                 transl=tau.clone())
     camera = ("transl",) if s.free_transl else ()
     exploring_moves = ("root", "betas") + camera if s.joint else ()
-    refining_moves = ("root", "betas") + (("toes",) if rest else ()) + camera
+    refining_moves = ("root", "betas") + (("toes",) if rest and not s.toes_at_rest else ()) + camera
 
     place = torch.tensor([(own + rest).index(j) for j in range(21)], device=device)  # [own, rest] -> the 21 joints
 
@@ -309,6 +326,10 @@ def anneal(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, root: torch
     def data_loss(e, copies=1):
         """L [copies * n] of the pixel residuals e [copies * n, 25, 2]."""
         return (rep(weight, copies) * gmof(e, s.sigma).sum(-1)).sum(-1) * rep(depth, copies)
+
+    def shape_lambda():
+        """The weight [n] of |beta|^2 / 2 per row (shape_weight), or None for N(0, I); depth of the current rows."""
+        return None if s.shape_weight is None else s.shape_weight * depth / s.sigma_y ** 2
 
     def loss_of(own_pose):
         return data_loss(residual(own_pose, *(state[key] for key in ("root", "betas", "toes", "transl"))))
@@ -369,7 +390,11 @@ def anneal(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, root: torch
             dv = (p[:, :dp] - rep(u, copies)).double().reshape(copies, n, dp)
             f = data_loss(e, copies).double() / (2 * s.sigma_y ** 2)
             f = f + 0.5 * (dv[..., None, :] @ precision @ dv[..., None]).reshape(-1)
-            return f + 0.5 * shape.pow(2).sum(-1).double() if "betas" in at else f
+            if "betas" not in at:
+                return f
+            lam = shape_lambda()
+            squared = shape.pow(2).sum(-1).double()
+            return f + 0.5 * (squared if lam is None else rep(lam, copies).double() * squared)
 
         def linearize(p, base):
             """The residuals [n, 25, 2] at p and d residual / d p [n, 50, d], by forward-mode AD: the batch repeated
@@ -404,7 +429,12 @@ def anneal(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, root: torch
                 grad[:, :dp] += (precision @ (v - u).double()[..., None])[..., 0]
                 hess.diagonal(dim1=1, dim2=2)[:, dp:] += 1.0  # shape: N(0, I); the others: no prior, a unit damping
                 if "betas" in at:
-                    grad[:, at["betas"]] += state["betas"].double()
+                    lam = shape_lambda()
+                    if lam is None:
+                        grad[:, at["betas"]] += state["betas"].double()
+                    else:
+                        hess.diagonal(dim1=1, dim2=2)[:, at["betas"]] += lam.double()[:, None] - 1.0
+                        grad[:, at["betas"]] += lam.double()[:, None] * state["betas"].double()
                 step = -torch.linalg.solve_ex(hess, grad)[0].to(dtype)  # no error check: no sync with the host
                 turns = [step[:, :dp].reshape(n, -1, 3).norm(dim=-1)]
                 turns += [step[:, at[key]].reshape(n, -1, 3).norm(dim=-1) for key in ("root", "toes") if key in at]
@@ -520,7 +550,10 @@ def anneal(model: RSGM, body: KeypointBody, keypoints: torch.Tensor, root: torch
     pose[:, own] = x0
     if rest:
         pose[:, rest] = state["toes"]
-    score = loss / (2 * s.sigma_y ** 2) + 0.5 * state["betas"].pow(2).sum(-1) - log_p
+    shape_term = 0.5 * state["betas"].pow(2).sum(-1)
+    if s.shape_weight is not None:
+        shape_term = shape_lambda() * shape_term
+    score = loss / (2 * s.sigma_y ** 2) + shape_term - log_p
     out = dict(root=roma.rotmat_to_rotvec(state["root"]), body_pose=roma.rotmat_to_rotvec(pose).reshape(n, 63),
                betas=state["betas"], transl=state["transl"])
     return {**{k: v.to(root.dtype) for k, v in out.items()}, "loss": loss, "log_p": log_p, "score": score}
