@@ -41,7 +41,7 @@ from hp.models.io import load_model  # noqa: E402
 
 DATA = Path("~/data/experiments/denoising").expanduser()
 KX123 = Path("~/data/experiments/noise_expert/band/kx123").expanduser()
-RUNS = {1.0: "smc_kx123_p1_e1", 0.25: "smc_kx123_p1_e1_s025", 0.1: "smc_kx123_p1_e1_s010"}
+RUNS = {1.0: "smc_kx123_p1_e1", 0.25: "smc_kx123_p1_e1_s025", 0.1: "smc_kx123_p1_e1_s010"}  # --runs smc_kx123_p1_e1
 SDS_C = 0.07
 SDS_RUNS = {1.0: f"smc_sds_weight/valid_{{mm}}mm_c{SDS_C:g}.pt",
             0.25: f"smc_sds_weight/valid_{{mm}}mm_c{SDS_C:g}_s0.25.pt",
@@ -56,7 +56,11 @@ def main() -> None:
     parser.add_argument("--chunks", type=int, default=None, help="the first n only (a smoke run)")
     parser.add_argument("--data", type=Path, default=DATA, help="where the run folders are")
     parser.add_argument("--family", choices=["smc", "sds"], default="smc")
+    parser.add_argument("--runs", default=None,
+                        help="the run folder of scale 1 of another model, <runs>_s025 and <runs>_s010 the others")
     args = parser.parse_args()
+    if args.runs:
+        RUNS.update({1.0: args.runs, 0.25: f"{args.runs}_s025", 0.1: f"{args.runs}_s010"})
     if args.family == "sds" and args.split != "valid":
         raise SystemExit("--family sds: validation only so far")
     own = joints_of(load_model(KX123))

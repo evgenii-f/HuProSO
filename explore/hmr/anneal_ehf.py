@@ -158,7 +158,7 @@ def run(args):
     settings = AnnealSettings(**options)
     n, explorers = len(data), settings.explore_particles or k
     body = SMPLX(device=args.device)
-    path = Path(MODEL_OF.get(args.setting, MODEL)).expanduser()
+    path = Path(args.model or MODEL_OF.get(args.setting, MODEL)).expanduser()
     weights = "weights_ema" if (path / "weights_ema.pt").is_file() else "weights"
     model = load_model(path, device=args.device, weights=weights)
     fitter = AnnealFitter(body, FitSettings(camera_lr=0.1), model, settings)
@@ -365,6 +365,8 @@ def main():
     p.add_argument("--valid", help="a validation set instead of EHF (timing)")
     p.add_argument("--limit", type=int, help="first n images (timing)")
     p.add_argument("--out", required=True)
+    p.add_argument("--model", help="the prior's folder instead of the setting's (a new model at a chosen setting; "
+                                    "give it its own --out)")
     p.add_argument("--shape-weight", type=float, help="the setting with this shape weight (px^2); named <setting>_w<w>")
     commands.add_parser("table").add_argument("folder")
     c = commands.add_parser("compare")
