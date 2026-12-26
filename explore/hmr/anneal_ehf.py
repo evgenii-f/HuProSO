@@ -142,6 +142,15 @@ def mean_fit(fits: dict, weights: torch.Tensor = None) -> dict:
     return dict(root=turn(fits["root"], 1), body_pose=turn(fits["body_pose"], 21), betas=betas)
 
 
+class OracleFitter(AnnealFitter):
+    """AnnealFitter whose body stage starts from the true body pose (self.truth [rows, 63], set per batch in the
+    order of the rows) instead of the camera stage's start pose; the camera stage is AnnealFitter's."""
+    truth = None
+
+    def _body_stage(self, k2d, conf, root, body_pose, betas, transl, focal, center) -> dict:
+        return super()._body_stage(k2d, conf, root, self.truth.to(body_pose), betas, transl, focal, center)
+
+
 def run(args):
     name = args.setting if args.shape_weight is None else f"{args.setting}_w{args.shape_weight:g}"
     out = Path(args.out).expanduser() / f"{name}_s{args.seed}.pt"
@@ -161,7 +170,20 @@ def run(args):
     path = Path(args.model or MODEL_OF.get(args.setting, MODEL)).expanduser()
     weights = "weights_ema" if (path / "weights_ema.pt").is_file() else "weights"
     model = load_model(path, device=args.device, weights=weights)
-    fitter = AnnealFitter(body, FitSettings(camera_lr=0.1), model, settings)
+    truth, t_grid = None, None
+    if args.oracle_t is not None:  # band diagnostic (explore/evaluation/band_oracle): the body stage from the truth
+        if not args.valid:
+            raise SystemExit("--oracle-t needs --valid (the truth of 3DPW's validation set)")
+        sys.path.insert(0, str(ROOT / "explore" / "evaluation" / "band_oracle"))
+        from common import tail_settings
+        settings, t_grid = tail_settings(model, settings, args.oracle_t)
+        explorers = settings.explore_particles or k
+        gt = torch.load(Path(args.truth).expanduser(), map_location="cpu", weights_only=True)
+        where = {name: i for i, name in enumerate(gt["names"])}
+        truth = gt["body_pose"][[where[name] for name in data.names]].float()
+        print(f"oracle start at t {t_grid:.4f} (sqrt(s) {settings.start_at:.3f} rad), {settings.steps} steps, smc "
+              f"{settings.smc}", flush=True)
+    fitter = (OracleFitter if truth is not None else AnnealFitter)(body, FitSettings(camera_lr=0.1), model, settings)
     print(name, settings, f"{n} images, {k} particles, seed {args.seed}", flush=True)
     torch.manual_seed(args.seed)
     size = max(1, args.rows // explorers)  # images per batch
@@ -169,6 +191,8 @@ def run(args):
     for lo in range(0, n, size):
         images = list(range(lo, min(lo + size, n)))
         rows = take(data, images * k)  # particle-major
+        if truth is not None:
+            fitter.truth = truth[images * k]
         start = initial(rows, body, "theirs", MEAN_PARAMS, None if data.boxes is not None else BEND_POSE)
         fitted = fitter.fit(rows.keypoints.to(args.device), *(start[key] for key in (
             "root", "body_pose", "betas", "transl", "focal", "center")))
@@ -181,6 +205,7 @@ def run(args):
     mean = score(body, mean_fit(fits), data, rotation)
     part = out.parent / (out.name + ".part")  # written whole, then renamed
     torch.save({"setting": name, "settings": dataclasses.asdict(settings), "seed": args.seed, "model": str(path),
+                "oracle_t": args.oracle_t, "t_grid": t_grid,
                 "weights": weights, "names": data.names, "minutes": minutes, "fits": fits, "particles": particles,
                 "karcher": mean}, part)
     part.replace(out)
@@ -368,6 +393,9 @@ def main():
     p.add_argument("--model", help="the prior's folder instead of the setting's (a new model at a chosen setting; "
                                     "give it its own --out)")
     p.add_argument("--shape-weight", type=float, help="the setting with this shape weight (px^2); named <setting>_w<w>")
+    p.add_argument("--oracle-t", type=float, help="band diagnostic: the body stage starts at the first time <= T of "
+                                                  "the anneal's grid from the true pose noised to it (needs --valid)")
+    p.add_argument("--truth", default="~/data/hmr_valid/3dpw_valid_330_gt.pt", help="the true poses of --valid")
     commands.add_parser("table").add_argument("folder")
     c = commands.add_parser("compare")
     c.add_argument("first")

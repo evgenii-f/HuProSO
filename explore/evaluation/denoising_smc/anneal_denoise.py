@@ -515,6 +515,9 @@ def main() -> int:
     parser.add_argument("--weights", default="weights", help="weights file of --model (kx123: weights_ema)")
     parser.add_argument("--device", default="mps")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--oracle-t", type=float, default=None,
+                        help="band diagnostic (explore/evaluation/band_oracle): start at the first time <= T of the "
+                             "full anneal's grid from the true rotations noised to it, and run the grid's steps below")
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
     order = 2 if args.temporal == "acceleration" else 1
@@ -528,6 +531,15 @@ def main() -> int:
     body = Body(device="cpu")
     model = load_model(args.model.expanduser(), device=args.device, weights=args.weights)
     own = joints_of(model)
+    t_grid = None
+    if args.oracle_t is not None:
+        if args.start is not None or args.no_prior:
+            raise SystemExit("--oracle-t takes neither --start nor --no-prior")
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "band_oracle"))
+        from common import tail_settings
+        settings, t_grid = tail_settings(model, settings, args.oracle_t)
+        print(f"oracle start at t {t_grid:.4f} (sqrt(s) {settings.start_at:.3f} rad), {settings.steps} steps, "
+              f"smc {settings.smc}", flush=True)
     skeleton = body.skeleton.to(args.device)
     report = {}
     for mm in args.levels:
@@ -553,6 +565,8 @@ def main() -> int:
             what.update(model=str(args.model.expanduser()), weights=args.weights)  # the default has no such keys
         if args.scale != 1.0:
             what.update(scale=args.scale)
+        if args.oracle_t is not None:
+            what.update(oracle_t=args.oracle_t, t_grid=t_grid)
         polished = None
         if args.polish:
             what.update(polish=args.polish, polish_floor=args.polish_floor, polish_level=args.polish_level,
@@ -581,11 +595,15 @@ def main() -> int:
             for lo in range(done_groups, len(groups), per_batch):
                 frames_per = gt.shape[1]
                 first = None if polished is None else polished[:, lo * frames_per:(lo + per_batch) * frames_per]
+                truth = None
+                if args.oracle_t is not None:  # the true rotations of the batch's frames, on the model's joints
+                    whole = gt if args.temporal != "none" else gt.flatten(0, 1)[:, None]
+                    truth = whole[lo:lo + per_batch][..., own, :, :].flatten(0, 1)
                 parts.append(anneal_chunks(model, skeleton, groups[lo:lo + per_batch], mm / 1000, inv_var,
                                            s=settings, stats=stats, order=order, prior=not args.no_prior,
                                            start=first, polish=args.polish,
                                            polish_floor=args.polish_floor, polish_level=args.polish_level,
-                                           polish_turn=args.polish_turn).cpu())
+                                           polish_turn=args.polish_turn, init=truth).cpu())
                 done_groups = min(lo + per_batch, len(groups))
                 seconds = before + time.time() - start
                 torch.save(dict(particles=torch.cat(parts, 1), groups=done_groups, seconds=seconds, stats=stats,
