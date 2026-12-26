@@ -147,10 +147,12 @@ def cmd_run(args):
 
 
 def cmd_test(args):
-    """The chosen row on the test, without the log-likelihood (see the docstring)."""
+    """The chosen row on the test, without the log-likelihood (see the docstring); --model LABEL=PATH: the chosen
+    sampler of that model instead (row "<LABEL> ode_sde")."""
     arena = G.Arena("test", args.device)
     cache = OUT / "test"
-    build = builder(CHOSEN, args.device)
+    row = add_model(args.model)[1] if args.model else CHOSEN
+    build = builder(row, args.device)
 
     def build_no_density():
         model = build()
@@ -158,11 +160,11 @@ def cmd_test(args):
         return model
     results = {}
     for stage in ("paper", "harness"):
-        print(f"{CHOSEN} / {stage}", flush=True)
-        results[stage] = G.run_stage(arena, CHOSEN, stage, build_no_density, {**identity(CHOSEN), "likelihood": False},
+        print(f"{row} / {stage}", flush=True)
+        results[stage] = G.run_stage(arena, row, stage, build_no_density, {**identity(row), "likelihood": False},
                                      cache)
-    print(f"\nTest ({len(arena.poses)} poses), kx123, 100 steps, one seed; the harness without log-likelihood.\n")
-    print(G.table([{"label": CHOSEN, **G.numbers(results)}], "test"))
+    print(f"\nTest ({len(arena.poses)} poses), 100 steps, one seed; the harness without log-likelihood.\n")
+    print(G.table([{"label": row, **G.numbers(results)}], "test"))
 
 
 def cmd_summary(args):
@@ -203,7 +205,7 @@ def main():
     parser.add_argument("command", choices=["check", "run", "summary", "test"])
     parser.add_argument("--device", default="mps")
     parser.add_argument("--rows", nargs="*", help="a subset of the rows (default: all)")
-    parser.add_argument("--model", help="run: LABEL=PATH, the own sampler and ode_sde of another model instead")
+    parser.add_argument("--model", help="LABEL=PATH, another model: run its own sampler and ode_sde, test its ode_sde")
     args = parser.parse_args()
     {"check": cmd_check, "run": cmd_run, "summary": cmd_summary, "test": cmd_test}[args.command](args)
 
