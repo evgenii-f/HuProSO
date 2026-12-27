@@ -194,7 +194,7 @@ def train_classifier(arena: G.Arena, radius: Radius, device: str) -> BinClassifi
     path = OUT / "classifier.pt"
     net = make_classifier(radius).to(device)
     if path.exists():
-        net.load_state_dict(torch.load(path, weights_only=True))
+        net.load_state_dict(torch.load(path, weights_only=True, map_location="cpu"))
         return net.eval().requires_grad_(False)
     model = P.load_model(P.run_folder(KX123), device=device, weights="weights_ema").eval()
     labels = radius.bins(arena.train)
@@ -253,11 +253,15 @@ class Guidance:
         return torch.logsumexp(torch.log_softmax(logits, -1) + self.log_w.to(x.device, x.dtype), -1)
 
     def __call__(self, x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
+        """Where x carries a graph (the guidance of rsgm_inpaint differentiates the score), so does the result."""
+        through = x.requires_grad
         with torch.enable_grad():
-            point = x.detach().requires_grad_(True)
-            (g,) = torch.autograd.grad(self.value(point, t).sum(), point)
-        m = x.transpose(-1, -2) @ g  # d/d eps of value(x exp(hat(eps))) at 0 is <x^T g, hat(e_i)>
-        return torch.stack([m[..., 2, 1] - m[..., 1, 2], m[..., 0, 2] - m[..., 2, 0], m[..., 1, 0] - m[..., 0, 1]], -1)
+            point = x if through else x.detach().requires_grad_(True)
+            (g,) = torch.autograd.grad(self.value(point, t).sum(), point, create_graph=through)
+            m = point.transpose(-1, -2) @ g  # d/d eps of value(x exp(hat(eps))) at 0 is <x^T g, hat(e_i)>
+            out = torch.stack([m[..., 2, 1] - m[..., 1, 2], m[..., 0, 2] - m[..., 2, 0],
+                               m[..., 1, 0] - m[..., 0, 1]], -1)
+        return out if through else out.detach()
 
 
 @contextmanager
