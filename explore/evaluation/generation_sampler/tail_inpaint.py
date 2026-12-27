@@ -24,7 +24,8 @@ guidance of rsgm_inpaint (the score is differentiated there).
 Numbers: per pose the MPVPE of the hidden part (mm), mean over K and over the four occlusions; differences to the
 control paired by pose, mean +- 1.96 standard errors over the poses (they are frames of recordings: the interval
 ignores that). By fifth of the pose's own rarity (RMS angle per joint to the 5th nearest of every tenth c10 training
-pose, as in the report of 2026-11-22) and by fifth of its own radius; per occlusion; best of K; APD.
+pose, as in the report of 2026-11-22) and by fifth of its own radius; per occlusion; best of K; APD. Added after
+the run: the radius of the completions against that of the truth (does the guidance move it, was there a bias).
 
 Rule, the one of the report of 2026-11-22, written 2026-12-27 before the run; per row against the control:
     the rarest fifth is lower by 2 mm or more, and the mean over all poses is not higher by more than 0.5 mm.
@@ -34,6 +35,7 @@ guidance is not developed further (said to the user before the run).
     python explore/evaluation/generation_sampler/tail_inpaint.py classifier --device cuda:0
     python explore/evaluation/generation_sampler/tail_inpaint.py run --rows control profile --device cuda:0
     python explore/evaluation/generation_sampler/tail_inpaint.py summary
+    python explore/evaluation/generation_sampler/tail_inpaint.py profile     # the weights of the rows, from beta 3.3
     bash explore/evaluation/generation_sampler/tail_inpaint.sh 0 1      # all of it on GPUs 0 and 1
 Output: ~/data/experiments/generation_sampler/tail_inpaint/ (new): classifier.pt, classifier.json,
 valid/<row>/<occlusion>.pt and <occlusion>_metrics.pt, summary.md.
@@ -54,7 +56,7 @@ from hp.evaluation import generation as G
 from hp.evaluation import pareto as P
 
 import tail_guidance as TG
-from tail_mass import KX123, Radius, log
+from tail_mass import KX123, SHARES, Radius, log
 
 BASE = Path("~/data/experiments").expanduser()
 OUT = BASE / "generation_sampler" / "tail_inpaint"
@@ -119,6 +121,24 @@ def cmd_run(args):
             log(f"{row} / {occlusion}: MPVPE {plain['mpvpe'].mean():.2f} mm, APD {plain['apd'].mean():.2f} cm")
 
 
+def cmd_profile(args):
+    """The numbers behind ROWS: the mass of the radius bins under the beta 3.3 weights of the 2026-11-22 report
+    (~/data/experiments/data_weighting/weights_b3.3.pt, in the order of the training poses)."""
+    arena = G.Arena("valid", "cpu")
+    radius = Radius(arena)
+    w = torch.load(BASE / "data_weighting/weights_b3.3.pt", weights_only=True).double()
+    rare = torch.load(BASE / "data_weighting/rarity.pt", weights_only=True).double()
+    bins = radius.bins(arena.train)
+    mass = torch.zeros(len(SHARES), dtype=torch.float64).index_add_(0, bins, w / w.sum())
+    share = bins.bincount(minlength=len(SHARES)).double() / len(bins)
+    far, near = mass[4:].sum() / share[4:].sum(), mass[:4].sum() / share[:4].sum()
+    print("mass of the bins under beta 3.3 over their training shares:", [round(v, 4) for v in (mass / share).tolist()])
+    print(f"above the 90% edge: {mass[4:].sum():.4f} of the mass, {share[4:].sum():.4f} of the poses; the weight of "
+          f"the far bins over that of the near ones {far / near:.4f}")
+    ranks = torch.stack([v.argsort().argsort().double() for v in (rare[::20], radius(arena.train[::20]))])
+    print(f"Spearman of rarity and radius, every 20th training pose: {torch.corrcoef(ranks)[0, 1]:.2f}")
+
+
 def rarity_of(x: torch.Tensor) -> np.ndarray:
     """RMS angle (deg) per joint of the poses x [N, 19, 3, 3] to the 5th nearest of every tenth c10 training pose
     (rarity_of and reference of explore/evaluation/data_weighting/hard_poses.py)."""
@@ -154,7 +174,13 @@ def cmd_summary(args):
     apd = {r: np.mean([m[r][o]["apd"].numpy() for o in occlusions], 0) for r in rows}
     gt = C.valid_poses(ROTATIONS, n=CFG["poses"], seed=0)[:, list(C.KEEP)]
     rare = rarity_of(gt)
-    far = Radius(G.Arena("valid", "cpu"))(gt).numpy()
+    radius = Radius(G.Arena("valid", "cpu"))
+    far = radius(gt).numpy()
+    shift = {}  # radius of the completions minus that of the truth, [N]
+    for r in rows:
+        preds = [torch.load(C.cache_path(cache, r, o), weights_only=True)["pred"].float()[:, :, list(C.KEEP)]
+                 for o in occlusions]
+        shift[r] = np.mean([radius(p.flatten(0, 1)).reshape(p.shape[:2]).mean(1).numpy() for p in preds], 0) - far
     lines = []
 
     def say(text=""):
@@ -191,6 +217,17 @@ def cmd_summary(args):
             + ", ".join(f"{o} {per['control'][o].mean():.2f} / {old[o][:n, :CFG['k']].mean():.2f}" for o in occlusions)
             + f" mm; all K = {old[occlusions[0]].shape[1]} of the cache: "
             + ", ".join(f"{old[o][:n].mean():.2f}" for o in occlusions) + ".")
+    say("\n## Radius of the completions minus that of the truth, cm, by fifth of the own radius (near → far)\n")
+    say("| row | 1 | 2 | 3 | 4 | 5 | all |")
+    say("|---|---|---|---|---|---|---|")
+    q = fifths(far)
+    say("| radius of the truth | " + " | ".join(f"{far[q == k].mean():.2f}" for k in range(5))
+        + f" | {far.mean():.2f} |")
+    say("| control − truth | " + " | ".join(ci(shift["control"][q == k]) for k in range(5))
+        + f" | {ci(shift['control'])} |")
+    for r in rows[1:]:
+        d = shift[r] - shift["control"]
+        say(f"| {r} − control | " + " | ".join(ci(d[q == k]) for k in range(5)) + f" | {ci(d)} |")
     say("\n## Rule\n")
     q = fifths(rare)
     for r in rows[1:]:
@@ -209,7 +246,7 @@ def cmd_summary(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=["classifier", "run", "summary"])
+    parser.add_argument("command", choices=["classifier", "run", "summary", "profile"])
     parser.add_argument("--rows", nargs="+", choices=list(ROWS), default=list(ROWS))
     parser.add_argument("--device", default="mps")
     parser.add_argument("--smoke", action="store_true", help="20 poses, K = 2, 20 steps, folder tail_inpaint_smoke")
@@ -220,7 +257,7 @@ def main():
         PRIOR["steps"] = 20
         CFG.update({"poses": 20, "k": 2})
         TG.CFG.update({"steps": 300, "batch": 1024, "hold": 4000})
-    {"classifier": cmd_classifier, "run": cmd_run, "summary": cmd_summary}[args.command](args)
+    {"classifier": cmd_classifier, "run": cmd_run, "summary": cmd_summary, "profile": cmd_profile}[args.command](args)
 
 
 if __name__ == "__main__":
