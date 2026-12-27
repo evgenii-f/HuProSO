@@ -172,3 +172,42 @@ def test_a_stopped_run_continues_to_the_result_of_a_run_without_a_stop(tmp_path)
     other = run(model, gt, noisy, 0.04, body, "dposer", batch=2, partial=partial, key="other", **conf)
     resumed = run(model, gt, noisy, 0.04, body, "dposer", batch=2, partial=partial, key="k", **conf)
     assert torch.equal(resumed, whole) and torch.equal(other, whole)
+
+
+def _acceleration(positions):
+    return (positions[:, 2:] - 2 * positions[:, 1:-1] + positions[:, :-2]).norm(dim=-1).mean()
+
+
+def test_dflow_acceleration_term_replaces_their_velocity_term():
+    """accel of zeros is their loss without the velocity term; a strong accel smooths the joints over the frames."""
+    model, sk = small_rsgm(), toy_skeleton()
+    prior = prior_of(model, ode_steps=3)
+    torch.manual_seed(4)
+    target = sk(roma.rotvec_to_rotmat(0.3 * torch.randn(12, 21, 3))).view(2, 6, 22, 3)
+    runs = {}
+    for name, kwargs in {"none": dict(temp_weight=0.0), "zeros": dict(accel=torch.zeros(22)),
+                         "strong": dict(accel=torch.full((22,), 100.0))}.items():
+        torch.manual_seed(5)
+        runs[name] = dflow_denoise(prior, sk, target, KEEP, steps=20, lr=0.05, **kwargs)
+    assert torch.equal(runs["none"], runs["zeros"])
+    joints = {k: sk(v.flatten(0, 1)).view(2, 6, 22, 3) for k, v in runs.items()}
+    assert _acceleration(joints["strong"]) < _acceleration(joints["none"])
+
+
+@pytest.mark.skipif(not SMPLX.is_file(), reason="needs SMPL-X")
+def test_dposer_acceleration_term_replaces_the_vertex_velocity_term():
+    from hp.evaluation.denoising import Body
+
+    body = Body(str(SMPLX))
+    torch.manual_seed(6)
+    gt = roma.rotvec_to_rotmat(0.3 * torch.randn(2, 6, 21, 3))
+    _, joints = body(gt.flatten(0, 1))
+    noisy = joints.float().view(2, 6, 22, 3)
+    init = torch.zeros(2, 6, 63)
+    none = dposer_denoise(body.model, noisy, init, None, iterations=2, steps_per_iter=20, temp_weight=0.0)
+    zeros = dposer_denoise(body.model, noisy, init, None, iterations=2, steps_per_iter=20, accel=torch.zeros(22))
+    strong = dposer_denoise(body.model, noisy, init, None, iterations=2, steps_per_iter=20,
+                            accel=torch.full((22,), 100.0))
+    assert torch.allclose(none, zeros, atol=1e-6)
+    fit = {k: body(v.flatten(0, 1))[1].view(2, 6, 22, 3) for k, v in dict(none=none, strong=strong).items()}
+    assert _acceleration(fit["strong"]) < _acceleration(fit["none"])

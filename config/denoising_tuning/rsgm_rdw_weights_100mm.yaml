@@ -1,0 +1,28 @@
+# The weights of the terms of DPoser's optimization with RSGM fact_RDW beta 0 (score distillation on SO(3)^J), noise
+# 100 mm, 200 validation sequences (the first 100 are those of the earlier studies). The studies rsgm_sds_{40,100}mm
+# tuned the noise window, the prior weight, lr and the steps, and kept DPoser's temporal and data weights (10 (1 + i)
+# and 100 / (1 + i^2) in iteration i) and no smoothing. Here the window, lr and steps are fixed at those settings
+# ("ours", scripts/evaluate_denoising.py SDS) and searched: the prior weight (its ratio to the other terms), the
+# temporal weight, the decay of the data weight, steps without the prior at the end and a Gaussian filter of the
+# poses over the frames (hp.models.motion_denoising.dposer_denoise). Adam ignores a common factor of the terms, so
+# the data weight is the reference. Trial 0 is "ours", trial 1 "ours" with the filter of sigma 1.
+# Rule for the test, fixed before the study: the best trial (validation MPJPE) forms the row "RSGM fact_RDW s10: their
+# c10, DPoser method, tuned weights", run once on the 190 HumanEva chunks and compared pose-paired with fact_RDW s10
+# at "ours" and with the tuned DPoser. If it beats "ours" on the test by more than 0.2 mm, DPoser's weights are tuned
+# by the same space (its own window and prior weight fixed at dposer_sds_100mm) before the gain is claimed against
+# DPoser: the filter and the weights are not specific to RSGM.
+model: ~/data/experiments/factorial/rsgm_posedflow_fact_RDW_s10/run_0001
+method: dposer
+sigma: 0.1
+sequences: 200
+n_trials: 40
+params:
+  sds_weight: {low: 1.5, high: 15.0, log: true}
+  temp_weight: {low: 0.25, high: 8.0, log: true}
+  data_decay: {low: 0.0, high: 1.0}
+  final_steps: [0, 20, 50]
+  post_smooth: [0.0, 0.5, 1.0, 1.5, 2.0]
+fixed: {t_max: 0.05147455761154559, t_min_fraction: 0.8807515453505762, lr: 0.042200143285960834, steps_per_iter: 133}
+first:
+  - {sds_weight: 4.381518863971957, temp_weight: 1.0, data_decay: 1.0, final_steps: 0, post_smooth: 0.0}   # ours
+  - {sds_weight: 4.381518863971957, temp_weight: 1.0, data_decay: 1.0, final_steps: 0, post_smooth: 1.0}   # ours, filtered

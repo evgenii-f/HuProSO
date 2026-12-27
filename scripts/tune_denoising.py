@@ -8,7 +8,8 @@ A study is a YAML file in config/denoising_tuning, named as the file:
     model: ~/data/experiments/rsgm_posedflow_small_s10/run_0001   # a run folder, or posedflow: <checkpoint>
     method: dflow            # D-Flow (hp.models.motion_denoising.dflow_denoise) or dposer (DPoser's optimization)
     sigma: 0.04              # the noise (m)
-    sequences: 100           # validation sequences (hp.evaluation.denoising.sequences("valid", n_valid=...))
+    sequences: 100           # validation sequences (hp.evaluation.denoising.sequences("valid", n_valid=...)); the
+                             # first 100 of a larger draw are the 100 of the earlier studies
     n_trials: 30
     params:                  # searched: {low, high, log} a float, {low, high, int: true} an integer, [a, b] a choice
       lr: {low: 0.02, high: 1.0, log: true}
@@ -16,7 +17,9 @@ A study is a YAML file in config/denoising_tuning, named as the file:
     first: [{lr: 0.25}]                                            # trials enqueued into a new study
 
 For dflow, steps, lr, temp_weight, running_weight, guess_weight and optimizer are settings of the denoising and the other
-values options of the D-Flow prior (sampler, schedule, ode_steps, invert). For dposer, t_min_fraction gives
+values options of the D-Flow prior (sampler, schedule, ode_steps, invert). For dposer (dposer_denoise), also
+temp_weight, data_decay, final_steps and post_smooth: the weights of the temporal and the data terms, steps
+without the prior at the end and a Gaussian filter over the frames; t_min_fraction gives
 t_min = t_min_fraction * t_max (the window stays ordered). The objective is the MPJPE (mm) of the
 validation sequences; every trial sees the same noise and seeds. The study is in STUDY_DIR / <name>.db with its
 configuration and git commit; the best settings are written to <name>.json next to it.
@@ -38,7 +41,8 @@ from tune_completion import git_commit, open_study, suggest  # noqa: E402
 
 STUDY_DIR = "~/data/experiments/denoising/optuna"
 SETTING_KEYS = ("steps", "lr", "temp_weight", "running_weight", "guess_weight", "optimizer",  # dflow
-                "iterations", "steps_per_iter", "t_max", "t_min", "sds_weight")      # dposer
+                "iterations", "steps_per_iter", "t_max", "t_min", "sds_weight",      # dposer
+                "data_decay", "final_steps", "post_smooth")
 KEYS = ("model", "method", "sigma", "sequences", "n_trials", "params", "fixed", "first")
 BATCH = 10
 

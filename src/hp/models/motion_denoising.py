@@ -19,6 +19,12 @@ Three procedures:
            + 0.1 (1 + it) * sds_weight * sum 0.5 (x_n - x0_hat(x_n))^2 / frames   (x_n: x z-scored, x0_hat the Tweedie
                                                                                    step from its noised copy, no grad)
   started at the SMPL mean pose + 0.01 N(0, I). prior=None: the same without the last term ("w/o prior").
+- accel (both procedures; None: as published): the acceleration term of the SMC denoising
+  (explore/evaluation/denoising_smc/anneal_denoise.py) in place of the procedure's own velocity term. accel [22] is
+  sigma^2 W_j, W_j = 1 / RMS^2 of the joint's acceleration (0 for joints that do not move), so that the term has the
+  ratio to the data term that the exact Gaussian likelihood gives it: D-Flow (squared data term) adds
+  sum_f,j accel_j |A_fj|^2 / (66 T) to its data term, DPoser (norm data term) adds sum_f,j sqrt(accel_j) |A_fj| / (22 T),
+  A_fj = J_{f+1,j} - 2 J_fj + J_{f-1,j}; the sum takes the data term's weight in every step.
 - Sequences are batched: S sequences of T frames are one batch of S T poses, the loss the sum over the sequences of
   their losses (each a mean over its own frames), and the temporal terms do not cross sequences. Adam works per
   coordinate, so a sequence gets the same updates as alone.
@@ -82,12 +88,13 @@ def to_body(x: torch.Tensor, joints: Optional[Sequence[int]]) -> torch.Tensor:
 
 def dflow_denoise(prior, skeleton: Skeleton, noisy: torch.Tensor, joints: Optional[Sequence[int]] = None,
                   steps: int = 300, lr: float = 0.25, temp_weight: float = 1e-2, running_weight: float = 1e-5,
-                  guess_weight: float = 0.75, optimizer: Optional[str] = None) -> torch.Tensor:
+                  guess_weight: float = 0.75, optimizer: Optional[str] = None,
+                  accel: Optional[torch.Tensor] = None) -> torch.Tensor:
     """Poses [S, T, 21, 3, 3] of S sequences of T frames of noisy joints [S, T, 22, 3] by D-Flow on `prior`
     (hp.models.dflow.prior_of); `joints`: the body joints of the prior (None: all 21). guess_weight: w of the start
     sqrt(w) guess + sqrt(1 - w) noise (theirs: 0.75 in denoising, 0.25 in completion), used for this call only.
     optimizer (hp.models.dflow.dflow): None is theirs, "riemannian", for the priors on SO(3)^J, and "adam" for DPoser's
-    Euclidean latent."""
+    Euclidean latent. accel [22]: the acceleration term in place of their velocity term (see the module)."""
     if optimizer is None:
         optimizer = "adam" if isinstance(prior, DPoserPrior) else "riemannian"
     s, t = noisy.shape[:2]
@@ -98,10 +105,16 @@ def dflow_denoise(prior, skeleton: Skeleton, noisy: torch.Tensor, joints: Option
     weighted = copy.copy(prior)  # the prior with this guess_weight; the caller's prior is left as it is
     weighted.guess_weight = guess_weight
     start = weighted.start(rest)
+    if accel is not None:
+        accel = accel.to(device, dtype)
 
     def loss_fn(x1):
         body = to_body(x1, joints)
-        data = (skeleton(body).view(s, t, BODY_JOINTS, 3) - noisy).pow(2).mean((1, 2, 3)).sum()
+        positions = skeleton(body).view(s, t, BODY_JOINTS, 3)
+        data = (positions - noisy).pow(2).mean((1, 2, 3)).sum()
+        if accel is not None:
+            a = positions[:, 2:] - 2 * positions[:, 1:-1] + positions[:, :-2]
+            return data + (accel * a.pow(2).sum(-1)).sum() / (3 * BODY_JOINTS * t)
         body = body.view(s, t, 21, 3, 3)
         temporal = torch.stack([geodesic_loss(b[:-1], b[1:]) for b in body]).sum()
         return data + temp_weight * temporal
@@ -123,53 +136,90 @@ def mean_pose(file) -> torch.Tensor:
     return roma.rotmat_to_rotvec(rot).reshape(-1)[3:66]
 
 
+def smooth_poses(pred: torch.Tensor, sigma: float, window: int = 3) -> torch.Tensor:
+    """pred [S, T, 21, 3, 3] filtered over the frames (DPoser's post_smooth): a Gaussian of `sigma` frames on a window
+    of `window` frames either side, truncated at the ends and renormalized, on the axis-angle vectors."""
+    rv = roma.rotmat_to_rotvec(pred.detach().cpu().double())  # float64 on the CPU (MPS has none)
+    t = rv.shape[1]
+    offsets = torch.arange(-window, window + 1, dtype=torch.float64, device=rv.device)
+    kernel = torch.exp(-0.5 * (offsets / sigma) ** 2)
+    out, norm = torch.zeros_like(rv), torch.zeros(t, dtype=torch.float64, device=rv.device)
+    for k, o in zip(kernel, offsets.long().tolist()):
+        lo, hi = max(0, -o), min(t, t - o)
+        out[:, lo:hi] += k * rv[:, lo + o:hi + o]
+        norm[lo:hi] += k
+    return roma.rotvec_to_rotmat(out / norm[None, :, None, None]).to(pred.device, pred.dtype)
+
+
 def dposer_denoise(body_model, noisy: torch.Tensor, init: torch.Tensor, prior=None,
                    joints: Optional[Sequence[int]] = None, iterations: int = 3, steps_per_iter: int = 60,
-                   t_max: float = 0.25, t_min: float = 0.05, lr: float = 0.03, sds_weight: float = 1.0) -> torch.Tensor:
+                   t_max: float = 0.25, t_min: float = 0.05, lr: float = 0.03, sds_weight: float = 1.0,
+                   temp_weight: float = 1.0, data_decay: float = 1.0, final_steps: int = 0,
+                   post_smooth: float = 0.0, accel: Optional[torch.Tensor] = None) -> torch.Tensor:
     """Poses [S, T, 21, 3, 3] of noisy joints [S, T, 22, 3] by DPoser's optimization; init [S, T, 63] the start
     (axis-angle); prior: a DPoser (hp.models.dposer) of the body joints `joints` (None: all 21), an RSGM (the prior
     term on SO(3)^J as rsgm_complete: IGSO(3) noise of Brownian time s(t), RSGM's Tweedie step, squared angles; t in
-    RSGM's times, so t_max, t_min and sds_weight need their own values), or None (no prior term); body_model: human_body_prior's BodyModel of SMPL-X neutral (vertices and joints, differentiable)."""
+    RSGM's times, so t_max, t_min and sds_weight need their own values), or None (no prior term); body_model: human_body_prior's BodyModel of SMPL-X neutral (vertices and joints, differentiable).
+
+    The weights of the terms in iteration i (from 0) are DPoser's times factors: prior 0.1 (1 + i) sds_weight,
+    temporal 10 (1 + i) temp_weight, data 100 / (1 + i^2)^data_decay (data_decay 1: DPoser's decay, 0: constant).
+    Adam does not see a common factor of all terms, so only their ratios (and lr) matter. final_steps: steps after the
+    last iteration without the prior term, at the weights of the last iteration (0: none, as DPoser). post_smooth:
+    the sigma (frames) of smooth_poses on the result (0: none, as DPoser's default). accel [22]: the acceleration term
+    in place of the vertex velocity term (see the module)."""
     s, t = noisy.shape[:2]
     device = noisy.device if prior is None else prior.device
     noisy = noisy.to(device, torch.float32)
     pose = init.reshape(s * t, 63).to(device, torch.float32).clone().requires_grad_(True)
     optimizer = torch.optim.Adam([pose], lr, betas=(0.9, 0.999))
     total = iterations * steps_per_iter
+    schedule = [(it, i) for it in range(iterations) for i in range(steps_per_iter)]
+    schedule += [(iterations - 1, None)] * final_steps  # i None: no prior term
     keep = list(range(21)) if joints is None else list(joints)
+    if accel is not None:
+        moving = (accel > 0).nonzero().squeeze(1).to(device)
+        root = accel[accel > 0].sqrt().to(device, torch.float32)
     with torch.enable_grad():
-        for it in range(iterations):
-            for i in range(steps_per_iter):
-                step = it * steps_per_iter + i
-                losses = []
-                if isinstance(prior, RSGM):  # the same on SO(3)^J (rsgm_complete): squared angles, RSGM's times
-                    tt = t_min + (total - step - 1) / total * (t_max - t_min)
-                    x = roma.rotvec_to_rotmat(pose.view(-1, 21, 3))[:, keep]
-                    # IGSO(3) noise of the Brownian time of every joint (per joint with joint_scale), drawn on the
-                    # device where it has float64 (cuda), else on the CPU (mps)
-                    work = device if torch.device(device).type == "cuda" else torch.device("cpu")
-                    t64 = torch.full((s * t,), tt, dtype=torch.float64, device=work)
-                    angles = prior.angles.sample(prior.joint_s(t64))[..., None]
-                    noise = (angles * igso3.random_axes((s * t, len(keep)), device=work)).to(device, x.dtype)
-                    x0_hat = rsgm_denoise(prior, exp_frame(x.detach(), noise), t64.to(device, x.dtype))
-                    sds = (0.5 * _angle2(x, x0_hat)).sum() / t
-                    losses.append(0.1 * (1 + it) * sds_weight * sds)
-                elif prior is not None:
-                    tt = t_min + (total - step - 1) / total * (t_max - t_min)
-                    vec_t = torch.full((s * t,), tt, device=device)
-                    x0 = prior.normalize(roma.rotvec_to_rotmat(pose.view(-1, 21, 3))[:, keep])
-                    alpha, std = prior.marginal(vec_t)
-                    noised = alpha[:, None] * x0 + std[:, None] * torch.randn_like(x0)
-                    with torch.no_grad():
-                        x0_hat = (noised + std[:, None] ** 2 * prior.score(noised, vec_t)) / alpha[:, None]
-                    sds = (0.5 * (x0 - x0_hat) ** 2).sum() / t
-                    losses.append(0.1 * (1 + it) * sds_weight * sds)
-                out = body_model(pose_body=pose)
+        for step, (it, i) in enumerate(schedule):
+            losses = []
+            if i is None:
+                pass
+            elif isinstance(prior, RSGM):  # the same on SO(3)^J (rsgm_complete): squared angles, RSGM's times
+                tt = t_min + (total - step - 1) / total * (t_max - t_min)
+                x = roma.rotvec_to_rotmat(pose.view(-1, 21, 3))[:, keep]
+                # IGSO(3) noise of the Brownian time of every joint (per joint with joint_scale), drawn on the
+                # device where it has float64 (cuda), else on the CPU (mps)
+                work = device if torch.device(device).type == "cuda" else torch.device("cpu")
+                t64 = torch.full((s * t,), tt, dtype=torch.float64, device=work)
+                angles = prior.angles.sample(prior.joint_s(t64))[..., None]
+                noise = (angles * igso3.random_axes((s * t, len(keep)), device=work)).to(device, x.dtype)
+                x0_hat = rsgm_denoise(prior, exp_frame(x.detach(), noise), t64.to(device, x.dtype))
+                sds = (0.5 * _angle2(x, x0_hat)).sum() / t
+                losses.append(0.1 * (1 + it) * sds_weight * sds)
+            elif prior is not None:
+                tt = t_min + (total - step - 1) / total * (t_max - t_min)
+                vec_t = torch.full((s * t,), tt, device=device)
+                x0 = prior.normalize(roma.rotvec_to_rotmat(pose.view(-1, 21, 3))[:, keep])
+                alpha, std = prior.marginal(vec_t)
+                noised = alpha[:, None] * x0 + std[:, None] * torch.randn_like(x0)
+                with torch.no_grad():
+                    x0_hat = (noised + std[:, None] ** 2 * prior.score(noised, vec_t)) / alpha[:, None]
+                sds = (0.5 * (x0 - x0_hat) ** 2).sum() / t
+                losses.append(0.1 * (1 + it) * sds_weight * sds)
+            out = body_model(pose_body=pose)
+            positions = out.Jtr[:, :BODY_JOINTS].view(s, t, BODY_JOINTS, 3)
+            data = (positions - noisy).norm(dim=-1).mean((1, 2)).sum()
+            if accel is None:
                 v = out.v.view(s, t, -1, 3)
                 temporal = (v[:, :-1] - v[:, 1:]).norm(dim=-1).mean((1, 2)).sum()
-                data = (out.Jtr[:, :BODY_JOINTS].view(s, t, BODY_JOINTS, 3) - noisy).norm(dim=-1).mean((1, 2)).sum()
-                losses += [10.0 * (1 + it) * temporal, 100.0 / (1 + it * it) * data]
-                optimizer.zero_grad()
-                torch.stack(losses).sum().backward()
-                optimizer.step()
-    return roma.rotvec_to_rotmat(pose.detach().view(s, t, 21, 3))
+                losses += [10.0 * (1 + it) * temp_weight * temporal, 100.0 / (1 + it * it) ** data_decay * data]
+            else:  # the norm of a moving joint's acceleration (no zero vector: the norm has no gradient there)
+                p = positions[:, :, moving]
+                a = (p[:, 2:] - 2 * p[:, 1:-1] + p[:, :-2]).pow(2).sum(-1).add(1e-12).sqrt()
+                data = data + (root * a).sum() / (BODY_JOINTS * t)
+                losses.append(100.0 / (1 + it * it) ** data_decay * data)
+            optimizer.zero_grad()
+            torch.stack(losses).sum().backward()
+            optimizer.step()
+    out = roma.rotvec_to_rotmat(pose.detach().view(s, t, 21, 3))
+    return smooth_poses(out, post_smooth) if post_smooth > 0 else out

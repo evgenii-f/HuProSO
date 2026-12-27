@@ -35,6 +35,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from hp.evaluation.data import load_reference  # noqa: E402
 from hp.models.io import load_model  # noqa: E402
+from hp.utils.device import resolve_device  # noqa: E402
 from hp.models.ace_features import AceFeatures, ace_statistics  # noqa: E402
 from hp.models.band import log_bands  # noqa: E402
 from hp.models.rsgm import fit_joint_scale, joint_cov_power, joint_covariance, z_statistics  # noqa: E402
@@ -303,6 +304,15 @@ for _name, (_lo, _hi) in {"kx_e1": (0.002, 0.009), "kx_e2": (0.004, 0.03), "kx_e
                           "kx_e4": (0.04, 0.3), "kx_e3w": (0.013, 0.15)}.items():  # e3w: E3 used up to 0.1
     CONFIGS[_name] = CONFIGS["fact_RDW"] + [f"model.args.loss_t_min={_lo}", f"model.args.loss_t_max={_hi}"] + FINE_TUNE
 CONFIGS["kx_p"] = CONFIGS["expert_ft"] + ["model.args.dropout=0.3"]
+# Experts of the band where generation loses its spread, t in [0.06, 0.26) (explore/evaluation/generation_sampler,
+# noise_check.py), fine-tuned as kx_e* (10k steps, lr 5e-4, overlap x1.5) from RSGM 1536x6 c10 ("search", the MLP of
+# the main table), so they are joined over that base (kx123_b1536): b1536_e4 alone on [0.06, 0.26), or b1536_e4a on
+# [0.06, 0.125) and b1536_e4b on [0.125, 0.26). --run-root ~/data/experiments/noise_expert
+B1536 = "~/data/experiments/rsgm_posedflow_s10/run_0001"
+for _name, (_lo, _hi) in {"b1536_e4": (0.04, 0.39), "b1536_e4a": (0.04, 0.19), "b1536_e4b": (0.083, 0.39)}.items():
+    CONFIGS[_name] = CONFIGS["search"] + [f"model.args.loss_t_min={_lo}", f"model.args.loss_t_max={_hi}",
+                                          f"train.init_weights={B1536}", "train.max_iterations=10000",
+                                          "train.lr=5e-4", "train.data_on_device=true"]
 # The expert grid (docs/noise_expert_plan.md, "The expert grid"): experts of three sizes, each fine-tuned (10k steps,
 # lr 5e-4) from the factorial run of its size, dropout 0 or 0.1, on k = 2, 3, 5, 7 log-spaced bands of [0.002, 0.06]
 # (hp.models.band.log_bands). g{k}_{i}_{size}_d{0|01}: band i (from 1, lowest first) of k. scripts/expert_grid.py
@@ -482,6 +492,7 @@ def main() -> int:
     parser.add_argument("--check", type=int, default=N_CHECK, help="valid poses of the quick check (0: none)")
     parser.add_argument("--dry-run", action="store_true", help="print the configuration and the plan, train nothing")
     args, overrides = parser.parse_known_args()
+    args.device = resolve_device(args.device)  # the trainer falls back the same way; the quick check must follow
     bad = [o for o in overrides if "=" not in o or o.startswith("-")]
     if bad:
         parser.error(f"unknown arguments {bad}; settings of train_model.py are given as key=value")

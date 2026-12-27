@@ -1,0 +1,25 @@
+# The weights of the terms of DPoser's optimization with DPoser itself (ours, retrained on their full data), noise
+# 40 mm, 200 validation sequences: the same space as rsgm_rdw_weights_40mm.yaml, so that RSGM's tuned weights and
+# post-smoothing are not set against DPoser without them (the rule written in that study). DPoser's window, lr and
+# steps are fixed at its tuned settings (dposer_sds_40mm, best trial); searched: the prior weight in the same ratio
+# to its tuned value as RSGM's range (0.323x to 3.226x), the temporal weight, the decay of the data weight,
+# steps without the prior at the end and the Gaussian filter over the frames, in the ranges of the RSGM study.
+# Trial 0 is the tuned DPoser, trial 1 the same with the filter of sigma 1.
+# Rule for the test, fixed before the study: the best trial (validation MPJPE) forms the row "DPoser: their full,
+# DPoser method, tuned weights", run once on the 190 HumanEva chunks, next to "RSGM fact_RDW s10: their c10, DPoser
+# method, tuned weights"; both are compared pose-paired, and the report keeps the rows without the tuned weights.
+model: ~/data/experiments/full/dposer_posedflow_s10/run_0001
+method: dposer
+sigma: 0.04
+sequences: 200
+n_trials: 40
+params:
+  sds_weight: {low: 0.2447, high: 2.447, log: true}
+  temp_weight: {low: 0.25, high: 8.0, log: true}
+  data_decay: {low: 0.0, high: 1.0}
+  final_steps: [0, 20, 50]
+  post_smooth: [0.0, 0.5, 1.0, 1.5, 2.0]
+fixed: {t_max: 0.2244177443120188, t_min_fraction: 0.3508951887230231, lr: 0.0406711936379964, steps_per_iter: 133}
+first:
+  - {sds_weight: 0.7582837766246451, temp_weight: 1.0, data_decay: 1.0, final_steps: 0, post_smooth: 0.0}  # tuned
+  - {sds_weight: 0.7582837766246451, temp_weight: 1.0, data_decay: 1.0, final_steps: 0, post_smooth: 1.0}  # filtered

@@ -1,0 +1,538 @@
+{
+ "device": "NVIDIA GeForce RTX 4090",
+ "torch": "2.14.1+cu130",
+ "host": "workstation1",
+ "frames": 60,
+ "rows": {
+  "dposer 40mm B1": {
+   "method": "dposer",
+   "mm": 40,
+   "batch": 1,
+   "seconds_per_batch": 1.9193919207900763,
+   "seconds": [
+    2.012725790962577,
+    1.8451167130842805,
+    1.9003332583233714
+   ],
+   "seconds_per_chunk": 1.9193919207900763,
+   "ms_per_frame": 31.989865346501272,
+   "calls_per_batch": {
+    "fwd": 180.0,
+    "fwd+bwd": 0.0,
+    "jac": 0.0
+   },
+   "peak_gib": 0.21858930587768555
+  },
+  "dposer 40mm B10": {
+   "method": "dposer",
+   "mm": 40,
+   "batch": 10,
+   "seconds_per_batch": 4.736474359873682,
+   "seconds": [
+    4.736474359873682
+   ],
+   "seconds_per_chunk": 0.47364743598736825,
+   "ms_per_frame": 7.8941239331228035,
+   "calls_per_batch": {
+    "fwd": 180.0,
+    "fwd+bwd": 0.0,
+    "jac": 0.0
+   },
+   "peak_gib": 1.2184505462646484
+  },
+  "dposer 40mm B30": {
+   "method": "dposer",
+   "mm": 40,
+   "batch": 30,
+   "seconds_per_batch": 12.7840620521456,
+   "seconds": [
+    12.7840620521456
+   ],
+   "seconds_per_chunk": 0.4261354017381867,
+   "ms_per_frame": 7.102256695636445,
+   "calls_per_batch": {
+    "fwd": 180.0,
+    "fwd+bwd": 0.0,
+    "jac": 0.0
+   },
+   "peak_gib": 3.4416255950927734
+  },
+  "dposer 100mm B1": {
+   "method": "dposer",
+   "mm": 100,
+   "batch": 1,
+   "seconds_per_batch": 2.239817878852288,
+   "seconds": [
+    2.2815613127313554,
+    2.2177788368426263,
+    2.220113486982882
+   ],
+   "seconds_per_chunk": 2.239817878852288,
+   "ms_per_frame": 37.330297980871464,
+   "calls_per_batch": {
+    "fwd": 240.0,
+    "fwd+bwd": 0.0,
+    "jac": 0.0
+   },
+   "peak_gib": 0.21858930587768555
+  },
+  "dposer 100mm B10": {
+   "method": "dposer",
+   "mm": 100,
+   "batch": 10,
+   "seconds_per_batch": 6.24937275191769,
+   "seconds": [
+    6.24937275191769
+   ],
+   "seconds_per_chunk": 0.624937275191769,
+   "ms_per_frame": 10.41562125319615,
+   "calls_per_batch": {
+    "fwd": 240.0,
+    "fwd+bwd": 0.0,
+    "jac": 0.0
+   },
+   "peak_gib": 1.2184505462646484
+  },
+  "dposer 100mm B30": {
+   "method": "dposer",
+   "mm": 100,
+   "batch": 30,
+   "seconds_per_batch": 16.989533725660294,
+   "seconds": [
+    16.989533725660294
+   ],
+   "seconds_per_chunk": 0.5663177908553432,
+   "ms_per_frame": 9.438629847589052,
+   "calls_per_batch": {
+    "fwd": 240.0,
+    "fwd+bwd": 0.0,
+    "jac": 0.0
+   },
+   "peak_gib": 3.4416255950927734
+  },
+  "posedflow 40mm B1": {
+   "method": "posedflow",
+   "mm": 40,
+   "batch": 1,
+   "seconds_per_batch": 36.62115873148044,
+   "seconds": [
+    33.255238737910986,
+    33.20808654464781,
+    43.40015091188252
+   ],
+   "seconds_per_chunk": 36.62115873148044,
+   "ms_per_frame": 610.352645524674,
+   "calls_per_batch": {
+    "fwd": 100.0,
+    "fwd+bwd": 30000.0,
+    "jac": 0.0
+   },
+   "peak_gib": 0.1980586051940918
+  },
+  "posedflow 40mm B10": {
+   "method": "posedflow",
+   "mm": 40,
+   "batch": 10,
+   "seconds_per_batch": 113.4613963891752,
+   "seconds": [
+    113.4613963891752
+   ],
+   "seconds_per_chunk": 11.34613963891752,
+   "ms_per_frame": 189.102327315292,
+   "calls_per_batch": {
+    "fwd": 100.0,
+    "fwd+bwd": 30000.0,
+    "jac": 0.0
+   },
+   "peak_gib": 1.2498631477355957
+  },
+  "posedflow 40mm B30": {
+   "method": "posedflow",
+   "mm": 40,
+   "batch": 30,
+   "seconds_per_batch": 275.16708835726604,
+   "seconds": [
+    275.16708835726604
+   ],
+   "seconds_per_chunk": 9.172236278575534,
+   "ms_per_frame": 152.87060464292557,
+   "calls_per_batch": {
+    "fwd": 100.0,
+    "fwd+bwd": 30000.0,
+    "jac": 0.0
+   },
+   "peak_gib": 3.623690128326416
+  },
+  "posedflow 100mm B1": {
+   "method": "posedflow",
+   "mm": 100,
+   "batch": 1,
+   "seconds_per_batch": 46.164561697902776,
+   "seconds": [
+    45.76012324914336,
+    46.3244787636213,
+    46.409083080943674
+   ],
+   "seconds_per_chunk": 46.164561697902776,
+   "ms_per_frame": 769.409361631713,
+   "calls_per_batch": {
+    "fwd": 100.0,
+    "fwd+bwd": 40000.0,
+    "jac": 0.0
+   },
+   "peak_gib": 0.1980586051940918
+  },
+  "posedflow 100mm B10": {
+   "method": "posedflow",
+   "mm": 100,
+   "batch": 10,
+   "seconds_per_batch": 129.08376390533522,
+   "seconds": [
+    129.08376390533522
+   ],
+   "seconds_per_chunk": 12.908376390533522,
+   "ms_per_frame": 215.13960650889203,
+   "calls_per_batch": {
+    "fwd": 100.0,
+    "fwd+bwd": 40000.0,
+    "jac": 0.0
+   },
+   "peak_gib": 1.2498631477355957
+  },
+  "posedflow 100mm B30": {
+   "method": "posedflow",
+   "mm": 100,
+   "batch": 30,
+   "seconds_per_batch": 346.48336585611105,
+   "seconds": [
+    346.48336585611105
+   ],
+   "seconds_per_chunk": 11.549445528537035,
+   "ms_per_frame": 192.49075880895057,
+   "calls_per_batch": {
+    "fwd": 100.0,
+    "fwd+bwd": 40000.0,
+    "jac": 0.0
+   },
+   "peak_gib": 3.623690128326416
+  },
+  "ours 40mm B1": {
+   "method": "ours",
+   "mm": 40,
+   "batch": 1,
+   "seconds_per_batch": 2.071645818805943,
+   "seconds": [
+    2.0853489730507135,
+    2.06720649311319,
+    2.0623819902539253
+   ],
+   "seconds_per_chunk": 2.071645818805943,
+   "ms_per_frame": 34.52743031343238,
+   "calls_per_batch": {
+    "fwd": 201.0,
+    "fwd+bwd": 0.0,
+    "jac": 0.0
+   },
+   "peak_gib": 0.2684464454650879
+  },
+  "ours 40mm B10": {
+   "method": "ours",
+   "mm": 40,
+   "batch": 10,
+   "seconds_per_batch": 5.321278856135905,
+   "seconds": [
+    5.321278856135905
+   ],
+   "seconds_per_chunk": 0.5321278856135905,
+   "ms_per_frame": 8.86879809355984,
+   "calls_per_batch": {
+    "fwd": 201.0,
+    "fwd+bwd": 0.0,
+    "jac": 0.0
+   },
+   "peak_gib": 1.27044677734375
+  },
+  "ours 40mm B30": {
+   "method": "ours",
+   "mm": 40,
+   "batch": 30,
+   "seconds_per_batch": 14.486966857220978,
+   "seconds": [
+    14.486966857220978
+   ],
+   "seconds_per_chunk": 0.48289889524069923,
+   "ms_per_frame": 8.04831492067832,
+   "calls_per_batch": {
+    "fwd": 201.0,
+    "fwd+bwd": 0.0,
+    "jac": 0.0
+   },
+   "peak_gib": 3.4956607818603516
+  },
+  "ours 100mm B1": {
+   "method": "ours",
+   "mm": 100,
+   "batch": 1,
+   "seconds_per_batch": 4.124258459080011,
+   "seconds": [
+    4.096785231959075,
+    4.120761176105589,
+    4.1552289691753685
+   ],
+   "seconds_per_chunk": 4.124258459080011,
+   "ms_per_frame": 68.73764098466684,
+   "calls_per_batch": {
+    "fwd": 399.0,
+    "fwd+bwd": 0.0,
+    "jac": 0.0
+   },
+   "peak_gib": 0.2684464454650879
+  },
+  "ours 100mm B10": {
+   "method": "ours",
+   "mm": 100,
+   "batch": 10,
+   "seconds_per_batch": 10.556117469444871,
+   "seconds": [
+    10.556117469444871
+   ],
+   "seconds_per_chunk": 1.055611746944487,
+   "ms_per_frame": 17.59352911574145,
+   "calls_per_batch": {
+    "fwd": 399.0,
+    "fwd+bwd": 0.0,
+    "jac": 0.0
+   },
+   "peak_gib": 1.27044677734375
+  },
+  "ours 100mm B30": {
+   "method": "ours",
+   "mm": 100,
+   "batch": 30,
+   "seconds_per_batch": 28.769988192245364,
+   "seconds": [
+    28.769988192245364
+   ],
+   "seconds_per_chunk": 0.9589996064081788,
+   "ms_per_frame": 15.983326773469647,
+   "calls_per_batch": {
+    "fwd": 399.0,
+    "fwd+bwd": 0.0,
+    "jac": 0.0
+   },
+   "peak_gib": 3.4956607818603516
+  },
+  "smc 40mm B1": {
+   "method": "smc",
+   "mm": 40,
+   "batch": 1,
+   "seconds_per_batch": 7.466269068575154,
+   "seconds": [
+    7.479967816732824,
+    7.461063968017697,
+    7.45777542097494
+   ],
+   "seconds_per_chunk": 7.466269068575154,
+   "ms_per_frame": 124.4378178095859,
+   "calls_per_batch": {
+    "fwd": 0.0,
+    "fwd+bwd": 0.0,
+    "jac": 100.0
+   },
+   "peak_gib": 0.2391366958618164
+  },
+  "smc 40mm B10": {
+   "method": "smc",
+   "mm": 40,
+   "batch": 10,
+   "seconds_per_batch": 12.865316051058471,
+   "seconds": [
+    12.865316051058471
+   ],
+   "seconds_per_chunk": 1.286531605105847,
+   "ms_per_frame": 21.442193418430787,
+   "calls_per_batch": {
+    "fwd": 0.0,
+    "fwd+bwd": 0.0,
+    "jac": 100.0
+   },
+   "peak_gib": 0.9147210121154785
+  },
+  "smc 40mm B30": {
+   "method": "smc",
+   "mm": 40,
+   "batch": 30,
+   "seconds_per_batch": 22.657666835933924,
+   "seconds": [
+    22.657666835933924
+   ],
+   "seconds_per_chunk": 0.7552555611977975,
+   "ms_per_frame": 12.587592686629957,
+   "calls_per_batch": {
+    "fwd": 0.0,
+    "fwd+bwd": 0.0,
+    "jac": 100.0
+   },
+   "peak_gib": 2.419236183166504
+  },
+  "smc 100mm B1": {
+   "method": "smc",
+   "mm": 100,
+   "batch": 1,
+   "seconds_per_batch": 7.693150501387815,
+   "seconds": [
+    7.733697415795177,
+    7.568830203264952,
+    7.776923885103315
+   ],
+   "seconds_per_chunk": 7.693150501387815,
+   "ms_per_frame": 128.21917502313025,
+   "calls_per_batch": {
+    "fwd": 0.0,
+    "fwd+bwd": 0.0,
+    "jac": 100.0
+   },
+   "peak_gib": 0.2391366958618164
+  },
+  "smc 100mm B10": {
+   "method": "smc",
+   "mm": 100,
+   "batch": 10,
+   "seconds_per_batch": 13.088388718198985,
+   "seconds": [
+    13.088388718198985
+   ],
+   "seconds_per_chunk": 1.3088388718198984,
+   "ms_per_frame": 21.81398119699831,
+   "calls_per_batch": {
+    "fwd": 0.0,
+    "fwd+bwd": 0.0,
+    "jac": 100.0
+   },
+   "peak_gib": 0.9147210121154785
+  },
+  "smc 100mm B30": {
+   "method": "smc",
+   "mm": 100,
+   "batch": 30,
+   "seconds_per_batch": 22.69135652203113,
+   "seconds": [
+    22.69135652203113
+   ],
+   "seconds_per_chunk": 0.756378550734371,
+   "ms_per_frame": 12.606309178906182,
+   "calls_per_batch": {
+    "fwd": 0.0,
+    "fwd+bwd": 0.0,
+    "jac": 100.0
+   },
+   "peak_gib": 2.419236183166504
+  },
+  "smc_adaptive 40mm B1": {
+   "method": "smc_adaptive",
+   "mm": 40,
+   "batch": 1,
+   "seconds_per_batch": 12.702816982443133,
+   "seconds": [
+    7.694160730112344,
+    15.293778114020824,
+    15.120512103196234
+   ],
+   "seconds_per_chunk": 12.702816982443133,
+   "ms_per_frame": 211.71361637405224,
+   "calls_per_batch": {
+    "fwd": 0.0,
+    "fwd+bwd": 0.0,
+    "jac": 166.66666666666666
+   },
+   "peak_gib": 0.23921775817871094
+  },
+  "smc_adaptive 40mm B10": {
+   "method": "smc_adaptive",
+   "mm": 40,
+   "batch": 10,
+   "seconds_per_batch": 28.493521620053798,
+   "seconds": [
+    28.493521620053798
+   ],
+   "seconds_per_chunk": 2.84935216200538,
+   "ms_per_frame": 47.48920270008966,
+   "calls_per_batch": {
+    "fwd": 0.0,
+    "fwd+bwd": 0.0,
+    "jac": 200.0
+   },
+   "peak_gib": 0.9147210121154785
+  },
+  "smc_adaptive 40mm B30": {
+   "method": "smc_adaptive",
+   "mm": 40,
+   "batch": 30,
+   "seconds_per_batch": 46.42653225408867,
+   "seconds": [
+    46.42653225408867
+   ],
+   "seconds_per_chunk": 1.547551075136289,
+   "ms_per_frame": 25.79251791893815,
+   "calls_per_batch": {
+    "fwd": 0.0,
+    "fwd+bwd": 0.0,
+    "jac": 300.0
+   },
+   "peak_gib": 2.419236183166504
+  },
+  "smc_adaptive 100mm B1": {
+   "method": "smc_adaptive",
+   "mm": 100,
+   "batch": 1,
+   "seconds_per_batch": 17.90440343056495,
+   "seconds": [
+    7.727788283023983,
+    23.13685278687626,
+    22.848569221794605
+   ],
+   "seconds_per_chunk": 17.90440343056495,
+   "ms_per_frame": 298.40672384274916,
+   "calls_per_batch": {
+    "fwd": 0.0,
+    "fwd+bwd": 0.0,
+    "jac": 233.33333333333334
+   },
+   "peak_gib": 0.2392563819885254
+  },
+  "smc_adaptive 100mm B10": {
+   "method": "smc_adaptive",
+   "mm": 100,
+   "batch": 10,
+   "seconds_per_batch": 38.23794163716957,
+   "seconds": [
+    38.23794163716957
+   ],
+   "seconds_per_chunk": 3.823794163716957,
+   "ms_per_frame": 63.72990272861595,
+   "calls_per_batch": {
+    "fwd": 0.0,
+    "fwd+bwd": 0.0,
+    "jac": 300.0
+   },
+   "peak_gib": 0.9147210121154785
+  },
+  "smc_adaptive 100mm B30": {
+   "method": "smc_adaptive",
+   "mm": 100,
+   "batch": 30,
+   "seconds_per_batch": 50.01617651991546,
+   "seconds": [
+    50.01617651991546
+   ],
+   "seconds_per_chunk": 1.667205883997182,
+   "ms_per_frame": 27.78676473328637,
+   "calls_per_batch": {
+    "fwd": 0.0,
+    "fwd+bwd": 0.0,
+    "jac": 300.0
+   },
+   "peak_gib": 2.419236183166504
+  }
+ }
+}

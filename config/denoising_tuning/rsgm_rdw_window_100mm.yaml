@@ -1,0 +1,32 @@
+# RSGM fact_RDW s10 in DPoser's optimization (score distillation on SO(3)^J), noise 100 mm, the first 100 of the 200
+# validation sequences: the noise window and lr tuned again together with the weights of the terms and the
+# filter. The window, lr and steps of "ours" were tuned on RSGM 512x4 c10 without a filter and at DPoser's
+# weights (rsgm_sds_100mm), and
+# rsgm_rdw_weights_100mm kept them fixed; with the new weights and the filter the best window may have moved.
+# Searched: t_max (the range of rsgm_sds_100mm), t_min_fraction, lr, sds_weight, temp_weight, data_decay and the filter
+# (sigma 1-3; the edge check found 2-3 flat); fixed: the steps of "ours" and no final steps. Trial 0 is the best trial
+# of rsgm_rdw_weights_100mm (27.67 mm).
+# Rule for the test, fixed before the study: the 3 best trials on these 100 sequences are run again on all 200
+# (explore/evaluation/denoising_weights/confirm_top.py; sequences 101-200 unseen by the study), and the best of them on
+# 200 is the candidate. If it beats 27.67 mm (rsgm_rdw_weights_100mm on the same 200) by more than 0.3 mm, it forms
+# the row "RSGM fact_RDW s10: their c10, DPoser method, tuned window and weights", run once on the 190 HumanEva
+# chunks; the row "tuned weights" stays in the report. If that row gains more than 0.3 mm over "tuned weights" on
+# the test, DPoser's window is tuned again the same way before the gain is claimed against DPoser.
+model: ~/data/experiments/factorial/rsgm_posedflow_fact_RDW_s10/run_0001
+method: dposer
+sigma: 0.1
+sequences: 100
+n_trials: 40
+params:
+  t_max: {low: 0.02, high: 0.5, log: true}
+  t_min_fraction: {low: 0.05, high: 0.95}
+  lr: {low: 0.01, high: 0.1, log: true}
+  sds_weight: {low: 3.0, high: 60.0, log: true}
+  temp_weight: {low: 0.25, high: 8.0, log: true}
+  data_decay: {low: 0.0, high: 1.0}
+  post_smooth: [1.0, 1.5, 2.0, 2.5, 3.0]
+fixed: {steps_per_iter: 133, final_steps: 0}
+first:
+  - {t_max: 0.05147455761154559, t_min_fraction: 0.8807515453505762, lr: 0.042200143285960834,
+     sds_weight: 14.839354251312955, temp_weight: 2.036058137908667, data_decay: 0.09305833580752915,
+     post_smooth: 2.0}
