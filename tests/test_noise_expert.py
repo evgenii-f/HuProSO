@@ -272,3 +272,66 @@ def test_log_bands():
         assert all(lo <= a and b <= hi for (lo, hi), a, b in zip(ranges, lower, edges))  # each band inside its range
     with pytest.raises(ValueError):
         log_bands(0)
+
+
+def test_members_average_the_experts_of_a_band(tmp_path):
+    """members = 2: each band's score is the mean of its two experts; the base above the last edge; the divergence is
+    the mean's; it saves and loads."""
+    base = rsgm(0)
+    experts = [rsgm(1, loss_t_max=0.3), rsgm(2, loss_t_max=0.3), rsgm(3, loss_t_min=0.01, loss_t_max=0.5),
+               rsgm(4, loss_t_min=0.01, loss_t_max=0.5)]  # band 0: experts 0, 1; band 1: experts 2, 3
+    args = {k: v for k, v in base.build_args.items() if k not in ("name", "num_joints")}
+    model = build_model("rsgm_multiband", J, experts=[e.build_args for e in experts], edges=[0.05, 0.2], members=2,
+                        **args).double()
+    state = base.state_dict()
+    for i, e in enumerate(experts):
+        state |= {f"experts.{i}.{k}": v for k, v in e.state_dict().items()}
+    model.load_state_dict(state)
+    model.eval()
+    x = poses(4, seed=8)
+    t = torch.tensor([0.01, 0.04, 0.1, 0.6], dtype=torch.float64)
+    with torch.no_grad():
+        out = model.score(x, t)
+        for (a, b), rows in (((experts[0], experts[1]), [0, 1]), ((experts[2], experts[3]), [2])):
+            assert torch.allclose(out[rows], (a.score(x[rows], t[rows]) + b.score(x[rows], t[rows])) / 2, atol=1e-12)
+        assert torch.allclose(out[3:], base.eval().score(x[3:], t[3:]), atol=1e-12)
+        v, div = model.velocity_and_divergence(x, t)
+        numeric = torch.zeros(4, dtype=torch.float64)
+        for joint in range(J):
+            for i in range(3):
+                d = torch.zeros(4, J, 3, dtype=torch.float64)
+                d[:, joint, i] = 1e-5
+                numeric += (model.velocity(exp_frame(x, d), t) - model.velocity(exp_frame(x, -d), t))[:, joint, i] / 2e-5
+        assert torch.allclose(div, numeric, atol=1e-6)
+    save_model(model, tmp_path / "m")
+    loaded = load_model(tmp_path / "m").double()
+    assert loaded.members == 2
+    with torch.no_grad():
+        assert torch.allclose(loaded.score(x, t), out)
+    with pytest.raises(ValueError, match="one edge per expert"):
+        build_model("rsgm_multiband", J, experts=[e.build_args for e in experts[:3]], edges=[0.05, 0.2], members=2,
+                    **args)
+
+
+def test_make_ensemble_model_averages_cascades(tmp_path):
+    base = rsgm(0).float().eval()
+    for c in (0, 1):
+        experts = [rsgm(10 + c, loss_t_max=0.3).float().eval(), rsgm(20 + c, loss_t_min=0.01, loss_t_max=0.5).float().eval()]
+        args = {k: v for k, v in base.build_args.items() if k not in ("name", "num_joints")}
+        m = build_model("rsgm_multiband", J, experts=[e.build_args for e in experts], edges=[0.05, 0.2], **args)
+        state = base.state_dict()
+        for i, e in enumerate(experts):
+            state |= {f"experts.{i}.{k}": v for k, v in e.state_dict().items()}
+        m.load_state_dict(state)
+        save_model(m, tmp_path / f"c{c}")
+        save_model(m, tmp_path / f"c{c}", weights="weights_ema")
+    spec = importlib.util.spec_from_file_location("make_ensemble_model", ROOT / "scripts/make_ensemble_model.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    cascades = [tmp_path / "c0", tmp_path / "c1"]
+    model = module.make(cascades)
+    a, b = (load_model(c, "cpu", "weights_ema") for c in cascades)
+    x, t = poses(3).float(), torch.tensor([0.02, 0.1, 0.5])
+    with torch.no_grad():
+        assert torch.allclose(model.score(x, t), (a.score(x, t) + b.score(x, t)) / 2 * torch.tensor([1, 1, 0.0])[:, None, None]
+                              + a.score(x, t) * torch.tensor([0, 0, 1.0])[:, None, None], atol=1e-6)

@@ -111,16 +111,24 @@ class MultiBandRSGM(RSGM):
     estimate of the same score, so the samplers, the likelihood and the exact divergence (linear in the score) stay
     valid. Each member sees only the rows where its weight is not zero.
 
+    members K > 1: K experts per band whose scores are averaged (an ensemble, 2026-12-27); `experts` then lists the
+    bands' members band after band (band 0's K members first), K * len(edges) in all. An average of estimates of
+    the same score keeps the samplers, the likelihood and the divergence valid, as the blend does.
+
     Built as `rsgm_multiband` from the build_args of the base, plus `experts` (their build_args), `edges` and `blend`.
-    The state dict holds all networks (the experts' under "experts.<i>."); scripts/make_band_model.py writes one.
+    The state dict holds all networks (the experts' under "experts.<i>."); scripts/make_band_model.py writes one,
+    scripts/make_ensemble_model.py one with K members from K cascades.
     """
     supports_cond = False
 
-    def __init__(self, num_joints: int, experts: list, edges: list, blend: float = 1.0, **kwargs):
+    def __init__(self, num_joints: int, experts: list, edges: list, blend: float = 1.0, members: int = 1, **kwargs):
         super().__init__(num_joints=num_joints, **kwargs)
         edges = [float(e) for e in edges]
-        if not experts or len(experts) != len(edges):
-            raise ValueError(f"one edge per expert: {len(experts)} experts, {len(edges)} edges.")
+        if members < 1:
+            raise ValueError(f"members must be at least 1, got {members}.")
+        if not experts or len(experts) != len(edges) * members:
+            raise ValueError(f"one edge per expert: {len(experts)} experts, {len(edges)} edges, {members} member(s) "
+                             "per band.")
         if any(not 0 < e < 1 for e in edges) or any(a >= b for a, b in zip(edges[:-1], edges[1:])):
             raise ValueError(f"edges must increase within (0, 1), got {edges}.")
         if blend < 1:
@@ -137,14 +145,15 @@ class MultiBandRSGM(RSGM):
                                      f"{getattr(self, name)}.")
             if expert.joint_scale is not None or expert.condition is not None or expert.cond_dim:
                 raise ValueError(f"expert {i}: made for isotropic, unconditional experts.")
-            hi = edges[i] * blend
-            lo = edges[i - 1] / blend if i else None
+            band = i // members
+            hi = edges[band] * blend
+            lo = edges[band - 1] / blend if band else None
             if hi > expert.loss_t_max * (1 + 1e-9) or (lo is not None and lo < expert.loss_t_min * (1 - 1e-9)):
                 raise ValueError(f"expert {i} is used on [{lo or 0}, {hi}], beyond its training range "
                                  f"[{expert.loss_t_min}, {expert.loss_t_max}].")
         if self.joint_scale is not None or self.condition is not None or self.cond_dim:
             raise ValueError("MultiBandRSGM is made for an isotropic, unconditional base.")
-        self.edges, self.blend = edges, float(blend)
+        self.edges, self.blend, self.members = edges, float(blend), int(members)
         self._base_only = False
 
     @contextmanager
@@ -168,8 +177,25 @@ class MultiBandRSGM(RSGM):
             with self._base():
                 return RSGM.velocity_and_divergence(self, x, t)
 
-        return [(e.score, e.velocity_and_divergence) for e in self.experts] + \
-               [(lambda x, t: RSGM.score(self, x, t), base_vd)]
+        if self.members == 1:
+            bands = [(e.score, e.velocity_and_divergence) for e in self.experts]
+        else:
+            bands = [self._average(self.experts[j * self.members:(j + 1) * self.members]) for j in range(len(self.edges))]
+        return bands + [(lambda x, t: RSGM.score(self, x, t), base_vd)]
+
+    @staticmethod
+    def _average(group):
+        """(score, velocity_and_divergence) of the mean of a band's members."""
+        k = len(group)
+
+        def score(x, t):
+            return sum(e.score(x, t) for e in group) / k
+
+        def vd(x, t):
+            outs = [e.velocity_and_divergence(x, t) for e in group]
+            return tuple(sum(o[i] for o in outs) / k for i in range(len(outs[0])))
+
+        return score, vd
 
     def _mix(self, t: torch.Tensor, which: int, *tensors: torch.Tensor):
         """sum_j w_j(t) member_j(rows with w_j > 0); one member alone where it has all the weight."""
