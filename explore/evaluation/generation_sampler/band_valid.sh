@@ -12,14 +12,19 @@
 #   denoising/smc_<tag>_p1_e1{,_s025,_s010}            SMC (1, 1) with acceleration at scales 1, 0.25, 0.1; the
 #                                                       adaptive row is read on the Mac (adaptive.py --runs)
 #   hmr/valid3dpw/anneal_330_14_<tag>/                  anneal kx123_330_14_w50_toes, seeds 0 and 1
+#
+# PART=l1 runs completion and generation only, PART=l2 denoising and HMR only, PART=all (default) everything.
 set -euo pipefail
+PART=${PART:-all}
+case $PART in l1|l2|all) ;; *) echo "PART must be l1, l2 or all" >&2; exit 1 ;; esac
 TAG=$1
 DIR=$(cd "$2" && pwd)
 E=~/data/experiments
 export PYTHONPATH=src
 POINT="RDW b0 factorial/rsgm_posedflow_fact_RDW_s10, rsgm_inpaint_mean_apd_rdw_b0_wide t14"
-echo "== $TAG ($DIR) $(date)"
+echo "== $TAG ($DIR) part $PART $(date)"
 
+if [ "$PART" != l2 ]; then
 for point in t14 t91r5; do
     extra=()
     [ "$point" = t91r5 ] && extra=(--set resample=5 guidance=0.03330060246460422)
@@ -30,6 +35,8 @@ for point in t14 t91r5; do
 done
 
 python -u explore/evaluation/generation_sampler/lambda_sampler.py run --model "$TAG=$DIR" --device cuda:0
+fi
+[ "$PART" = l1 ] && { echo "== $TAG part l1 done $(date)"; exit 0; }
 
 for scale in 1 0.25 0.1; do
     case $scale in 1) out=smc_${TAG}_p1_e1 ;; 0.25) out=smc_${TAG}_p1_e1_s025 ;; 0.1) out=smc_${TAG}_p1_e1_s010 ;; esac

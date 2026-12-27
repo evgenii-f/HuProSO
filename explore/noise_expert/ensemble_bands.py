@@ -28,6 +28,17 @@ upper end of the interval). Among those that pass, the largest mean gain on 3DPW
 0.5% of it, the one with fewer members (cheaper). 1% is about a tenth of kx123's excess over s10 on 3DPW (8-10% in the
 two upper bands) and over three times the difference between seed copies; on V4 the DSM loss says little about
 completion (kx123 and s10 differ by under 1% there and by 1.5 mm in completion), so V4 only guards against a clear loss.
+Result (2026-12-27): every ensemble fails; scr2k and all5 pass 1 of 3 bands. Bagged members barely differ from kx123
+(spread about 0.1%); scratch members differ (spread 1-2%) but each fits 3DPW worse.
+
+Level 1 (written 2026-12-27 before the run): all5 alone goes through the real procedures, outside the level-0 rule, by
+the user's decision (the DSM loss on 3DPW may not tell how the procedures go). Run by band_valid.sh with PART=l1:
+completion on V4 at s10's points t14 and t91r5, generation with the own sampler and ode_sde. all5 goes to level 2
+(PART=l2: denoising and HMR, judged by the loose rule used for kx123_b1536) if
+  - completion h = (dmean + dbest)/2 is at most -0.5 mm against kx123 at t14 or at t91r5, with the interval below 0, or
+  - FID_val is lower than kx123's by at least 0.0025 (own sampler against kx123 on ws1, 0.0359; ode_sde against
+    kx123 on the Mac, 0.0339);
+and nothing is clearly worse: h at most +0.5 mm at both points, W at most +0.10 degrees in both samplers.
 
     PYTHONPATH=src python explore/noise_expert/ensemble_bands.py [--round 1]
 """
