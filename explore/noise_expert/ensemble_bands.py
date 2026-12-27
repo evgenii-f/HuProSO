@@ -1,0 +1,147 @@
+"""Does the average of the scores of several cascades fit held-out poses better than kx123? Level 0 of the ensemble
+pilot (agreed with the user on 2026-12-27): the DSM loss per band, minutes on the Mac, before any procedure.
+
+The average acts only below t 0.06: every cascade here has kx123's bands (experts on t below 0.006 / 0.02 / 0.06)
+and the base s10 above. For an average of K members the loss splits exactly into
+
+    loss(average) = mean of the members' losses - spread,   spread = mean_i |s_i - s_mean|^2 (scaled as the loss),
+
+so an ensemble gains over its average member by the spread alone; the spread is printed as "members - ensemble".
+
+Metric: the DSM loss per band, as dsm_bands.py (the same draws for every row, 4 log-spaced times per band, paired per
+pose, 2000 bootstrap draws). Sets: 3000 training poses (reported only), V4 (1000 validation poses), 3DPW validation
+(1000). The AMASS test is not used.
+
+Round 1 (--round 1; ran 2026-12-27): seed copies of kx123's recipe, g3_1024x2_d01_s10 and _s11 of the expert grid;
+ens2 = kx123 + g3_s11, ens3 = kx123 + g3_s10 + g3_s11. Rule: 3DPW at least 2% lower than kx123 with the interval
+below 0 in 2 of 3 bands, V4 no band with the interval above 0. Result: both fail; every change is under 0.4%, as the
+copies differ by under 0.3% of the loss.
+
+Round 2 (default; written 2026-12-27 before the members were trained): members that differ more, trained by
+scripts/train_rsgm_posedflow.py into ~/data/experiments/noise_expert/ensemble and joined with s10 by
+scripts/make_band_model.py (ensemble_chain.sh): scr_s20 / scr_s21 (experts from scratch, seeds 20 / 21) and bag_s20 /
+bag_s21 (kx123's recipe on a random half of the training poses). Ensembles: scr2 = scr_s20 + scr_s21, bag2 = bag_s20 +
+bag_s21, scr2k = scr2 + kx123, bag2k = bag2 + kx123, all5 = the four + kx123.
+Rule: an ensemble passes to level 1 if, on 3DPW validation, its loss is lower than kx123's by at least 1% with the
+95% interval below zero in at least 2 of the 3 bands, and on V4 no band is worse than kx123's by more than 0.5% (the
+upper end of the interval). Among those that pass, the largest mean gain on 3DPW over the three bands goes on; within
+0.5% of it, the one with fewer members (cheaper). 1% is about a tenth of kx123's excess over s10 on 3DPW (8-10% in the
+two upper bands) and over three times the difference between seed copies; on V4 the DSM loss says little about
+completion (kx123 and s10 differ by under 1% there and by 1.5 mm in completion), so V4 only guards against a clear loss.
+
+    PYTHONPATH=src python explore/noise_expert/ensemble_bands.py [--round 1]
+"""
+import argparse
+import sys
+from pathlib import Path
+
+import numpy as np
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from dsm_bands import BANDS, DEV, EXP, PER_BAND, band_times, draws, per_pose_loss  # noqa: E402
+
+from hp.evaluation import pareto as P  # noqa: E402
+from hp.evaluation.completion import KEEP, test_poses, valid_poses  # noqa: E402
+from hp.evaluation.data import load_reference  # noqa: E402
+from hp.models.io import load_model  # noqa: E402
+
+GRID = EXP / "noise_expert/grid/composites"
+ENS = EXP / "noise_expert/ensemble/composites"
+BASE = {"s10": EXP / "factorial/rsgm_posedflow_fact_RDW_s10/run_0001", "kx123": EXP / "noise_expert/band/kx123"}
+ROUNDS = {
+    1: ({"g3_s10": GRID / "g3_1024x2_d01_s10", "g3_s11": GRID / "g3_1024x2_d01_s11"},
+        {"ens2": ("kx123", "g3_s11"), "ens3": ("kx123", "g3_s10", "g3_s11")},
+        dict(gain=0.02, v4=lambda lo, hi: lo <= 0, v4_text="no band with the interval above 0")),
+    2: ({m: ENS / m for m in ("scr_s20", "scr_s21", "bag_s20", "bag_s21")},
+        {"scr2": ("scr_s20", "scr_s21"), "bag2": ("bag_s20", "bag_s21"),
+         "scr2k": ("scr_s20", "scr_s21", "kx123"), "bag2k": ("bag_s20", "bag_s21", "kx123"),
+         "all5": ("scr_s20", "scr_s21", "bag_s20", "bag_s21", "kx123")},
+        dict(gain=0.01, v4=lambda lo, hi: hi <= 0.005, v4_text="no band's upper end above +0.5%")),
+}
+NEED, TIE = 2, 0.005
+PDW, V4 = "3DPW valid (1000)", "V4 (1000)"
+
+
+class Average:
+    """The mean of the members' scores (the only method per_pose_loss calls)."""
+
+    def __init__(self, members):
+        self.members = members
+
+    def score(self, x, t):
+        return sum(m.score(x, t) for m in self.members) / len(self.members)
+
+
+def pose_sets():
+    rng = np.random.default_rng(0)
+    train = load_reference("train", P.ROTATIONS, "posedflow")
+    sets = {"train (3000)": train[rng.choice(len(train), 3000, replace=False)]}
+    del train
+    sets[V4] = torch.as_tensor(valid_poses("~/data/AMASS_rotations_v4", 1000)).float()[:, KEEP]
+    sets[PDW] = torch.as_tensor(test_poses("~/data/AMASS_rotations_3dpw_valid", None)).float()[:, KEEP]
+    return {k: v.contiguous().double() for k, v in sets.items()}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--round", type=int, choices=sorted(ROUNDS), default=2)
+    args = parser.parse_args()
+    singles, ensembles, rule = ROUNDS[args.round]
+    models = {k: load_model(p, DEV, "weights_ema") for k, p in {**BASE, **singles}.items()}
+    models.update({k: Average([models[m] for m in v]) for k, v in ensembles.items()})
+    sets = pose_sets()
+    boot = np.random.default_rng(1)
+    verdict = {}
+    for name, x0 in sets.items():
+        loss = {m: np.zeros((len(BANDS), len(x0))) for m in models}
+        for b, (lo, hi) in enumerate(BANDS):
+            for k, t in enumerate(band_times(lo, hi)):
+                xt, target, std = draws(models["s10"], x0, t, seed=1000 * b + k)
+                for m, model in models.items():
+                    loss[m][b] += per_pose_loss(model, xt, target, std, t) / PER_BAND
+        idx = boot.integers(0, len(x0), (2000, len(x0)))
+        ref = loss["kx123"]
+        print(f"\n{name}: DSM loss per band; rows minus kx123 (mean [95%], % of kx123's loss); s10 for reference\n")
+        print("| row | " + " | ".join(f"[{lo}, {hi})" for lo, hi in BANDS) + " |")
+        print("|---|" + "---|" * len(BANDS))
+        print("| kx123 (loss) | " + " | ".join(f"{ref[b].mean():.3f}" for b in range(len(BANDS))) + " |")
+        for m in models:
+            if m == "kx123":
+                continue
+            cells = []
+            for b in range(len(BANDS)):
+                d = loss[m][b] - ref[b]
+                lo_, hi_ = np.quantile(d[idx].mean(1), [0.025, 0.975])
+                rel = d.mean() / ref[b].mean()
+                cells.append(f"{d.mean():+.3f} [{lo_:+.3f}, {hi_:+.3f}] ({100 * rel:+.1f}%)")
+                if m in ensembles:
+                    verdict.setdefault(m, {}).setdefault(name, []).append(
+                        (rel, lo_ / ref[b].mean(), hi_ / ref[b].mean()))
+            print(f"| {m} | " + " | ".join(cells) + " |")
+        print("\nspread (mean of the members' losses minus the ensemble's, % of kx123's loss):")
+        for m, members in ensembles.items():
+            spread = [(np.mean([loss[i][b].mean() for i in members]) - loss[m][b].mean()) / ref[b].mean()
+                      for b in range(len(BANDS))]
+            print(f"  {m:6s} " + "  ".join(f"{100 * s:.2f}%" for s in spread))
+    print(f"\nRule (3DPW: at least {NEED} of 3 bands >= {100 * rule['gain']:g}% lower with the interval below 0; "
+          f"V4: {rule['v4_text']}):")
+    passed = {}
+    for m, by_set in verdict.items():
+        wins = sum(rel <= -rule["gain"] and hi < 0 for rel, lo, hi in by_set[PDW])
+        v4_ok = all(rule["v4"](lo, hi) for rel, lo, hi in by_set[V4])
+        ok = wins >= NEED and v4_ok
+        print(f"  {m}: 3DPW bands passing {wins} of 3, V4 {'ok' if v4_ok else 'worse in a band'} -> "
+              f"{'passes' if ok else 'fails'}")
+        if ok:
+            passed[m] = -np.mean([rel for rel, _, _ in by_set[PDW]])
+    if passed:
+        best = max(passed.values())
+        near = [m for m in passed if passed[m] >= best - TIE]
+        print("  goes on:", min(near, key=lambda m: len(ensembles[m])))
+    else:
+        print("  goes on: none")
+
+
+if __name__ == "__main__":
+    main()

@@ -347,6 +347,15 @@ CASCADE_CENTRES = "[0.0032863,0.0109545,0.0365148]"
 for _l in ("0.5", "1.0"):
     CONFIGS[f"ct3_l{_l}"] = CONTINUUM + [f"model.args.centres={CASCADE_CENTRES}", f"model.args.length={_l}",
                                          "model.args.t_full=0.06", "model.args.t_off=0.06"]
+# Ensembles of experts (2026-12-27, explore/noise_expert/ensemble_bands.py): members of kx123's three bands that differ
+# more than seed copies fine-tuned from s10 do (those differ by under 0.3% of the loss). ens_scr_e*: from scratch, the
+# network and training of fact_RDW on the band (30k steps). ens_bag_e*: kx123's recipe (fine-tuned from s10) on a
+# random half of the training poses, drawn by the seed (bag_weights). --run-root ~/data/experiments/noise_expert/ensemble
+KX_BANDS = {"e1": (0.002, 0.009), "e2": (0.004, 0.03), "e3": (0.013, 0.09)}
+for _e, (_lo, _hi) in KX_BANDS.items():
+    CONFIGS[f"ens_scr_{_e}"] = CONFIGS["fact_RDW"] + [f"model.args.loss_t_min={_lo}", f"model.args.loss_t_max={_hi}",
+                                                      "train.data_on_device=true"]
+    CONFIGS[f"ens_bag_{_e}"] = CONFIGS[f"kx_{_e}"] + ["train.data_on_device=true"]
 STD_FLOOR = 0.1  # the smallest std of a descriptor (ace_statistics): |z| <= 20 at any noise
 # ----------------------------------------------------------------------------------------
 
@@ -390,6 +399,19 @@ def fitted_z_statistics(rotations: str, split: str, run_root: str, frames: int) 
         path.write_text(json.dumps(stats, indent=1))
         print(f"z statistics fitted on {len(train):,} training poses, written to {path}", flush=True)
     return stats
+
+
+def bag_weights(run_root: str, frames: int, seed: int) -> Path:
+    """The sample weights of a bagged expert: 1 on a random half of the training poses (drawn by the seed), 0 on the
+    rest; written once to <run root>/bag_weights_s<seed>.pt and reused, so every band of one seed sees the same half."""
+    path = Path(run_root).expanduser() / f"bag_weights_s{seed}.pt"
+    if not path.is_file():
+        pick = torch.randperm(frames, generator=torch.Generator().manual_seed(seed))[:frames // 2]
+        weights = torch.zeros(frames)
+        weights[pick] = 1.0
+        path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(weights, path)
+    return path
 
 
 def fitted_ace_statistics(rotations: str, split: str, run_root: str, frames: int, poses: int = 500_000) -> dict:
@@ -482,6 +504,8 @@ def main() -> int:
             stats = fitted_ace_statistics(rotations, split, args.run_root, frames)
             argv += [f"model.args.ace_mean={json.dumps(stats['ace_mean'])}",
                      f"model.args.ace_std={json.dumps(stats['ace_std'])}"]
+        if config.startswith("ens_bag_"):
+            argv += [f"train.sample_weights={bag_weights(args.run_root, frames, seed)}"]
         if config in ANISO:
             stats = fitted_z_statistics(rotations, split, args.run_root, frames)
             alpha = ALPHA.get(config, 1.0)
