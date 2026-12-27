@@ -153,6 +153,7 @@ class OracleFitter(AnnealFitter):
 
 def run(args):
     name = args.setting if args.shape_weight is None else f"{args.setting}_w{args.shape_weight:g}"
+    name = name if args.floor is None else f"{name}_f{args.floor:g}"
     out = Path(args.out).expanduser() / f"{name}_s{args.seed}.pt"
     if out.exists():
         raise SystemExit(f"exists: {out}")
@@ -164,6 +165,8 @@ def run(args):
     if args.shape_weight is not None:
         assert "shape_weight" not in options, f"{args.setting} has a shape weight already"
         options = {**options, "shape_weight": args.shape_weight}
+    if args.floor is not None:
+        options = {**options, "floor": args.floor}
     settings = AnnealSettings(**options)
     n, explorers = len(data), settings.explore_particles or k
     body = SMPLX(device=args.device)
@@ -393,6 +396,7 @@ def main():
     p.add_argument("--model", help="the prior's folder instead of the setting's (a new model at a chosen setting; "
                                     "give it its own --out)")
     p.add_argument("--shape-weight", type=float, help="the setting with this shape weight (px^2); named <setting>_w<w>")
+    p.add_argument("--floor", type=float, help="the setting with this floor of I + s H (Tweedie); named <setting>_f<f>")
     p.add_argument("--oracle-t", type=float, help="band diagnostic: the body stage starts at the first time <= T of "
                                                   "the anneal's grid from the true pose noised to it (needs --valid)")
     p.add_argument("--truth", default="~/data/hmr_valid/3dpw_valid_330_gt.pt", help="the true poses of --valid")

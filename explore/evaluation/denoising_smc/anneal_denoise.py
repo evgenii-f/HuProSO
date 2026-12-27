@@ -518,12 +518,14 @@ def main() -> int:
     parser.add_argument("--oracle-t", type=float, default=None,
                         help="band diagnostic (explore/evaluation/band_oracle): start at the first time <= T of the "
                              "full anneal's grid from the true rotations noised to it, and run the grid's steps below")
+    parser.add_argument("--floor", type=float, default=CHOSEN.floor,
+                        help="the lowest eigenvalue of I + s H in the Tweedie step (band_oracle/calibration.py)")
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
     order = 2 if args.temporal == "acceleration" else 1
     if not 1 <= args.particles <= args.explore:
         raise SystemExit("need 1 <= --particles <= --explore")
-    settings = dataclasses.replace(CHOSEN, particles=args.particles, explore_particles=args.explore)
+    settings = dataclasses.replace(CHOSEN, particles=args.particles, explore_particles=args.explore, floor=args.floor)
     out = Path(args.out).expanduser()
     out.mkdir(parents=True, exist_ok=True)
     gt, names = sequences(args.split, n_valid=200)
@@ -565,6 +567,8 @@ def main() -> int:
             what.update(model=str(args.model.expanduser()), weights=args.weights)  # the default has no such keys
         if args.scale != 1.0:
             what.update(scale=args.scale)
+        if args.floor != CHOSEN.floor:
+            what.update(floor=args.floor)
         if args.oracle_t is not None:
             what.update(oracle_t=args.oracle_t, t_grid=t_grid)
         polished = None
