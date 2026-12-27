@@ -207,7 +207,7 @@ def score_jacobian(model: RSGM, x: torch.Tensor, t: torch.Tensor) -> tuple:
         if not bool(((weight == 0) | (weight == 1)).all()):
             raise ValueError("the anneal takes a cascade with hard switches only (blend 1).")
         member = weight.argmax(1)
-        scores = [e.score for e in model.experts] + [lambda y, u: RSGM.score(model, y, u)]
+        scores = [member[0] for member in model._members()]  # per band (K members averaged), then the base
         field = jacobian = None
         for j in member.unique().tolist():
             rows = (member == j).nonzero().squeeze(1)

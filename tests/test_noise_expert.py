@@ -311,6 +311,9 @@ def test_members_average_the_experts_of_a_band(tmp_path):
     with pytest.raises(ValueError, match="one edge per expert"):
         build_model("rsgm_multiband", J, experts=[e.build_args for e in experts[:3]], edges=[0.05, 0.2], members=2,
                     **args)
+    from hp.hmr.anneal import score_jacobian  # the anneal (denoising, mesh recovery) splits the bands itself
+    field, _ = score_jacobian(model, x, t)
+    assert torch.allclose(field, out, atol=1e-10)
 
 
 def test_make_ensemble_model_averages_cascades(tmp_path):
