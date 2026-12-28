@@ -39,6 +39,13 @@ completion on V4 at s10's points t14 and t91r5, generation with the own sampler 
   - FID_val is lower than kx123's by at least 0.0025 (own sampler against kx123 on ws1, 0.0359; ode_sde against
     kx123 on the Mac, 0.0339);
 and nothing is clearly worse: h at most +0.5 mm at both points, W at most +0.10 degrees in both samplers.
+Result (validation): completion h -1.45 +- 0.23 mm at t14 and -0.65 +- 0.14 at t91r5, generation unchanged; passes.
+Level 2 (after the fix 050d0b7 of the anneal's band split): denoising and HMR unchanged (|d| <= 0.05 mm).
+
+Level 1b (written 2026-12-28 before the runs): which members carry all5's gain in completion. scr2k and bag2k (each
+three members per band) on completion only (band_valid.sh PART=completion), V4 at t14 and t91r5. The row for the test:
+of scr2k and bag2k, the one with fewer members that has h <= -1.0 mm at t14 with the interval below 0 and h <= 0 at
+t91r5 (both have three members: the lower h at t14 then); if neither, all5. The test is run once, of that row only.
 
     PYTHONPATH=src python explore/noise_expert/ensemble_bands.py [--round 1]
 """

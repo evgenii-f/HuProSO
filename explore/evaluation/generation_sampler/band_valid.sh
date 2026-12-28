@@ -13,10 +13,11 @@
 #                                                       adaptive row is read on the Mac (adaptive.py --runs)
 #   hmr/valid3dpw/anneal_330_14_<tag>/                  anneal kx123_330_14_w50_toes, seeds 0 and 1
 #
-# PART=l1 runs completion and generation only, PART=l2 denoising and HMR only, PART=all (default) everything.
+# PART=l1 runs completion and generation only, PART=completion completion only, PART=l2 denoising and HMR only,
+# PART=all (default) everything.
 set -euo pipefail
 PART=${PART:-all}
-case $PART in l1|l2|all) ;; *) echo "PART must be l1, l2 or all" >&2; exit 1 ;; esac
+case $PART in l1|completion|l2|all) ;; *) echo "PART must be l1, completion, l2 or all" >&2; exit 1 ;; esac
 TAG=$1
 DIR=$(cd "$2" && pwd)
 E=~/data/experiments
@@ -34,6 +35,7 @@ for point in t14 t91r5; do
     fi
 done
 
+if [ "$PART" = completion ]; then echo "== $TAG part completion done $(date)"; exit 0; fi
 python -u explore/evaluation/generation_sampler/lambda_sampler.py run --model "$TAG=$DIR" --device cuda:0
 fi
 [ "$PART" = l1 ] && { echo "== $TAG part l1 done $(date)"; exit 0; }
