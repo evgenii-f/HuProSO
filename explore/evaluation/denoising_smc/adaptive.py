@@ -58,6 +58,9 @@ def main() -> None:
     parser.add_argument("--family", choices=["smc", "sds"], default="smc")
     parser.add_argument("--runs", default=None,
                         help="the run folder of scale 1 of another model, <runs>_s025 and <runs>_s010 the others")
+    parser.add_argument("--against", default=None,
+                        help="the scale-1 run folder of another set (<against>_s025, <against>_s010 the others): its "
+                             "adaptive row is added and the paired difference printed")
     args = parser.parse_args()
     if args.runs:
         RUNS.update({1.0: args.runs, 0.25: f"{args.runs}_s025", 0.1: f"{args.runs}_s010"})
@@ -95,6 +98,10 @@ def main() -> None:
         rows["adaptive (residual <= 1)"] = adaptive
         if args.family == "sds":
             rows["SMC adaptive"] = family(smc_files)[1]
+        if args.against:
+            other = {1.0: args.against, 0.25: f"{args.against}_s025", 0.1: f"{args.against}_s010"}
+            rows["adaptive of --against"] = family(
+                {scale: data / f"{folder}{suffix}" / f"{args.split}_{mm}mm.pt" for scale, folder in other.items()})[1]
         if args.split == "test":  # the published rows on the same chunks and noise
             for label, row in PUBLISHED.items():
                 saved = torch.load(cache_path(CACHE, row, "test", sigma), weights_only=True)
@@ -121,6 +128,12 @@ def main() -> None:
                 for key in ("mpjpe", "mpvpe")
                 for p in [paired(errors["adaptive (residual <= 1)"][key], errors["SMC adaptive"][key])])
             print(f"  adaptive - SMC adaptive: {text}")
+        if args.against:
+            text = "  ".join(
+                f"{key} {p['mean']:+.2f} [{p['lo']:+.2f}, {p['hi']:+.2f}] {p['a_better']:.0%}"
+                for key in ("mpjpe", "mpvpe")
+                for p in [paired(errors["adaptive (residual <= 1)"][key], errors["adaptive of --against"][key])])
+            print(f"  adaptive - adaptive of {args.against}: {text}")
         for label in PUBLISHED if args.split == "test" else []:
             text = "  ".join(
                 f"{key} {p['mean']:+.2f} [{p['lo']:+.2f}, {p['hi']:+.2f}] {p['a_better']:.0%}"

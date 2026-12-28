@@ -154,6 +154,7 @@ class OracleFitter(AnnealFitter):
 def run(args):
     name = args.setting if args.shape_weight is None else f"{args.setting}_w{args.shape_weight:g}"
     name = name if args.floor is None else f"{name}_f{args.floor:g}"
+    name = name if args.score_scale is None else f"{name}_a{args.score_scale}"
     out = Path(args.out).expanduser() / f"{name}_s{args.seed}.pt"
     if out.exists():
         raise SystemExit(f"exists: {out}")
@@ -173,6 +174,10 @@ def run(args):
     path = Path(args.model or MODEL_OF.get(args.setting, MODEL)).expanduser()
     weights = "weights_ema" if (path / "weights_ema.pt").is_file() else "weights"
     model = load_model(path, device=args.device, weights=weights)
+    if args.score_scale is not None:
+        sys.path.insert(0, str(ROOT / "explore" / "evaluation" / "band_oracle"))
+        import score_scale
+        score_scale.apply(model, args.score_scale)
     truth, t_grid = None, None
     if args.oracle_t is not None:  # band diagnostic (explore/evaluation/band_oracle): the body stage from the truth
         if not args.valid:
@@ -208,7 +213,7 @@ def run(args):
     mean = score(body, mean_fit(fits), data, rotation)
     part = out.parent / (out.name + ".part")  # written whole, then renamed
     torch.save({"setting": name, "settings": dataclasses.asdict(settings), "seed": args.seed, "model": str(path),
-                "oracle_t": args.oracle_t, "t_grid": t_grid,
+                "oracle_t": args.oracle_t, "t_grid": t_grid, "score_scale": args.score_scale,
                 "weights": weights, "names": data.names, "minutes": minutes, "fits": fits, "particles": particles,
                 "karcher": mean}, part)
     part.replace(out)
@@ -397,6 +402,8 @@ def main():
                                     "give it its own --out)")
     p.add_argument("--shape-weight", type=float, help="the setting with this shape weight (px^2); named <setting>_w<w>")
     p.add_argument("--floor", type=float, help="the setting with this floor of I + s H (Tweedie); named <setting>_f<f>")
+    p.add_argument("--score-scale", help="a curve of band_oracle/score_scale.py: the score times a(t); named "
+                                         "<setting>_a<curve>")
     p.add_argument("--oracle-t", type=float, help="band diagnostic: the body stage starts at the first time <= T of "
                                                   "the anneal's grid from the true pose noised to it (needs --valid)")
     p.add_argument("--truth", default="~/data/hmr_valid/3dpw_valid_330_gt.pt", help="the true poses of --valid")

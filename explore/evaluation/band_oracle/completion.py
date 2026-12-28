@@ -22,6 +22,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import OUT, T_STARTS, first_below, model_path, tag  # noqa: E402
+import score_scale  # noqa: E402
 
 from hp.evaluation.completion import (KEEP, OCCLUSIONS, TOES, Body, at_rest, metrics, summary,  # noqa: E402
                                       valid_poses)
@@ -81,11 +82,15 @@ def main() -> int:
     parser.add_argument("--batch", type=int, default=250, help="poses per batch (x K in one GPU batch); speed only")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--out", type=Path, default=OUT)
+    parser.add_argument("--score-scale", default=None, help="a curve of score_scale.CURVES: the score times a(t); "
+                                                              "named <model>_a<curve> by default")
     args = parser.parse_args()
-    name = args.name or args.model
+    name = args.name or (args.model if args.score_scale is None else f"{args.model}_a{args.score_scale}")
     path = model_path(args.model)
     weights = "weights_ema" if (path / "weights_ema.pt").is_file() else "weights"
     model = load_model(path, device=args.device, weights=weights).eval()
+    if args.score_scale is not None:
+        score_scale.apply(model, args.score_scale)
     prior = prior_of(args.point)
     gt = valid_poses(ROTATIONS, 1000)[:args.poses]  # band_valid.sh's draw (--split valid --rotations V4)
     body = Body()

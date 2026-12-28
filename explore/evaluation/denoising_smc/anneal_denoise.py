@@ -520,6 +520,8 @@ def main() -> int:
                              "full anneal's grid from the true rotations noised to it, and run the grid's steps below")
     parser.add_argument("--floor", type=float, default=CHOSEN.floor,
                         help="the lowest eigenvalue of I + s H in the Tweedie step (band_oracle/calibration.py)")
+    parser.add_argument("--score-scale", default=None,
+                        help="a curve of band_oracle/score_scale.py: the prior's score times a(t)")
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
     order = 2 if args.temporal == "acceleration" else 1
@@ -533,6 +535,10 @@ def main() -> int:
     body = Body(device="cpu")
     model = load_model(args.model.expanduser(), device=args.device, weights=args.weights)
     own = joints_of(model)
+    if args.score_scale is not None:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "band_oracle"))
+        import score_scale
+        score_scale.apply(model, args.score_scale, sys.modules[__name__])
     t_grid = None
     if args.oracle_t is not None:
         if args.start is not None or args.no_prior:
@@ -569,6 +575,8 @@ def main() -> int:
             what.update(scale=args.scale)
         if args.floor != CHOSEN.floor:
             what.update(floor=args.floor)
+        if args.score_scale is not None:
+            what.update(score_scale=args.score_scale)
         if args.oracle_t is not None:
             what.update(oracle_t=args.oracle_t, t_grid=t_grid)
         polished = None
