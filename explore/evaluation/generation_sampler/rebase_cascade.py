@@ -61,7 +61,8 @@ def rebase(cascade: Path, base: Path):
         if old.get(key) != new.get(key):
             raise ValueError(f"{key}: cascade {old.get(key)} against base {new.get(key)}")
     model = build_model("rsgm_multiband", new["num_joints"], experts=old["experts"], edges=old["edges"],
-                        blend=old.get("blend", 1.0), **{k: v for k, v in new.items() if k not in ("name", "num_joints")})
+                        blend=old.get("blend", 1.0), members=old.get("members", 1),
+                        **{k: v for k, v in new.items() if k not in ("name", "num_joints")})
     experts = {k: v for k, v in state(cascade).items() if k.startswith("experts.")}
     model.load_state_dict(state(base) | experts)
     return model.eval()

@@ -55,10 +55,11 @@ if __name__ == "__main__":
         print("==== LEVEL 1, VALIDATION, one seed ====")
         print_completion("valid", ROWS)
         per_occlusion("all5")
+        generation()
     if "l1b" in parts:  # which members carry the gain (completion only)
         print("\n==== LEVEL 1b, VALIDATION, completion ====")
         print_completion("valid", ["kx123", "scr2k", "bag2k", "all5"])
-        generation()
+        per_occlusion("scr2k")
     if "l2" in parts:
         print("\n==== LEVEL 2, VALIDATION ====")
         print_denoising("valid", ROWS[1:])

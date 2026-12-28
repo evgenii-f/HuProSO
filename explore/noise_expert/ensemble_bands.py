@@ -46,6 +46,23 @@ Level 1b (written 2026-12-28 before the runs): which members carry all5's gain i
 three members per band) on completion only (band_valid.sh PART=completion), V4 at t14 and t91r5. The row for the test:
 of scr2k and bag2k, the one with fewer members that has h <= -1.0 mm at t14 with the interval below 0 and h <= 0 at
 t91r5 (both have three members: the lower h at t14 then); if neither, all5. The test is run once, of that row only.
+Result: scr2k h -1.37 +- 0.33 (t14), -0.60 +- 0.21 (t91r5); bag2k 0.00, -0.03; scr2k is the row. The scratch
+members carry the gain.
+
+Level 1c (written 2026-12-28 before the runs; ensemble_night.sh, workstation1, both GPUs):
+  - TEST of scr2k, once (picked by the user, option A), all four tasks (band_test.sh), with its validation on
+    generation, denoising and HMR alongside; the test is reported with that validation, by the loose rule.
+  - Which part of the gain is the averaging, on completion (V4, t14 and t91r5), descriptive: scr_s20 alone (one
+    member, kx123's cost), scr2 (scr_s20 + scr_s21, no kx123), scr4k (four scratch cascades, seeds 20-23, + kx123:
+    as many members as all5). Every row runs whatever the rules say; they only mark candidates for a later test,
+    and the user decides on the table. The margins are about the noise of a difference of two rows (+-0.3 mm at
+    t14), so a row is not lost by a hair: scr_s20 (cheaper) is a candidate in place of scr2k if its h at t14 is at
+    most 0.5 mm above scr2k's and at most 0 at t91r5, with the interval below 0 at t14. scr4k (costlier) is a
+    candidate if its h at t14 is at least 0.3 mm below scr2k's.
+  - scr2k_b1536: scr2k's experts over RSGM 1536x6, whose base gave kx123_b1536 the lower FID_val; validation on the
+    four tasks by the loose rule against kx123. A candidate for its own test if its completion h at t14 is at most
+    0.5 mm above scr2k's and FID_val is lower than kx123's by 0.0025 or more in at least one sampler and not higher in
+    the other (kx123_b1536 had -0.0031 and -0.0028), with nothing worse by the loose rule.
 
     PYTHONPATH=src python explore/noise_expert/ensemble_bands.py [--round 1]
 """
