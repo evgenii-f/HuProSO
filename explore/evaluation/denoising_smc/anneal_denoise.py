@@ -147,7 +147,7 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
                   stats=None, order: int = 1, prior: bool = True, damping: float = 0.1, iters: int = 100,
                   trace=None, start=None, polish: int = 0, polish_floor: float = 1.0,
                   polish_level: float = 0.1, polish_turn: float = 0.1, init=None, sds_window=None,
-                  sds_weight: float = 1.0):
+                  sds_weight: float = 1.0, prior_scale: float = 1.0):
     """The K particles [K, G * T, J, 3, 3] (on the model's joints) of G groups of T frames with noisy joints
     y [G, T, 22, 3] (m). inv_var [22] (1/m^2): the velocity term sum_f |J_{f+1} - J_f|^2_W / 2 joins the data step
     and a particle is a whole group (its frames are weighted and resampled together); None: no coupling (give T = 1
@@ -164,7 +164,9 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
     t = 1. sds_window (t_hi, t_lo): no anneal but score distillation with this solver (ablation.py), from init:
     s.steps steps, t from t_hi down to t_lo (DPoser's linear schedule); each step draws x_t = x exp(noise of s(t)),
     takes the Tweedie mean x0_hat of x_t and makes the Gauss-Newton data step about x with the prior term
-    sds_weight |log(x^T x0_hat) - v|^2 / (2 s(t)) (at 1, the Tweedie precision with H = 0); one particle."""
+    sds_weight |log(x^T x0_hat) - v|^2 / (2 s(t)) (at 1, the Tweedie precision with H = 0); one particle.
+    prior_scale c: the anneal's data step weighs the prior term c (v - u)^T precision (v - u) / 2 (prior_scale.py:
+    the frames of a chunk are not independent draws of the prior); 1 is the Tweedie precision as it is."""
     device, dtype = model.device, model.dtype
     # the float64 algebra (precision, Gauss-Newton, weights) on the GPU under CUDA; MPS has no float64: the CPU
     work = device if torch.device(device).type == "cuda" else torch.device("cpu")
@@ -438,6 +440,8 @@ def anneal_chunks(model, skeleton, y: torch.Tensor, sigma: float, inv_var=None, 
         t = t64.to(device, dtype).expand(n)
         refine = step >= exploring
         field, precision = prior_step(x, t, s_t)
+        if prior_scale != 1.0:
+            precision = prior_scale * precision
         u = (s_t * field).reshape(n, dp)
         v, objective = gauss_newton(x, u, precision, target, particles)
         x0_hat, x0 = exp_frame(x, u.reshape(n, -1, 3)), exp_frame(x, v.reshape(n, -1, 3))
@@ -522,6 +526,8 @@ def main() -> int:
                         help="the lowest eigenvalue of I + s H in the Tweedie step (band_oracle/calibration.py)")
     parser.add_argument("--score-scale", default=None,
                         help="a curve of band_oracle/score_scale.py: the prior's score times a(t)")
+    parser.add_argument("--prior-scale", type=float, default=1.0,
+                        help="factor c on the Tweedie precision in the anneal's data step (prior_scale.py)")
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
     order = 2 if args.temporal == "acceleration" else 1
@@ -577,6 +583,8 @@ def main() -> int:
             what.update(floor=args.floor)
         if args.score_scale is not None:
             what.update(score_scale=args.score_scale)
+        if args.prior_scale != 1.0:
+            what.update(prior_scale=args.prior_scale)
         if args.oracle_t is not None:
             what.update(oracle_t=args.oracle_t, t_grid=t_grid)
         polished = None
@@ -615,7 +623,8 @@ def main() -> int:
                                            s=settings, stats=stats, order=order, prior=not args.no_prior,
                                            start=first, polish=args.polish,
                                            polish_floor=args.polish_floor, polish_level=args.polish_level,
-                                           polish_turn=args.polish_turn, init=truth).cpu())
+                                           polish_turn=args.polish_turn, init=truth,
+                                           prior_scale=args.prior_scale).cpu())
                 done_groups = min(lo + per_batch, len(groups))
                 seconds = before + time.time() - start
                 torch.save(dict(particles=torch.cat(parts, 1), groups=done_groups, seconds=seconds, stats=stats,
