@@ -1,8 +1,10 @@
 """Summarize the completed runs and print validation tables from the repository root.
 
-    PYTHONPATH=src python -m explore.evaluation.joint_fm_summary --out docs/experiments/2026-12-26_joint_fm_score.json
+    base=~/data/experiments/joint_fm_score
+    PYTHONPATH=src python -m explore.evaluation.joint_fm_summary \
+        --full-root "$base/ws2_s10_5000/full_s10" --lower-lr-root "$base/ws2_s10_lr001/full_s10" --out results.json
 
-Use --pilot-only while the 1536 x 6 models are training.
+Use --pilot-only for the pilot alone. Add --lower-lr-root for the paired rerun at 0.001.
 """
 
 import argparse
@@ -62,11 +64,30 @@ def tables(data):
                 print(b, "minus", a, metric, delta, delta.mean())
 
 
+def full_results(folder):
+    history = read(folder / "history.json")
+    assert history[-1]["step"] == 30000
+    data = dict(
+        training_seeds=[10],
+        sampling_repeats=SEEDS,
+        validation=summarize(folder),
+        loss_order=["sfm_velocity", "joint_velocity", "joint_scaled_score"],
+        history=history,
+    )
+    for name in ("diagnostics", "zero_motion"):
+        path = folder / f"{name}.json"
+        if path.is_file():
+            data[name] = read(path)
+    return data
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path)
     parser.add_argument("--full-root", type=Path, default=FULL)
-    parser.add_argument("--pilot-only", action="store_true")
+    phase = parser.add_mutually_exclusive_group()
+    phase.add_argument("--lower-lr-root", type=Path)
+    phase.add_argument("--pilot-only", action="store_true")
     args = parser.parse_args()
     data = dict(
         pilot=dict(
@@ -76,15 +97,10 @@ if __name__ == "__main__":
         )
     )
     if not args.pilot_only:
-        history = read(args.full_root / "history.json")
-        assert history[-1]["step"] == 30000
-        data["full"] = dict(
-            training_seeds=[10],
-            sampling_repeats=SEEDS,
-            validation=summarize(args.full_root),
-            loss_order=["sfm_velocity", "joint_velocity", "joint_scaled_score"],
-            history=history,
-        )
+        data["full"] = full_results(args.full_root)
+        if args.lower_lr_root:
+            data["lower_lr"] = full_results(args.lower_lr_root)
+            assert data["lower_lr"]["diagnostics"]["trace"]["initial_lr"] == 0.001
     tables(data)
     if args.out:
         with args.out.open("x") as f:

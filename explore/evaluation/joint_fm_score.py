@@ -84,7 +84,7 @@ def wasserstein(x, y):
     return float(np.rad2deg(cost[linear_sum_assignment(cost)].mean()))
 
 
-def generation(nets, seed, valid, skeleton=SKELETON):
+def generation(nets, seed, valid, skeleton=SKELETON, *, budgets=BUDGETS, rows=ROWS):
     sk = SmplSkeleton(skeleton)
     ref = sk.joints(valid).flatten(1).numpy()
     stats = ref.mean(0), np.cov(ref, rowvar=False)
@@ -93,9 +93,9 @@ def generation(nets, seed, valid, skeleton=SKELETON):
     start = random_rotations((5000, 19), torch.Generator().manual_seed(20000 + seed))
     start = start.to(nets["joint"].device)
     result = {}
-    for nfe in BUDGETS:
+    for nfe in budgets:
         result[nfe] = {}
-        for label in ROWS:
+        for label in rows:
             key = label.split("_")[0]
             if key == "rfm" and key not in nets:
                 continue  # no full-budget geodesic run
