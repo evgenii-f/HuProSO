@@ -73,6 +73,8 @@ image), against kx123_330_14_w50; if it passes, the EHF test once (seeds 0-2).
     for s in 0 1; do python explore/hmr/anneal_ehf.py run --setting kx123_330_14_w50_toes --seed $s --valid ~/data/hmr_valid/3dpw_valid_330.pt --device cuda:0 --out ~/data/experiments/hmr/valid3dpw/anneal_330_14; done
     python explore/hmr/anneal_ehf.py compare --seeds 0,1 ~/data/experiments/hmr/valid3dpw/anneal_330_14/kx123_330_14_w50{,_toes}_s{}.pt
     sh explore/hmr/anneal_ehf.sh ~/data/experiments/hmr/anneal_ehf kx123_330_14_w50_toes
+It passed (one fit -0.08 [-0.32, +0.19]); on EHF one fit fell by 1.97 mm and MPJPE by 4.07 mm (by joint group:
+explore/hmr/anneal_joint_groups.py).
 
 run writes <out>/<setting>_s<seed>.pt (per particle the fits, metrics, S; the metrics of the Karcher mean) and refuses
 to overwrite. --valid <file> (with --limit n) runs on a validation set instead: for timing.
