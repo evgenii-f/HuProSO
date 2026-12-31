@@ -90,6 +90,9 @@ as trial 2 once the GPU 0 worker was restarted. The count of 16 includes trial 1
     CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 PYTHONPATH=src python -u explore/hmr/anneal_study.py --all --trials 16 --sampler-seed 1 --device cuda:0
     PYTHONPATH=src python explore/hmr/anneal_study.py --all --summary
     CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 PYTHONPATH=src python -u explore/hmr/anneal_study.py --all --grid-n 16 --like <row 1> --device cuda:0
+--out (default ~/data/experiments/hmr): where the study's database (optuna/<study>.db), its json files (optuna/) and
+the --confirm file (valid3dpw/) are written and read again. --stored (default ~/data/experiments/hmr): where the
+earlier results it starts from or compares with are read (the database of anneal_kx123, its confirm file).
 """
 import argparse
 import dataclasses
@@ -116,7 +119,8 @@ from hp.models.io import load_model  # noqa: E402
 
 KX123 = "~/data/experiments/noise_expert/band/kx123"
 MODELS = {"kx123": KX123, "s10": MODEL}
-HMR = Path("~/data/experiments/hmr").expanduser()
+HMR = Path("~/data/experiments/hmr").expanduser()  # --out: what this run writes (and reads again)
+STORED = HMR  # --stored: the earlier studies and runs it starts from or compares with
 STUDY = "anneal_kx123"
 REFINE, REFINE_START = "anneal_kx123_refine", 23  # the refining study and the trial of STUDY it starts from
 ALL, ALL_START = "anneal_kx123_330", (17, {"sigma_y": 0.1})  # the study on all 330 images; its first trial
@@ -158,13 +162,13 @@ def suggest_all(trial) -> dict:
 
 def all_start() -> dict:
     number, override = ALL_START
-    return {**load(STUDY).trials[number].params, **override}
+    return {**load(STUDY, STORED).trials[number].params, **override}
 
 
 def t050_330() -> dict:
     """t050 with kx123 on all 330 images, per image (the mean of seeds 0-2), from the stored runs."""
-    first = load(STUDY).trials[0]
-    rest = torch.load(HMR / "valid3dpw" / f"{STUDY}_confirm_like17.pt", weights_only=True)
+    first = load(STUDY, STORED).trials[0]
+    rest = torch.load(STORED / "valid3dpw" / f"{STUDY}_confirm_like17.pt", weights_only=True)
     out = {}
     for key in ("one", "karcher"):
         rows = np.full(330, np.nan)
@@ -251,14 +255,16 @@ def evaluate(model, body, data, images: list, settings: AnnealSettings, device: 
     return dict(one=np.stack(one), karcher=np.stack(karcher), mpjpe=np.stack(mpjpe), minutes=(time.time() - tic) / 60)
 
 
-def storage(study: str) -> str:
-    (HMR / "optuna").mkdir(parents=True, exist_ok=True)
-    return f"sqlite:///{HMR / 'optuna' / study}.db"
+def storage(study: str, folder=None) -> str:
+    """The database of a study in <folder>/optuna (default HMR, the folder of --out)."""
+    folder = Path(folder or HMR).expanduser()
+    (folder / "optuna").mkdir(parents=True, exist_ok=True)
+    return f"sqlite:///{folder / 'optuna' / study}.db"
 
 
-def load(study: str):
+def load(study: str, folder=None):
     import optuna
-    return optuna.load_study(study_name=study, storage=storage(study))
+    return optuna.load_study(study_name=study, storage=storage(study, folder))
 
 
 def run_study(args, model, body, data, images):
@@ -275,7 +281,7 @@ def run_study(args, model, body, data, images):
             if args.sampler_seed == 0:  # one worker adds the first trial
                 study.enqueue_trial(all_start())
         else:
-            study.enqueue_trial(load(STUDY).trials[REFINE_START].params if args.refine else CURRENT)
+            study.enqueue_trial(load(STUDY, STORED).trials[REFINE_START].params if args.refine else CURRENT)
 
     def objective(trial):
         params = (suggest_all if args.all else suggest_refine if args.refine else suggest)(trial)
@@ -346,7 +352,12 @@ def main():
     parser.add_argument("--limit", type=int, help="first n images (smoke tests only)")
     parser.add_argument("--steps", type=int, help="anneal steps (smoke tests only)")
     parser.add_argument("--device", default="cpu")
+    parser.add_argument("--out", default="~/data/experiments/hmr", help="the folder written (optuna/, valid3dpw/)")
+    parser.add_argument("--stored", default="~/data/experiments/hmr",
+                        help="the folder of the earlier studies and runs read (optuna/, valid3dpw/)")
     args = parser.parse_args()
+    global HMR, STORED
+    HMR, STORED = Path(args.out).expanduser(), Path(args.stored).expanduser()
     if args.refine and args.study == STUDY:
         args.study = REFINE
     if args.all and args.study == STUDY:

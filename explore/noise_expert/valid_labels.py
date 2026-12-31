@@ -3,11 +3,13 @@
 datasets: HumanEva, HDM05, SFU, MoSh. The two releases differ by a few degrees per pose, far less than the distance
 between datasets, so the nearest frame names the dataset; the margin to the second-best dataset is printed as a check.
 
-Writes ~/data/AMASS_rotations_posedflow_c10/valid_labels.json (dataset per pose in file order, with the NN angle and
-the margin) and prints the composition of the file and of the 1000 poses valid_poses(n=1000, seed=0) draws.
+Writes ~/data/AMASS_rotations_posedflow_c10/valid_labels.json, or the file --out (dataset per pose in file order, with
+the NN angle and the margin) and prints the composition of the file and of the 1000 poses valid_poses(n=1000, seed=0)
+draws.
 
-    PYTHONPATH=src python explore/noise_expert/valid_labels.py
+    PYTHONPATH=src python explore/noise_expert/valid_labels.py [--out <file>]
 """
+import argparse
 import json
 from collections import Counter
 from pathlib import Path
@@ -71,4 +73,7 @@ def main():
 
 
 if __name__ == "__main__":
+    a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    a.add_argument("--out", default=str(OUT), help="the labels file (written)")
+    OUT = Path(a.parse_args().out).expanduser()
     main()

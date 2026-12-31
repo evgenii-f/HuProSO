@@ -19,7 +19,7 @@ For dflow, steps, lr, temp_weight, running_weight, guess_weight and optimizer ar
 values options of the D-Flow prior (sampler, schedule, ode_steps, invert). For dposer, t_min_fraction gives
 t_min = t_min_fraction * t_max (the window stays ordered). The objective is the MPJPE (mm) of the
 validation sequences; every trial sees the same noise and seeds. The study is in STUDY_DIR / <name>.db with its
-configuration and git commit; the best settings are written to <name>.json next to it.
+configuration and git commit (--study-dir: another folder); the best settings are written to <name>.json next to it.
 """
 import argparse
 import json
@@ -66,9 +66,10 @@ def main() -> int:
     parser.add_argument("config", type=Path)
     parser.add_argument("--device", default="mps")
     parser.add_argument("--summary", action="store_true")
+    parser.add_argument("--study-dir", default=STUDY_DIR, help="the folder of the study's database and json")
     args = parser.parse_args()
     config, name = load_config(args.config), args.config.stem
-    study_dir = Path(STUDY_DIR).expanduser()
+    study_dir = Path(args.study_dir).expanduser()
     commit = git_commit()
     study = open_study(name, study_dir, ["minimize"])
     made = {k: v for k, v in config.items() if k != "n_trials"}

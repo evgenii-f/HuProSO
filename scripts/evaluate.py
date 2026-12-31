@@ -617,7 +617,8 @@ def tune_plans(args, config: dict, path: str, arch: str, how: dict) -> dict:
             row, own = R.set_for(config, method, arch)
             plans[method] = T.make_plan(config, method, mode, path, row, own, args.n_trials,
                                         args.batch if args.batch != BATCH else None)
-            print("\n" + T.announce(plans[method], len(trials_of(plans[method])[1]), args.device), flush=True)
+            print("\n" + T.announce(plans[method], len(trials_of(plans[method], args.study_dir)[1]), args.device),
+                  flush=True)
     if plans and not args.dry_run and not args.yes:
         if not sys.stdin.isatty():
             raise cli.UsageError("a grid or a study is about to run: add --yes to start it without a question")
@@ -626,11 +627,12 @@ def tune_plans(args, config: dict, path: str, arch: str, how: dict) -> dict:
     return plans
 
 
-def trials_of(plan) -> tuple:
-    """(all the trials, the finished ones as points) of the study of a plan, without creating it."""
+def trials_of(plan, study_dir=None) -> tuple:
+    """(all the trials, the finished ones as points) of the study of a plan, without creating it; in study_dir
+    (default STUDY_DIR of scripts/tune_completion.py)."""
     from tune_completion import STUDY_DIR, averages, open_study
 
-    folder = Path(STUDY_DIR).expanduser()
+    folder = Path(study_dir or STUDY_DIR).expanduser()
     if not (folder / f"{plan.name}.db").is_file():
         return [], []
     trials = [dict(number=t.number, state=t.state.name, params=t.params or t.system_attrs.get("fixed_params", {}),
@@ -648,12 +650,12 @@ def run_plan(plan, args) -> tuple:
     from hp.evaluation import tuning as T
     from tune_completion import STUDY_DIR, open_study, tune
 
-    folder = Path(STUDY_DIR).expanduser()
+    folder = Path(args.study_dir or STUDY_DIR).expanduser()
     folder.mkdir(parents=True, exist_ok=True)
     file = folder / f"{plan.name}.yaml"
     file.write_text(yaml.safe_dump(plan.config, sort_keys=False))
     total = plan.config["n_trials"]
-    trials, points = trials_of(plan)
+    trials, points = trials_of(plan, args.study_dir)
     if trials:  # trials stopped halfway count as finished for Optuna: they are run again
         total += sum(t["state"] in ("FAIL", "PRUNED") for t in trials)
         if again := T.missing(plan.grid, trials):
@@ -662,7 +664,7 @@ def run_plan(plan, args) -> tuple:
                 study.enqueue_trial(settings)
     _, finished = tune(file, folder, SimpleNamespace(n_trials=total, summary=False, enqueue=[], device=args.device,
                                                      tf32=False))
-    _, points = trials_of(plan)
+    _, points = trials_of(plan, args.study_dir)
     if not finished or len(points) < plan.config["n_trials"]:
         return None, f"stopped, {len(points)} of {plan.config['n_trials']} settings; the same command continues"
     point, warning = T.choose(points, plan.floor)
@@ -700,6 +702,8 @@ def all_parser(sub) -> None:
     p.add_argument("--sequences", type=int, default=None, help="the first n sequences of the denoising")
     add_all_common(p)
     p.add_argument("--reports", default="~/data/experiments/evaluate_all", help="where the summary is written (.md)")
+    p.add_argument("--study-dir", default=None,
+                   help="--tune: the folder of the grids and studies (default: that of scripts/tune_completion.py)")
     p.set_defaults(protocol=all_protocols)
 
 
@@ -798,6 +802,7 @@ def references_parser(sub) -> None:
                        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--protocols", nargs="+", default=list(R.PROTOCOLS), choices=R.PROTOCOLS)
     p.add_argument("--networks", nargs="+", default=None, help='only these, e.g. "small c10"')
+    p.add_argument("--arrays", default=None, help=f"the file of the per-pose numbers (written; default {R.ARRAYS})")
     add_all_common(p)
     p.set_defaults(protocol=references)
 
@@ -833,12 +838,13 @@ def references(args) -> int:
         entry = entry_of(protocol, group, result, network=row["network"], architecture=row["architecture"],
                          label=row["network"], spec=spec)
         entry.update(commit=cli.git_commit(), device=args.device)
-        R.save([entry])
+        R.save([entry], **({"arrays": args.arrays} if args.arrays else {}))
         if protocol == "completion":
             print("recorded / now: " + ", ".join(f"{k} {v:.2f} / {entry['numbers'][k]:.2f}"
                                                  for k, v in row["validation"].items()))
     if not args.dry_run:
-        print(f"\n{len(R.read())} rows in {R.NUMBERS} and {R.ARRAYS}")
+        arrays = {"arrays": args.arrays} if args.arrays else {}
+        print(f"\n{len(R.read(**arrays))} rows in {R.NUMBERS} and {args.arrays or R.ARRAYS}")
     return 0
 
 

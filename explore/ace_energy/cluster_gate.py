@@ -41,20 +41,20 @@ def row(t) -> np.ndarray:
     return np.array([np.mean(a("mpvpe_mean")), np.mean(a("mpvpe_min")), np.mean(a("apd"))] + a("mpvpe_mean"))
 
 
-def configs(tuning: Path) -> None:
+def configs(tuning: Path, gate: Path = GATE) -> None:
     config = yaml.safe_load(open(tuning / f"{FRONT}.yaml"))
     params = dict({t.number: t for t in trials(FRONTS, FRONT)}[POINT].params)
     for name, model in MODELS.items():
         out = dict(config, model=model, n_trials=1, first=[params])
-        yaml.safe_dump(out, open(GATE / f"gate_b0_{name}_inpaint.yaml", "w"), sort_keys=False)
-        print("wrote", GATE / f"gate_b0_{name}_inpaint.yaml")
+        yaml.safe_dump(out, open(gate / f"gate_b0_{name}_inpaint.yaml", "w"), sort_keys=False)
+        print("wrote", gate / f"gate_b0_{name}_inpaint.yaml")
 
 
-def compare() -> None:
+def compare(gate: Path = GATE) -> None:
     front = {t.number: t for t in trials(FRONTS, FRONT)}[POINT]
     rows = {"fact_RDW s10 (front)": front}
     for name in MODELS:
-        done = [t for t in trials(GATE / "optuna", f"gate_b0_{name}_inpaint") if t.state.name == "COMPLETE"]
+        done = [t for t in trials(gate / "optuna", f"gate_b0_{name}_inpaint") if t.state.name == "COMPLETE"]
         rows.update({name: t for t in done if t.params == front.params})
     rows.update({"fact_RDW s11 (pairs gate)": t for t in trials(CONTROL, "gate_b0_ctrl_s11_inpaint")
                  if t.state.name == "COMPLETE" and t.params == front.params})
@@ -73,5 +73,7 @@ if __name__ == "__main__":
     parser.add_argument("what", choices=("configs", "compare"))
     parser.add_argument("--tuning", type=Path, default=CONFIGS,
                         help="config/completion_tuning of a checkout with the rdw studies (origin/dev has them)")
+    parser.add_argument("--gate", type=lambda p: Path(p).expanduser(), default=GATE,
+                        help="the gate's folder: configs writes its configs here, compare reads its optuna/")
     args = parser.parse_args()
-    configs(args.tuning) if args.what == "configs" else compare()
+    configs(args.tuning, args.gate) if args.what == "configs" else compare(args.gate)

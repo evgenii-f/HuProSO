@@ -38,6 +38,8 @@ training ranges, so nothing is trained; six composites made from band/kx123, on 
 
 The experts of a composite train and are joined on one host: a shard holds whole composites, the 512x5 ones on
 shard 0, the rest spread so that both shards train about as many experts. A composite is skipped when its result is there; one that lacks an expert is reported and skipped.
+Every command takes --grid (default ~/data/experiments/noise_expert/grid: the experts, composites/, loglik/) and
+--cache (default ~/data/experiments/completion/cache: the completion results, written by scripts/evaluate.py --out).
 """
 import argparse
 import json
@@ -159,7 +161,7 @@ def cmd_run(args):
         if not all((row / f"{o}_metrics.pt").exists() for o in ("left_leg", "legs", "arms", "trunk")):
             subprocess.run([sys.executable, "-u", str(ROOT / "scripts/evaluate.py"), "completion",
                             "--run", f"{label(name)}={folder}", "--like", POINT, "--set", *T91R5,
-                            "--split", "valid", "--poses", str(POSES), "--device", args.device],
+                            "--split", "valid", "--poses", str(POSES), "--device", args.device, "--out", str(CACHE)],
                            check=True, cwd=ROOT)
         ll = GRID / "loglik" / f"{name}.pt"
         if not ll.exists():
@@ -237,7 +239,8 @@ def evaluate_v4(label, run, extra, device):
         print(f"{label}: there", flush=True)
         return
     subprocess.run([sys.executable, "-u", str(ROOT / "scripts/evaluate.py"), "completion", "--run", f"{label}={run}",
-                    "--like", POINT, *extra, "--split", "valid", "--rotations", V4, "--device", device],
+                    "--like", POINT, *extra, "--split", "valid", "--rotations", V4, "--device", device,
+                    "--out", str(CACHE)],
                    check=True, cwd=ROOT)
 
 
@@ -316,7 +319,8 @@ def cmd_test(args):
             continue
         subprocess.run([sys.executable, "-u", str(ROOT / "scripts/evaluate.py"), "completion",
                         "--run", f"{label}={folder}", "--like", POINT, *SETTINGS[args.setting], "--split", "test",
-                        "--together", "--batch", "250", "--device", args.device], check=True, cwd=ROOT)
+                        "--together", "--batch", "250", "--device", args.device, "--out", str(CACHE)],
+                       check=True, cwd=ROOT)
 
 
 KX_EDGES = {"t1": 0.006, "t2": 0.02, "t3": 0.06}  # kx123; its experts were trained on [0.002, 0.009], [0.004, 0.03]
@@ -468,39 +472,57 @@ def cmd_summary_v4(args):
                   f"[{r['lo']:+.2f}, {r['hi']:+.2f}] |")
 
 
+def use_folders(grid=None, cache=None):
+    """--grid and --cache: the grid's folder and the completion cache (written and read), here and in front_gap."""
+    global GRID, CACHE
+    if grid is not None:
+        GRID = Path(grid).expanduser()
+    if cache is not None and Path(cache).expanduser() != CACHE:
+        CACHE = Path(cache).expanduser()
+        sys.path.insert(0, str(ROOT / "explore/noise_expert"))
+        import front_gap
+        front_gap.CACHE = CACHE
+
+
 def main():
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--grid", default=str(GRID), help="the grid's folder (experts, composites/, loglik/)")
+    common.add_argument("--cache", default=str(CACHE), help="the completion cache (written and read)")
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
-    c = sub.add_parser("configs", help="the expert configs to train")
+    c = sub.add_parser("configs", parents=[common], help="the expert configs to train")
     c.add_argument("--shard", type=int, choices=(0, 1), default=None, help="0 (ws1) or 1 (ws2); none: all")
     c.add_argument("--control", action="store_true", help="the configs of the seed control (train with --seeds 11)")
-    sub.add_parser("plan", help="which composites and experts each shard has")
-    r = sub.add_parser("run", help="join and evaluate the composites")
+    sub.add_parser("plan", parents=[common], help="which composites and experts each shard has")
+    r = sub.add_parser("run", parents=[common], help="join and evaluate the composites")
     r.add_argument("--shard", type=int, choices=(0, 1), default=None)
     r.add_argument("--device", default="cuda:0")
-    sub.add_parser("summary", help="the table and the rule")
-    v = sub.add_parser("v4", help="the composites of a shard on V4")
+    sub.add_parser("summary", parents=[common], help="the table and the rule")
+    v = sub.add_parser("v4", parents=[common], help="the composites of a shard on V4")
     v.add_argument("--shard", type=int, choices=(0, 1), default=None)
     v.add_argument("--settings", nargs="+", choices=list(SETTINGS), default=list(SETTINGS))
     v.add_argument("--only", nargs="*", default=None, help="these composites only")
     v.add_argument("--device", default="cuda:0")
-    f = sub.add_parser("front", help="s10 on V4 at the front points of config/noise_expert/v4_front.json")
+    f = sub.add_parser("front", parents=[common],
+                       help="s10 on V4 at the front points of config/noise_expert/v4_front.json")
     f.add_argument("--device", default="cuda:0")
-    sub.add_parser("summary-v4", help="S on V4: the check on the known rows and the grid")
-    sub.add_parser("extra-configs", help="the expert configs of the width and depth composites")
-    e = sub.add_parser("extra", help="join the composites after the grid and evaluate them on V4")
+    sub.add_parser("summary-v4", parents=[common], help="S on V4: the check on the known rows and the grid")
+    sub.add_parser("extra-configs", parents=[common], help="the expert configs of the width and depth composites")
+    e = sub.add_parser("extra", parents=[common], help="join the composites after the grid and evaluate them on V4")
     e.add_argument("--settings", nargs="+", choices=list(SETTINGS), default=list(SETTINGS))
     e.add_argument("--only", nargs="*", default=None, help="these composites only")
     e.add_argument("--device", default="cuda:0")
-    t = sub.add_parser("test", help="grid composites on the test (5000 poses), to check V4's ranking")
+    t = sub.add_parser("test", parents=[common], help="grid composites on the test (5000 poses), to check V4's ranking")
     t.add_argument("--only", nargs="*", default=None, help="these composites only (default: all of TEST_CHECK)")
     t.add_argument("--setting", choices=list(SETTINGS), default="t14")
     t.add_argument("--device", default="cuda:0")
-    g = sub.add_parser("edges", help="kx123 with one edge moved at a time, on V4 at t91r5 (six composites)")
+    g = sub.add_parser("edges", parents=[common],
+                       help="kx123 with one edge moved at a time, on V4 at t91r5 (six composites)")
     g.add_argument("--only", nargs="*", default=None, help="these composites only")
     g.add_argument("--device", default="cuda:0")
-    sub.add_parser("summary-edges", help="S of the moved edges against kx123, and the rule")
+    sub.add_parser("summary-edges", parents=[common], help="S of the moved edges against kx123, and the rule")
     args = p.parse_args()
+    use_folders(args.grid, args.cache)
     {"configs": cmd_configs, "plan": cmd_plan, "run": cmd_run, "summary": cmd_summary, "v4": cmd_v4,
      "front": cmd_front, "summary-v4": cmd_summary_v4, "extra-configs": cmd_extra_configs, "extra": cmd_extra,
      "test": cmd_test, "edges": cmd_edges, "summary-edges": cmd_summary_edges}[args.cmd](args)

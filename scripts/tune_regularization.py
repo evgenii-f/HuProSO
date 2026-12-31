@@ -524,13 +524,14 @@ def main() -> int:
                       help=f"the leaders' completion numbers from {REFS}")
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--smoke", action="store_true", help="one tiny trial: a few steps, 20 poses, 4 sequences")
+    parser.add_argument("--root", default=STUDY_DIR, help="the folder of the studies, one subfolder per study")
     args = parser.parse_args()
     if args.show_leaders:
         for label, n in leaders_from(Path(REFS).expanduser() / "valid" / "results.jsonl").items():
             print(f"{label}: mean {n['mean']:.3f}, best {n['best']:.3f} mm, APD {n['apd']:.3f} cm, poses {n['poses']}")
         return 0
     args.name = f"regularization_{args.study}" + ("_smoke" if args.smoke else "")
-    args.study_dir = Path(STUDY_DIR).expanduser() / args.study / ("smoke" if args.smoke else "")
+    args.study_dir = Path(args.root).expanduser() / args.study / ("smoke" if args.smoke else "")
     args.n_trials = 1 if args.smoke else args.n_trials or STUDIES[args.study]["n_trials"]
     args.leaders = None if None in LEADERS.values() else dict(LEADERS)
     if args.device.startswith("cuda") and not (args.dry_run or args.summary):

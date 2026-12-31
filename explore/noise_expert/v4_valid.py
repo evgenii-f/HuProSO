@@ -10,7 +10,7 @@ order (v4_labels() gives them in the order valid_poses draws them). --check prin
 training pose (c10) per dataset, for MoSh in both releases, as a check that the SMPL+H MoSh poses sit as far from
 training as the other three.
 
-    PYTHONPATH=src python explore/noise_expert/v4_valid.py [--check]
+    PYTHONPATH=src python explore/noise_expert/v4_valid.py [--check] [--out <folder>]
 """
 import argparse
 import json
@@ -103,7 +103,10 @@ def check():
 if __name__ == "__main__":
     a = argparse.ArgumentParser()
     a.add_argument("--check", action="store_true")
-    if a.parse_args().check:
+    a.add_argument("--out", default=str(OUT), help="the folder of the rotation file and labels.json (written)")
+    args = a.parse_args()
+    OUT = Path(args.out).expanduser()
+    if args.check:
         import sys
         sys.path.insert(0, str(Path(__file__).parent))
         check()

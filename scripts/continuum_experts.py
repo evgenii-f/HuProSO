@@ -25,6 +25,10 @@ step at 0.06) trained jointly as ct16 was, rows ct3_l0.5 and ct3_l1.0, compared 
         --run-root ~/data/experiments/noise_expert/continuum --device cuda:0
     python scripts/continuum_experts.py v4 --only ct3_l0.5 ct3_l1.0 --device cuda:0
     python scripts/continuum_experts.py summary                  # on the Mac: adds their table and rule
+
+Every command takes --runs (default ~/data/experiments/noise_expert/continuum: the trained rows and the post-hoc model
+folders, as --run-root of the training) and --cache (default ~/data/experiments/completion/cache: the completion
+results, written by scripts/evaluate.py --out and read by the summary).
 """
 import argparse
 import subprocess
@@ -37,7 +41,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from expert_grid import POINT, V4 as V4_DATA, complete, evaluate_v4, v4_fronts, v4_row  # noqa: E402
+from expert_grid import POINT, V4 as V4_DATA, complete, evaluate_v4, use_folders, v4_fronts, v4_row  # noqa: E402
+import expert_grid  # noqa: E402
 
 RUNS = Path("~/data/experiments/noise_expert/continuum").expanduser()
 STEP1 = ["ct1", "ct16_l0.25", "ct16_l0.5", "ct16_l1.0"]  # l infinite, then l = 0.25, 0.5, 1 in log t
@@ -99,7 +104,8 @@ def cmd_test(args):
     for config in args.only:
         subprocess.run([sys.executable, "-u", str(ROOT / "scripts/evaluate.py"), "completion",
                         "--run", f"{config}_T_t14={run_of(config)}", "--like", POINT, "--split", "test",
-                        "--together", "--batch", "250", "--device", args.device], check=True, cwd=ROOT)
+                        "--together", "--batch", "250", "--device", args.device, "--out", str(expert_grid.CACHE)],
+                       check=True, cwd=ROOT)
 
 
 def cmd_summary(args):
@@ -225,17 +231,23 @@ def posthoc(s_of, ref, ref_draws, trained, per_pose):
 
 
 def main():
+    global RUNS
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--runs", default=str(RUNS), help="the folder of the rows (trained and post hoc)")
+    common.add_argument("--cache", default=str(expert_grid.CACHE), help="the completion cache (written and read)")
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
-    v = sub.add_parser("v4", help="V4 at t14 of the trained rows")
+    v = sub.add_parser("v4", parents=[common], help="V4 at t14 of the trained rows")
     v.add_argument("--only", nargs="+", default=None, choices=STEP1 + STEP2 + POSTHOC + JOINT3)
     v.add_argument("--device", default="cuda:0")
-    sub.add_parser("summary", help="the table and the rule (on the Mac)")
-    sub.add_parser("build", help="the post-hoc rows from kx123's experts (CPU)")
-    t = sub.add_parser("test", help="the test row of the chosen setting (t14, 5000 poses)")
+    sub.add_parser("summary", parents=[common], help="the table and the rule (on the Mac)")
+    sub.add_parser("build", parents=[common], help="the post-hoc rows from kx123's experts (CPU)")
+    t = sub.add_parser("test", parents=[common], help="the test row of the chosen setting (t14, 5000 poses)")
     t.add_argument("--only", nargs=1, required=True, choices=STEP1 + STEP2)
     t.add_argument("--device", default="cuda:0")
     args = p.parse_args()
+    RUNS = Path(args.runs).expanduser()
+    use_folders(cache=args.cache)
     {"v4": cmd_v4, "summary": cmd_summary, "test": cmd_test, "build": cmd_build}[args.cmd](args)
 
 

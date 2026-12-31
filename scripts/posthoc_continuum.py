@@ -19,6 +19,9 @@ cascade's seed check (pc_c18s11_l0.5 from seed11/trial_0018); it is a check, not
     python scripts/posthoc_continuum.py gate                               # exit code 0 if pc_c18_l0.5 passes
     python scripts/posthoc_continuum.py test --only pc_c18_l0.5 --device cuda:0   # once, only after the gate
 
+Every command takes --out (default ~/data/experiments/noise_expert/posthoc): the folder of the models, the evaluations
+and the results.
+
 Rows (16), each a continuum built from an rsgm_multiband whose experts were fine-tuned from s10:
 - A, smoothing on the regularized cascades: the composites of trial 0 (kx123's settings) and of the 10 best trials by
   J of study "cascade", at length 1.0 (pc_c<trial>_l1.0);
@@ -277,19 +280,23 @@ def cmd_test(args):
 
 
 def main():
+    global OUT
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--out", default=str(OUT), help="the folder written (models/, eval/, results/, test.json)")
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("build")
-    e = sub.add_parser("eval")
+    sub.add_parser("build", parents=[common])
+    e = sub.add_parser("eval", parents=[common])
     e.add_argument("--part", default="0/1", help="k/n: rows k, k + n, ... (one process per GPU)")
     e.add_argument("--only", nargs="+", choices=list(every_row()))
     e.add_argument("--device", default="cuda:0")
-    sub.add_parser("summary")
-    sub.add_parser("gate")
-    t = sub.add_parser("test")
+    sub.add_parser("summary", parents=[common])
+    sub.add_parser("gate", parents=[common])
+    t = sub.add_parser("test", parents=[common])
     t.add_argument("--only", nargs="+", choices=list(GATED), help="these rows only, each after its gate")
     t.add_argument("--device", default="cuda:0")
     args = p.parse_args()
+    OUT = Path(args.out).expanduser()
     return {"build": cmd_build, "eval": cmd_eval, "summary": cmd_summary, "gate": cmd_gate,
             "test": cmd_test}[args.cmd](args) or 0
 

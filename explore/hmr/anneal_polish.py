@@ -65,7 +65,9 @@ and shape terms are the same). An EHF row of 2026-12-23, asked by the user after
     PYTHONPATH=src python explore/hmr/anneal_polish.py ehf --level 0.1 --steps 8 --gate --rescore --fits ~/data/experiments/hmr/anneal_ehf/smc_t050_s{}.pt
     PYTHONPATH=src python explore/hmr/anneal_polish.py ehf --level 0.1 --steps 8 --baselines --fits ~/data/experiments/hmr/anneal_ehf/smc_t050_s{}.pt
 Writes ~/data/experiments/hmr/polish/{valid_choice,valid_other,ehf}_<level>.pt (the metrics per checkpoint) and
-..._gate_<level>_<steps>.pt (stored, polished, gated); refuses to overwrite.
+..._gate_<level>_<steps>.pt (stored, polished, gated); refuses to overwrite. --out: another folder for polish/ (its
+files are also read from there). --stored (default ~/data/experiments/hmr): where the stored fits and rows are read
+(select/, anneal_ehf/, valid3dpw/).
 """
 import argparse
 import sys
@@ -93,9 +95,10 @@ from hp.hmr.posterior import UNIT  # noqa: E402
 from hp.hmr.priors import joints_of  # noqa: E402
 from hp.models.io import load_model  # noqa: E402
 
-HMR = Path("~/data/experiments/hmr").expanduser()
-ORACLE = HMR / "select" / "oracle_3dpw.pt"  # kx123 at t050, 330 images, seeds 0-2, 8 particles
-EHF_RUN = HMR / "anneal_ehf" / "kx123_330_14_s{}.pt"
+HMR = Path("~/data/experiments/hmr").expanduser()  # --out: polish/ is written here (and read again)
+STORED = HMR  # --stored: the stored fits and rows read
+ORACLE = "select/oracle_3dpw.pt"  # under STORED; kx123 at t050, 330 images, seeds 0-2, 8 particles
+EHF_RUN = "anneal_ehf/kx123_330_14_s{}.pt"  # under STORED
 CHECKPOINTS = (0, 1, 2, 4, 8, 16)  # Gauss-Newton iterations
 MAX_TURN = 0.1  # rad, the largest turn of a joint, the root or a toe in one iteration
 CUTS = (1.0, 0.5, 0.25, 0.125)  # the cuts of a step that its line search tries (none if all are worse)
@@ -308,7 +311,7 @@ def load(args, body) -> tuple:
             runs.append({key: r["fits"][key][:, images].float() for key in FIT})
             scores.append(r["fits"]["score"][:, images].double().numpy())
         else:
-            stored = torch.load(ORACLE, map_location="cpu", weights_only=True)
+            stored = torch.load(STORED / ORACLE, map_location="cpu", weights_only=True)
             assert stored["images"] == list(range(len(full.names)))
             runs.append({key: stored[key][0][:, images].float() for key in FIT})  # seed 0, [K, N, ...]
             scores.append(stored["score"][0][:, images].double().numpy())
@@ -319,7 +322,7 @@ def load(args, body) -> tuple:
             gt = body.body_joints(verts).double()
         rotation, bend = EHF_ROTATION, BEND_POSE
         for seed in (0, 1, 2):
-            pattern = str(Path(args.fits).expanduser()) if args.fits else str(EHF_RUN)
+            pattern = str(Path(args.fits).expanduser()) if args.fits else str(STORED / EHF_RUN)
             r = torch.load(pattern.format(seed), map_location="cpu", weights_only=True)
             assert r["names"] == data.names
             sigma_y = r["settings"]["sigma_y"]
@@ -433,7 +436,7 @@ def parts(args):
     data = load_valid(VALID)
     n = len(data.names)
     gt = data.joints[:, :22]
-    stored = torch.load(ORACLE, map_location="cpu", weights_only=True)
+    stored = torch.load(STORED / ORACLE, map_location="cpu", weights_only=True)
     fits = {key: stored[key][0].float() for key in FIT}  # [K, N, ...]
     flat = {key: v.reshape(K * n, *v.shape[2:]) for key, v in fits.items()}
     cam = camera(body, data, None)
@@ -622,7 +625,7 @@ def baselines(args):
     print(f"3DPW validation, the other {len(images)} images, PA-MPJPE mm; ours: seed 0, 8 particles")
     for label, names in (("fact_RDW D-Flow", ["v3_rsgm_rdw_s10_dflow", "v3_rsgm_rdw_s10_dflow_s12"]),
                          ("PoseD-Flow", ["v3_posedflow", "v3_posedflow_s12"])):
-        row = load_row(HMR / "valid3dpw", names)
+        row = load_row(STORED / "valid3dpw", names)
         fits = {key: torch.as_tensor(row.fits[key])[:, images].float() for key in FIT}
         one = np.mean([score(body, {key: v[i] for key, v in fits.items()}, data)["pa_mpjpe"].double().numpy()
                        for i in range(len(fits["root"]))], 0)
@@ -637,7 +640,7 @@ def baselines_ehf(args):
     """EHF: the stored, polished and gated fits of a gate's file against the stored rows of anneal_ehf.py (PoseD-Flow,
     fact_RDW D-Flow and SDS: one fit against one start, the Karcher mean of 8 against that of their 3 starts) and
     against the other anneal rows polished here (their stored and gated fits), paired over the images."""
-    from anneal_ehf import REFERENCES, STORED
+    from anneal_ehf import REFERENCES
     from hp.hmr.results import load_row
     body = SMPLX(device="cpu")
     data = load_ehf(KEYPOINTS, IMAGES)
@@ -687,7 +690,12 @@ def main():
     parser.add_argument("--fits", help="stored fits from anneal_ehf.py run: valid, a file of the 330 (default ORACLE); "
                         "ehf, a pattern with {} for the seed (default EHF_RUN)")
     parser.add_argument("--rescore", action="store_true", help="gate: the stored S recomputed with kx123")
+    parser.add_argument("--out", default="~/data/experiments/hmr", help="the folder of polish/ (written)")
+    parser.add_argument("--stored", default="~/data/experiments/hmr",
+                        help="the folder of the stored fits and rows read (select/, anneal_ehf/, valid3dpw/)")
     args = parser.parse_args()
+    global HMR, STORED
+    HMR, STORED = Path(args.out).expanduser(), Path(args.stored).expanduser()
     if args.what == "parts":
         return parts(args)
     if args.baselines:

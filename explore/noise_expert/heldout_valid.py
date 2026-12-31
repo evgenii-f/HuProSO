@@ -13,8 +13,9 @@ Written as PoseDFlow_valid.pt [1000, 22, 4] ([x, y, z, w], root the identity) in
 that evaluate.py reads it with --rotations ~/data/AMASS_rotations_heldout --split valid; labels.json has the dataset
 of every pose in file order (valid_poses permutes them with seed 0; heldout_labels() undoes that).
 
-    python explore/noise_expert/heldout_valid.py
+    python explore/noise_expert/heldout_valid.py [--out <folder>]
 """
+import argparse
 import json
 from pathlib import Path
 
@@ -74,4 +75,7 @@ def main():
 
 
 if __name__ == "__main__":
+    a = argparse.ArgumentParser()
+    a.add_argument("--out", default=str(OUT), help="the folder of the rotation file and labels.json (written)")
+    OUT = Path(a.parse_args().out).expanduser()
     main()

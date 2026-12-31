@@ -135,10 +135,13 @@ def report(result):
 
 
 def main():
+    global OUT
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--report-only", action="store_true", help="print the tables of the saved result")
+    parser.add_argument("--out", default=str(OUT), help="the result file (written, or read with --report-only)")
     args = parser.parse_args()
+    OUT = Path(args.out).expanduser()
     result = torch.load(OUT, weights_only=False) if args.report_only else compute(args.device)
     report(result)
 

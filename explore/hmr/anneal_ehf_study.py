@@ -23,7 +23,8 @@ resolve gains of 1-3 mm on EHF, so the settings are chosen on EHF itself, by 2-f
     (the same with 1)
     PYTHONPATH=src python explore/hmr/anneal_ehf_study.py --summary
 Writes ~/data/experiments/hmr/optuna/anneal_ehf_half{0,1}.db and anneal_ehf_half{0,1}_read.json (refuses to
-overwrite a read).
+overwrite a read), or the same under --out. --stored (default ~/data/experiments/hmr): where the earlier results are
+read (the database of anneal_kx123_330 in optuna/, the EHF runs of anneal_ehf.py in anneal_ehf/, the stored rows).
 """
 import argparse
 import json
@@ -50,7 +51,7 @@ from hp.models.io import load_model  # noqa: E402
 START = (14, 15, 12)  # trials of anneal_kx123_330, enqueued first
 ROWS = 800
 KEYS = ("root", "body_pose", "betas", "transl", "focal", "center")
-FOLDER = HMR / "anneal_ehf"  # the single EHF runs of anneal_ehf.py
+FOLDER = HMR / "anneal_ehf"  # the single EHF runs of anneal_ehf.py (under --stored)
 
 
 def study_name(half: int) -> str:
@@ -102,11 +103,11 @@ def run_study(args, model, body, data, images):
 
     name = study_name(args.half)
     sampler = optuna.samplers.TPESampler(seed=args.half, multivariate=True, n_startup_trials=8, constant_liar=True)
-    study = optuna.create_study(study_name=name, storage=storage(name), direction="minimize", sampler=sampler,
+    study = optuna.create_study(study_name=name, storage=storage(name, HMR), direction="minimize", sampler=sampler,
                                 load_if_exists=True)
     if not study.trials:
         for number in START:
-            study.enqueue_trial(load(ALL).trials[number].params)
+            study.enqueue_trial(load(ALL, STORED).trials[number].params)
 
     def objective(trial):
         params = suggest(trial)
@@ -128,7 +129,7 @@ def read(args, model, body, data, images):
     out = HMR / "optuna" / f"{study_name(args.read)}_read.json"
     if out.exists():
         raise SystemExit(f"exists: {out}")
-    best = load(study_name(args.read)).best_trial
+    best = load(study_name(args.read), HMR).best_trial
     print(f"best of half {args.read}: #{best.number}, Karcher {best.value:.2f} on its half; {best.params}", flush=True)
     r = evaluate(model, body, data, images, settings_of(best.params), args.device, args.seeds)
     print(f"on the other half: Karcher {r['karcher'].mean():.2f}, one fit {r['one'].mean():.2f} mm, "
@@ -153,7 +154,7 @@ def summary():
     parts = halves(data)
     crossed = {key: np.full(len(data.names), np.nan) for key in ("one", "karcher")}
     for half in (0, 1):
-        study = load(study_name(half))
+        study = load(study_name(half), HMR)
         done = sorted((t for t in study.trials if t.state == TrialState.COMPLETE), key=lambda t: t.value)
         print(f"\nhalf {half} (images {'01-50' if half == 0 else '51-100'}): {len(done)} trials; EHF, seeds 0-2, mm, "
               "on the half it was chosen on")
@@ -191,6 +192,7 @@ def summary():
 
 
 def main():
+    global HMR, STORED, FOLDER
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--half", type=int, choices=(0, 1), help="run the study of this half")
     parser.add_argument("--read", type=int, choices=(0, 1), help="the best of this half's study on the other half")
@@ -199,7 +201,11 @@ def main():
     parser.add_argument("--summary", action="store_true")
     parser.add_argument("--limit", type=int, help="first n images of the half (smoke tests only)")
     parser.add_argument("--device", default="cpu")
+    parser.add_argument("--out", default="~/data/experiments/hmr", help="the folder written (optuna/)")
+    parser.add_argument("--stored", default="~/data/experiments/hmr", help="the folder of the earlier results read")
     args = parser.parse_args()
+    HMR, STORED = Path(args.out).expanduser(), Path(args.stored).expanduser()
+    FOLDER = STORED / "anneal_ehf"
     if args.summary:
         return summary()
     if (args.half is None) == (args.read is None):

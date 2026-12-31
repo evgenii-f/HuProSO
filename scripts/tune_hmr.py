@@ -98,6 +98,7 @@ def summary(name: str):
 
 
 def main():
+    global OPTUNA
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--study", required=True)
     parser.add_argument("--model", help="RSGM run folder")
@@ -112,7 +113,9 @@ def main():
     parser.add_argument("--seed-from", help="an earlier study whose complete trials are copied in first")
     parser.add_argument("--procedure", choices=["sds", "dflow"], default="sds")
     parser.add_argument("--limit", type=int, help="first n images (smoke tests only)")
+    parser.add_argument("--study-dir", default=OPTUNA, help="the folder of the Optuna databases")
     args = parser.parse_args()
+    OPTUNA = args.study_dir
     if args.summary:
         return summary(args.study)
 

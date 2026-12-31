@@ -71,6 +71,8 @@ def main() -> None:
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--threads", type=int, default=None)
     parser.add_argument("--save-reference", action="store_true")
+    parser.add_argument("--reference", default=str(REFERENCE_FILE),
+                        help="the reference file (written with --save-reference, else read)")
     parser.add_argument("--label", default="", help="a name for this code version in the table")
     parser.add_argument("--all-bins", action="store_true", help="every bin in one product also on the CPU")
     parser.add_argument("--compile", action="store_true", help="Embedded.compile(): the scores without a graph")
@@ -120,11 +122,13 @@ def main() -> None:
             out[name, case] = value.detach().float().cpu()
             rows.append((name, case, ms))
     if args.save_reference:
-        torch.save({f"{n}|{c}": v for (n, c), v in out.items()}, REFERENCE_FILE)
-        print("saved", REFERENCE_FILE)
+        reference = Path(args.reference).expanduser()
+        reference.parent.mkdir(parents=True, exist_ok=True)
+        torch.save({f"{n}|{c}": v for (n, c), v in out.items()}, reference)
+        print("saved", reference)
         saved = None
     else:
-        saved = torch.load(REFERENCE_FILE, weights_only=True)
+        saved = torch.load(Path(args.reference).expanduser(), weights_only=True)
     print(f"{args.label or 'this code'}: {args.poses} poses, {args.device}, threads {torch.get_num_threads()}")
     print("| model | case | ms | error to the reference |\n|---|---|---|---|")
     worst = 0.0

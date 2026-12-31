@@ -1,6 +1,9 @@
 """SDS with the settings of validation trial 5 (fixed before the test) on the 5000 test poses of PoseD-Flow, K=10,
-for the RSGMs with the likelihood weighting; cached as the rows of evaluate_completion.py."""
-import sys, time
+for the RSGMs with the likelihood weighting; cached as the rows of evaluate_completion.py (--cache: another cache).
+
+    PYTHONPATH=src python explore/evaluation/completion_diagnostics/sds_test.py [--cache <folder>]
+"""
+import argparse, sys, time
 from pathlib import Path
 sys.path.insert(0, "scripts")
 from evaluate_completion import CACHE, ROTATIONS
@@ -18,6 +21,9 @@ MODELS = {
     "RSGM 1536x6 lik: their c10, SDS (validation trial 5)": E + "rsgm_posedflow_search_lik_s10/run_0001",
     "RSGM 1536x6 lik: their full, SDS (validation trial 5)": E + "full/rsgm_posedflow_search_lik_s10/run_0001",
 }
+parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+parser.add_argument("--cache", default=CACHE, help="the completion cache (written and read)")
+CACHE = parser.parse_args().cache
 gt, body = test_poses(ROTATIONS), Body()
 for label, path in MODELS.items():
     spec = dict(run=path, method="dposer", prior=SDS)

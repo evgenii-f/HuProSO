@@ -139,10 +139,13 @@ def report():
 
 
 def main():
+    global OUT
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--device", default="mps")
     parser.add_argument("--report-only", action="store_true")
+    parser.add_argument("--out", default=str(OUT), help="the folder of the results (written and read)")
     args = parser.parse_args()
+    OUT = Path(args.out).expanduser()
     if not args.report_only:
         compute(args.device)
     report()

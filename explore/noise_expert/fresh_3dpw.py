@@ -20,6 +20,8 @@ as --split test by evaluate.py), cache ~/data/experiments/completion/cache_3dpw_
 continuum of experts against s10 and kx123, "A continuum of experts" in the plan). It reports and chooses nothing.
 
     PYTHONPATH=src python explore/noise_expert/fresh_3dpw.py --split validation [--check | --summary]
+
+--out <folder> writes (and reads) the rotation file and labels.json there instead.
 """
 import argparse
 import json
@@ -188,9 +190,13 @@ if __name__ == "__main__":
     a.add_argument("--summary", action="store_true")
     a.add_argument("--detail", action="store_true")
     a.add_argument("--split", choices=["test", "validation"], default="test")
+    a.add_argument("--out", default=None, help="the folder of the rotation file (default ~/data/AMASS_rotations_3dpw, "
+                   "with --split validation ~/data/AMASS_rotations_3dpw_valid)")
     args = a.parse_args()
     if args.split == "validation":
         if args.detail:
             a.error("--detail is for the test split")
         use_validation()
+    if args.out:
+        OUT = Path(args.out).expanduser()
     check() if args.check else summary() if args.summary else detail() if args.detail else build()

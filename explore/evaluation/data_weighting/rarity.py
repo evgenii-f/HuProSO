@@ -85,10 +85,13 @@ def beta_for(r: torch.Tensor, target: float) -> float:
 
 
 def main():
+    global OUT
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--reuse", action="store_true", help="the weights from the saved rarity.pt")
+    parser.add_argument("--out", default=str(OUT), help="the folder of rarity.pt and the weights (written)")
     args = parser.parse_args()
+    OUT = Path(args.out).expanduser()
     OUT.mkdir(parents=True, exist_ok=True)
     if args.reuse:
         r = torch.load(OUT / "rarity.pt", weights_only=True)

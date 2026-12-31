@@ -407,11 +407,14 @@ def denoising(_):
 
 
 def main():
+    global OUT
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("what", choices=["difficulty", "train-sample", "train-report", "signals", "dopt", "study", "test",
                                          "denoising"])
     parser.add_argument("--device", default="mps")
+    parser.add_argument("--out", default=str(OUT), help="the folder of train_sample.npz (written and read)")
     args = parser.parse_args()
+    OUT = Path(args.out).expanduser()
     {"difficulty": difficulty, "train-sample": train_sample, "train-report": train_report, "signals": signals,
      "dopt": dopt, "study": study, "test": test, "denoising": denoising}[args.what](args)
 

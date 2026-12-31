@@ -29,11 +29,13 @@ def main():
     p.add_argument("--poses", type=int, default=3000)
     p.add_argument("--device", default="mps")
     p.add_argument("--batch", type=int, default=250)
+    p.add_argument("--out", default="~/data/experiments/noise_expert",
+                   help="the folder of loglik_<split>_<poses>.pt (written and read again)")
     args = p.parse_args()
     poses = torch.as_tensor(load_reference(args.split, P.ROTATIONS, "posedflow")).float()
     idx = np.random.default_rng(0).choice(len(poses), min(args.poses, len(poses)), replace=False)
     poses = poses[idx]
-    out = Path(f"~/data/experiments/noise_expert/loglik_{args.split}_{len(poses)}.pt").expanduser()
+    out = Path(args.out).expanduser() / f"loglik_{args.split}_{len(poses)}.pt"
     values = torch.load(out, weights_only=True) if out.exists() else {}
     for name, path in MODELS.items():
         if name in values or not path.exists():
