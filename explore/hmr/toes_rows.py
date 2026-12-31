@@ -9,7 +9,10 @@ feet). Only a row that passes is run on EHF, once. `check` exits with 1 when the
 there; `compare` only prints.
 
     python explore/hmr/toes_rows.py check v3_sds_kx123_ctl v3_sds_kx123_toes --folder ~/data/experiments/hmr/valid3dpw
+    python explore/hmr/toes_rows.py check v3_sds_kx123_ctl v3_sds_kx123_toes --folder ~/hmr_toes/valid3dpw --free-folder ~/data/experiments/hmr/valid3dpw
     python explore/hmr/toes_rows.py compare rsgm_kx123 rsgm_kx123_toes
+
+--folder holds both rows; --free-folder, if given, holds the row with free toes instead.
 """
 import argparse
 import sys
@@ -38,8 +41,9 @@ def main():
     parser.add_argument("free", help="result name of the row with free toes")
     parser.add_argument("toes", help="result name of the same row with --toes-at-rest")
     parser.add_argument("--folder", default="~/data/experiments/hmr")
+    parser.add_argument("--free-folder", help="the folder of the row with free toes (default: --folder)")
     args = parser.parse_args()
-    free, toes = load_row(args.folder, [args.free]), load_row(args.folder, [args.toes])
+    free, toes = load_row(args.free_folder or args.folder, [args.free]), load_row(args.folder, [args.toes])
     if free.images != toes.images or free.seeds != toes.seeds:
         raise ValueError(f"{args.free} and {args.toes} differ in images or seeds")
     print(f"{args.toes} - {args.free}: {len(free.images)} images, seeds {free.seeds}; one start, mean over seeds, mm")

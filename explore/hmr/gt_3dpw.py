@@ -3,12 +3,14 @@ joint rotations (explore/drift/hmr.py): per image the local rotations of the 21 
 to 21, the order of SMPL-X's body_pose), the root orientation in the camera frame, and the SMPL shape and gender. The
 images are found by their names, <sequence>_p<person>_f<frame>, in the sequence files.
 
-    PYTHONPATH=src python explore/hmr/gt_3dpw.py
+    PYTHONPATH=src python explore/hmr/gt_3dpw.py [--out <file>]
 
-Writes ~/data/hmr_valid/3dpw_valid_330_gt.pt (refuses to overwrite) and checks the rotations: SMPL-X joints of the
-ground-truth pose (zero shape) against the ground-truth SMPL joints, PA-MPJPE per image. The two skeletons and shapes
-differ, so this is small but not zero; a wrong rotation would show as an error of the size of a fit's.
+Writes ~/data/hmr_valid/3dpw_valid_330_gt.pt, or the file --out (refuses to overwrite), and checks the rotations:
+SMPL-X joints of the ground-truth pose (zero shape) against the ground-truth SMPL joints, PA-MPJPE per image. The two
+skeletons and shapes differ, so this is small but not zero; a wrong rotation would show as an error of the size of a
+fit's.
 """
+import argparse
 import re
 import sys
 from pathlib import Path
@@ -30,7 +32,9 @@ OUT = "~/data/hmr_valid/3dpw_valid_330_gt.pt"
 
 
 def main():
-    out = Path(OUT).expanduser()
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--out", default=OUT, help="the file written")
+    out = Path(parser.parse_args().out).expanduser()
     if out.exists():
         raise SystemExit(f"exists: {out}")
     valid = torch.load(Path(VALID).expanduser(), map_location="cpu", weights_only=True)
