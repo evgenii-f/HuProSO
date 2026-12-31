@@ -114,6 +114,49 @@ def test_fit_reduces_the_reprojection_of_synthetic_keypoints():
     assert (fitted["reprojection"] < 0.2 * before).all()
 
 
+def test_fit_toes_at_rest_stay_at_rest():
+    """SDS and D-Flow with a 19-joint prior on a toy body (keypoint j follows joint j): free, the toes follow
+    keypoints made with turned toes; with toes_at_rest they stay at the identity; other priors refuse the option."""
+    from hp.hmr.body import IGNORED
+    from hp.hmr.fit import DFlowFitter, DFlowSettings, Fitter, FitSettings
+    from hp.hmr.priors import NoPrior
+    from hp.models.dflow import ScorePrior
+    from hp.models.posedflow import KEEP, TOES
+    from hp.models.rsgm import RSGM
+
+    torch.manual_seed(0)
+    n, base = 2, 0.3 * torch.randn(25, 3)
+
+    def body(root, pose, betas, transl):
+        joints = base + 0.5 * torch.nn.functional.pad(pose.reshape(len(pose), 21, 3), (0, 0, 0, 4))
+        return None, None, joints @ roma.rotvec_to_rotmat(root).transpose(-1, -2) + transl[:, None]
+
+    tau = torch.tensor([[0.0, 0.0, 5.0]]).expand(n, 3)
+    focal, center = torch.full((n,), 1000.0), torch.full((n, 2), 500.0)
+    turned = torch.zeros(n, 21, 3)
+    turned[:, list(TOES), 0] = 0.5
+    _, _, joints = body(torch.zeros(n, 3), turned.reshape(n, 63), None, tau)
+    keypoints = torch.cat([project(joints, focal, center), torch.ones(n, 25, 1)], -1)
+    seen = [i for i, j in enumerate(TOES) if j not in IGNORED]  # toes whose keypoint (here keypoint j) counts
+
+    def toes(fitter):
+        out = fitter.fit(keypoints, torch.zeros(n, 3), torch.zeros(n, 63), torch.zeros(n, 10), tau, focal, center)
+        return out["body_pose"].reshape(n, 21, 3)[:, list(TOES)].norm(dim=-1)
+
+    sds = SimpleNamespace(joints=list(KEEP), energy=lambda pose, step, total: pose.new_zeros(len(pose)))
+    options = dict(camera_iters=2, body_iters=10, flip="none")
+    assert toes(Fitter(body, sds, FitSettings(**options)))[:, seen].min() > 0.05
+    assert toes(Fitter(body, sds, FitSettings(**options, toes_at_rest=True))).abs().max() == 0
+    flow = ScorePrior(RSGM(19, hidden=(32, 32)).eval(), ode_steps=2, guess_weight=0.75)
+    for at_rest in (False, True):
+        fitter = DFlowFitter(body, flow, FitSettings(lr=0.1, **options, toes_at_rest=at_rest), DFlowSettings(iters=10))
+        moved = toes(fitter)
+        assert moved.abs().max() == 0 if at_rest else moved[:, seen].min() > 0.05
+    for prior in (NoPrior(), SimpleNamespace(joints=21)):
+        with pytest.raises(ValueError):
+            Fitter(body, prior, FitSettings(toes_at_rest=True))
+
+
 def test_best_of_keeps_lowest_reprojection():
     import numpy as np
     import torch

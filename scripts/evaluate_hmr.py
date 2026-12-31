@@ -99,6 +99,8 @@ def main():
     parser.add_argument("--lr", type=float, help="Adam lr (default: 0.01 for SDS, 0.1 for D-Flow)")
     parser.add_argument("--camera-lr", type=float, help="Adam lr of the camera stage (default: --lr)")
     parser.add_argument("--ode-steps", type=int, default=100, help="posedflow: Euler steps of the flow")
+    parser.add_argument("--toes-at-rest", action="store_true",
+                        help="a 19-joint prior (SDS, D-Flow): the toes stay at the identity, as the anneal's option")
     parser.add_argument("--running-weight", type=float, default=50.0, help="D-Flow: weight of the running cost")
     parser.add_argument("--guess-weight", type=float, default=0.75, help="rsgm-dflow: start mix w (PoseD-Flow 0.75)")
     parser.add_argument("--ode-sampler", choices=["euler", "heun"], default="euler", help="rsgm-dflow / -posterior")
@@ -125,7 +127,7 @@ def main():
     posterior = PosteriorSettings(sigma_y=args.sigma_y) if args.sigma_y is not None else None
     settings = FitSettings(lr=args.lr or (0.1 if dflow else 1e-2), camera_lr=args.camera_lr,
                            camera_iters=args.camera_iters,
-                           body_iters=args.body_iters or 100, flip=flip)
+                           body_iters=args.body_iters or 100, flip=flip, toes_at_rest=args.toes_at_rest)
     dflow_settings = DFlowSettings(iters=args.body_iters or 400, running_weight=args.running_weight) if dflow else None
     start = initial(ehf, body, args.protocol, MEAN_PARAMS, None if ehf.boxes is not None else BEND_POSE)
     keypoints = ehf.keypoints.to(args.device)

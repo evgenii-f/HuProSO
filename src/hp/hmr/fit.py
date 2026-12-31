@@ -15,6 +15,11 @@ the root orientation turned by 180 degrees about y, and the run with the smaller
 "batch" is theirs: one distance over the whole batch (torch.dist), so on a batch of many images it practically never
 fires; "image" decides per image; "none" never flips. Their second run also starts from the state the first left
 behind (in-place tensors); here both runs start from the state after stage 1.
+
+Toes: a prior of our 19 joints leaves out the toes (SMPL joints 10, 11), so by default the keypoints alone move them.
+toes_at_rest (off by default; SDS and D-Flow) holds them at the identity through the body stage, as the anneal's
+option of the same name: in the training poses 91.9% of the toes sit exactly at rest. A prior of 21 joints has the
+toes, and the option refuses it.
 """
 from dataclasses import dataclass
 from typing import Optional
@@ -25,7 +30,7 @@ import torch
 from hp.hmr.body import IGNORED, L_SHOULDER, R_SHOULDER, SMPLX, TORSO
 from hp.hmr.camera import project
 from hp.models.dflow import SO3Adam
-from hp.models.posedflow import KEEP, projx
+from hp.models.posedflow import KEEP, TOES, projx
 from hp.models.rsgm import exp_frame
 
 ANGLE_COORDS = [52, 55, 9, 12]  # body-pose coordinates of their angle prior: elbows about y, knees about x
@@ -45,6 +50,7 @@ class FitSettings:
     depth_weight: float = 100.0
     side_view: float = 25.0  # px
     flip: str = "batch"  # batch (theirs) | image | none
+    toes_at_rest: bool = False  # the toes, which a 19-joint prior does not have, stay at the identity
 
 
 def gmof(x: torch.Tensor, sigma: float) -> torch.Tensor:
@@ -67,6 +73,12 @@ def flip_root(root: torch.Tensor) -> torch.Tensor:
 class Fitter:
     def __init__(self, body: SMPLX, prior, settings: FitSettings = FitSettings()):
         self.body, self.prior, self.settings = body, prior, settings
+        if settings.toes_at_rest:
+            joints = getattr(prior, "joints", None)  # a count (the D-Flow priors) or a list (RSGMPrior)
+            if joints is None and hasattr(prior, "coords"):  # DPoserPrior
+                joints = sorted({c // 3 for c in prior.coords})
+            if joints is None or (joints if isinstance(joints, int) else len(joints)) != len(KEEP):
+                raise ValueError(f"toes_at_rest is for a pose prior of our {len(KEEP)} joints (without the toes).")
 
     def reprojection(self, openpose, transl, keypoints, conf, focal, center):
         """[B] sum_j c_j^2 sum_xy gmof(proj - k)."""
@@ -117,7 +129,10 @@ class Fitter:
     def _body_stage(self, k2d, conf, root, body_pose, betas, transl, focal, center) -> dict:
         s = self.settings
         root = root.detach().clone().requires_grad_(True)
-        body_pose = body_pose.detach().clone().requires_grad_(True)
+        body_pose = body_pose.detach().clone()
+        toes = [3 * j + c for j in TOES for c in range(3)] if s.toes_at_rest else []
+        body_pose[:, toes] = 0.0  # with toes_at_rest; their gradient is zeroed below, so Adam never moves them
+        body_pose.requires_grad_(True)
         betas = betas.detach().clone().requires_grad_(True)
         optimizer = torch.optim.Adam([body_pose, betas, root], lr=s.lr, betas=(0.9, 0.999))
         stages = len(s.pose_weights)
@@ -132,6 +147,8 @@ class Fitter:
                         + shape_w ** 2 * betas.pow(2).sum(-1)).mean()
                 optimizer.zero_grad()
                 loss.backward()
+                if toes:
+                    body_pose.grad[:, toes] = 0.0
                 optimizer.step()
         with torch.no_grad():
             _, _, joints = self.body(root, body_pose, betas, torch.zeros_like(transl))
@@ -162,7 +179,8 @@ class DFlowFitter(Fitter):
     torch.manual_seed(seed) (theirs: the index of the batch of 16).
 
     A prior of our 19 joints (ScorePrior of RSGM) leaves out the toes (SMPL joints 10, 11): they are free axis-angle
-    parameters with the root and the shape (Adam, lr), fitted by the keypoints alone, as in the SDS rows."""
+    parameters with the root and the shape (Adam, lr), fitted by the keypoints alone, as in the SDS rows; with
+    toes_at_rest they stay at the identity."""
 
     def __init__(self, body: SMPLX, prior, settings: FitSettings = FitSettings(lr=0.1),
                  dflow: DFlowSettings = DFlowSettings(), seed: int = 0):
@@ -177,14 +195,15 @@ class DFlowFitter(Fitter):
         own = list(range(21)) if prior.joints == 21 else list(KEEP)  # the joints of the prior
         rest = [j for j in range(21) if j not in own]  # the toes for a 19-joint prior
         start = body_pose.detach().reshape(-1, 21, 3)
-        free = start[:, rest].clone().requires_grad_(True)
+        free = torch.zeros_like(start[:, rest]) if s.toes_at_rest else start[:, rest].clone().requires_grad_(True)
         y0 = roma.rotvec_to_rotmat(start[:, own]).to(dtype)
         torch.manual_seed(self.seed)
         noise = prior.noise(len(y0))
         w = prior.guess_weight
         x = projx(w ** 0.5 * prior.guess(y0) + (1 - w) ** 0.5 * noise)
         pose_optimizer = SO3Adam(x, s.lr)
-        optimizer = torch.optim.Adam([betas, root] + ([free] if rest else []), lr=s.lr, betas=(0.9, 0.999))
+        optimizer = torch.optim.Adam([betas, root] + ([free] if rest and not s.toes_at_rest else []), lr=s.lr,
+                                     betas=(0.9, 0.999))
         zero = torch.zeros_like(transl)
         with torch.enable_grad():
             for _ in range(d.iters):
