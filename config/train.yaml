@@ -10,6 +10,7 @@ data:
   rotations: null                # folder with the <Dataset>.pt files; null: amass_rotations of config/paths.yaml
   split: null                    # original | subset | posedflow; null: amass_split of config/paths.yaml
   load_dtype: null               # null: as in the files (float64); float32: less memory at loading (full AMASS: ~26 GB peak)
+  joints: 19                     # 19: our joints, without the toes | 21: all body joints (hp.data.amass_cfg.joint_set)
 train:                           # the fields of hp.training.TrainConfig
   max_iterations: 20000
   batch_size: 2000

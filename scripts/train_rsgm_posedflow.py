@@ -17,6 +17,11 @@ rsgm_amass_<folder>[_<config>]_s<seed> on ours (<folder>: c10 for AMASS_rotation
 - a run that stopped early (time limit, SIGTERM) is resumed from its newest checkpoint.
 Further key=value arguments go to scripts/train_model.py and win over the settings here.
 
+data.joints=21 trains on all 21 body joints, with the toes, instead of our 19 (hp.data.amass_cfg.joint_set); the run
+is then named <name of the 19-joint run with _j21 before the seed>, e.g. rsgm_posedflow_fact_RDW_j21_s10. A fine-tuned
+config (kx_e*, expert_ft, ...) needs train.init_weights=<a 21-joint base> then; the configs with fitted statistics
+(inputs local+z, local+ace, the per-joint and per-axis noise) are for 19 joints only.
+
 Progress: a header per run ([k/n], the network, the epochs), the trainer's progress bar with the elapsed and remaining
 time of the run, its time when it ends, and a summary of all runs at the end.
 
@@ -370,8 +375,8 @@ STD_FLOOR = 0.1  # the smallest std of a descriptor (ace_statistics): |z| <= 20 
 # ----------------------------------------------------------------------------------------
 
 
-def run_name(data: str, rotations: str, config: str, seed: int) -> str:
-    suffix = "" if config == "search" else "_" + config
+def run_name(data: str, rotations: str, config: str, seed: int, joints: int = 19) -> str:
+    suffix = ("" if config == "search" else "_" + config) + ("" if joints == 19 else f"_j{joints}")
     if data == "posedflow":
         return f"rsgm_posedflow{suffix}_s{seed}"
     folder = Path(rotations).expanduser().name.replace("AMASS_rotations", "").strip("_") or "full"
@@ -468,7 +473,7 @@ def quick_check(run: Path, device: str, rotations: str, split: str, n: int, seed
     torch.manual_seed(seed)
     samples = model.sample(1000).cpu().double()
     orthogonality = (samples.transpose(-1, -2) @ samples - torch.eye(3, dtype=torch.float64)).abs().max()
-    valid = load_reference("valid", rotations, split)
+    valid = load_reference("valid", rotations, split, joints=model.num_joints)
     poses = valid[torch.randperm(len(valid), generator=torch.Generator().manual_seed(seed))[:n]]
     if not model.has_log_prob:  # per-axis noise (joint_cov): no exact likelihood
         print(f"  check: max |R^T R - I| = {orthogonality:.1e} (no likelihood: the model has none)", flush=True)
@@ -496,6 +501,7 @@ def main() -> int:
     bad = [o for o in overrides if "=" not in o or o.startswith("-")]
     if bad:
         parser.error(f"unknown arguments {bad}; settings of train_model.py are given as key=value")
+    joints = next((int(o.split("=", 1)[1]) for o in reversed(overrides) if o.startswith("data.joints=")), 19)
     rotations = args.rotations or DATASETS[args.data]["rotations"]
     split = DATASETS[args.data]["split"]
     frames = train_frames(rotations, split)
@@ -504,10 +510,12 @@ def main() -> int:
 
     status, summary, started = 0, [], time.perf_counter()
     for k, (config, seed) in enumerate(jobs, 1):
-        name = run_name(args.data, rotations, config, seed)
+        name = run_name(args.data, rotations, config, seed, joints)
         argv = ["model=rsgm", f"run_root={args.run_root}", f"run_name={name}", f"seed={seed}",
                 f"data.rotations={rotations}", f"data.split={split}", "data.load_dtype=float32",
                 f"train.device={args.device}", *COMMON, *CONFIGS[config], *overrides]
+        if joints != 19 and (config in ANISO or {"model.args.inputs=local+z", "model.args.inputs=local+ace"} & set(argv)):
+            parser.error(f"config {config} needs statistics of the training poses, which are fitted for 19 joints only")
         if "model.args.inputs=local+z" in argv:
             stats = fitted_z_statistics(rotations, split, args.run_root, frames)
             argv += [f"model.args.z_mean={json.dumps(stats['z_mean'])}", f"model.args.z_std={json.dumps(stats['z_std'])}"]

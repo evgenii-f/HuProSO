@@ -13,6 +13,8 @@ the same cache), so a row computed there is found here and the other way round. 
 Their FID, FID own, APD and dNN of the test do not look at the test poses at all (their statistics and the training
 poses do not depend on the split), so a model chosen by them would be chosen on the numbers of the test. That is why
 the validation has FID_val and does not compute their FID.
+
+A model of the 21 body joints (with the toes) is measured on our 19, as every row is: SharedJoints.
 """
 import json
 from dataclasses import asdict
@@ -22,6 +24,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 import numpy as np
 
 from hp.evaluation import pareto as P
+from hp.evaluation.completion import KEEP
 from hp.evaluation.data import load_reference
 from hp.evaluation.evaluate import EvalConfig, evaluate, log_likelihood
 from hp.evaluation.posedflow_protocol import SmplSkeleton
@@ -51,6 +54,37 @@ def zoo_spec(spec: dict) -> dict:
     settings next to the run); a spec of MODELS is returned as it is."""
     out = {key: value for key, value in spec.items() if key not in ("settings", "method")}
     return {**out, **spec.get("settings", {})}
+
+
+class SharedJoints:
+    """A model of the 21 body joints seen on our 19 (KEEP): its samples without the toes. That is the exact marginal
+    of what it generates, so its row is measured as the rows of the 19-joint models are. It has no likelihood here:
+    the density of the 19 joints needs the toes integrated out, and the density on 21 joints is of another space
+    (and has no bound where the toes are at rest, as in 92% of the training poses)."""
+    num_joints = len(KEEP)
+    has_log_prob = False
+
+    def __init__(self, model):
+        self.model = model
+
+    def sample(self, n: int, cond=None):
+        return self.model.sample(n, cond)[:, KEEP]
+
+    def eval(self):
+        self.model.eval()
+        return self
+
+    def train(self, mode: bool = True):
+        self.model.train(mode)
+        return self
+
+    def __getattr__(self, name):  # the rest (name, device, build_args, num_parameters, ...) is the model's
+        return getattr(self.model, name)
+
+
+def shared_joints(model):
+    """`model` as the protocol reads it: one of 21 joints through SharedJoints, any other as it is."""
+    return SharedJoints(model) if model.num_joints == 21 else model
 
 
 class ValidProtocol(P.Protocol):
@@ -100,7 +134,7 @@ class Arena:
         return {"config": asdict(VALID_LIKELIHOOD), **data}
 
     def compute(self, stage: str, build: Callable) -> Optional[dict]:
-        model = P.chunked_log_prob(build().eval(), LL_CHUNK)
+        model = P.chunked_log_prob(shared_joints(build().eval()), LL_CHUNK)
         if stage == "likelihood":
             return log_likelihood(model, self.poses, VALID_LIKELIHOOD, progress=True)
         if stage == "harness":

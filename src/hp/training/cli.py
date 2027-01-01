@@ -15,7 +15,7 @@ import torch
 from omegaconf import OmegaConf
 
 from hp.data.amass import AMASS
-from hp.data.amass_cfg import AmassJoints4Learning
+from hp.data.amass_cfg import joint_set
 from hp.models import build_model
 from hp.training.config import load_config, load_resume_config, make_run_dir
 from hp.training.trainer import TrainConfig, Trainer, find_checkpoint, read_state
@@ -83,11 +83,12 @@ def main(argv: Optional[Sequence[str]] = None):
         cfg = load_config(argv)
     np.random.seed(cfg.seed), torch.manual_seed(cfg.seed)
 
+    joints = joint_set(cfg.data.get("joints") or 19)  # a run from before the option has no data.joints: 19
     with _env(HUPROSO_AMASS_SPLIT=cfg.data.split):
         data = {mode: AMASS(mode=mode, path_to_dataset=cfg.data.rotations, rotation_representation="matrix",
-                            selected_joints=AmassJoints4Learning, load_dtype=cfg.data.get("load_dtype"))
+                            selected_joints=joints, load_dtype=cfg.data.get("load_dtype"))
                 for mode in ("train", "valid")}
-    model = build_model(cfg.model.name, num_joints=len(AmassJoints4Learning), **OmegaConf.to_container(cfg.model.args))
+    model = build_model(cfg.model.name, num_joints=len(joints), **OmegaConf.to_container(cfg.model.args))
 
     train_cfg = TrainConfig(**{**OmegaConf.to_container(cfg.train), "device": resolve_device(None if cfg.train.device == "auto" else cfg.train.device)})
     # the saved config says what the run used, not "the default": e.g. weight_decay null becomes the optimizer's default

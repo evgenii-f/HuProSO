@@ -57,6 +57,17 @@ AmassJoints = Enum(
 AmassJoints4Learning: List[AmassJoints] = [
     aj for aj in AmassJoints if aj.value not in [0, 10, 11]
 ]
+# The 21 body joints, with the toes (the joints of DPoser and PoseD-Flow). The toes are at rest in 92% of the training
+# poses of PoseD-Flow's AMASS, in all of its validation poses and in 96% of its test poses.
+AmassJoints21: List[AmassJoints] = [aj for aj in AmassJoints if aj.value != 0]
+
+
+def joint_set(joints: int) -> List[AmassJoints]:
+    """The joints of a pose model with `joints` joints: 19 (AmassJoints4Learning, no toes) or 21 (AmassJoints21)."""
+    sets = {len(AmassJoints4Learning): AmassJoints4Learning, len(AmassJoints21): AmassJoints21}
+    if joints not in sets:
+        raise ValueError(f"A pose model has {' or '.join(str(n) for n in sets)} joints, got {joints}.")
+    return sets[joints]
 
 ORIGINAL_AMASS_SPLITS = {
     "valid": ["HumanEva", "HDM05", "SFU", "MoSh"],  # 117679 samples
