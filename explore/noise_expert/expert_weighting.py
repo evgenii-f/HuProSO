@@ -37,6 +37,8 @@ Commands (workstation1, from the root, PYTHONPATH=src):
     python explore/noise_expert/expert_weighting.py generation --device cuda:0   # about 30 min
     python explore/noise_expert/expert_weighting.py all --device cuda:0     # all five in order
     python explore/noise_expert/expert_weighting.py summary                 # tables and the rule (Mac)
+The rule was not met (2027-01-02); the user asked for the test row all the same, outside the rule, once:
+    python explore/noise_expert/expert_weighting.py test --device cuda:0    # 5000 test poses at t14, hours
 Outputs (new): noise_expert/weighting_b3.3/rsgm_posedflow_kx_e{1,2,3}_s10/run_0001, noise_expert/band/kx123_b3.3,
 noise_expert/weighting_b3.3/v4_rarity.pt, completion/cache/valid/kx123_b3.3_V4_{t14,t91r5},
 generation_b1536/valid/kx123_b3_3 (a new row beside kx123's), noise_expert/weighting_b3.3/summary.md.
@@ -146,6 +148,46 @@ def cmd_generation(args):
          "--split", "valid", "--out", str(GENERATION), "--device", args.device])
 
 
+def cmd_test(args):
+    """The test row outside the rule (the user's decision, 2027-01-02): t14, 5000 test poses, as kx123 T t14."""
+    if all((CACHE / f"{LABEL}_T_t14" / f"{o}_metrics.pt").exists() for o in OCCS):
+        print(f"{LABEL} T t14: there")
+        return
+    run([sys.executable, "-u", "scripts/evaluate.py", "completion", "--run", f"{LABEL} T t14={CASCADE}", "--like", POINT,
+         "--together", "--batch", "250", "--split", "test", "--device", args.device])
+
+
+def test_summary(say, rng):
+    rows = [f"{n}_T_t14" for n in ("kx123", LABEL)]
+    if not all((CACHE / r / f"{o}_metrics.pt").exists() for r in rows for o in OCCS):
+        say("\nTest: not there")
+        return
+    import torch as _t
+    say("\nTEST, outside the rule (5000 poses, t14, --together --batch 250; per occlusion and all)\n")
+    say("| occlusion | kx123 | kx123_b3.3 | d mean [95%] | h [95%] |")
+    say("|---|---|---|---|---|")
+    per = {}
+    for o in OCCS:
+        m = []
+        for r in rows:
+            v = _t.load(CACHE / r / f"{o}_metrics.pt", weights_only=True)["plain"]
+            e = v["mpvpe"].double()
+            e = e * 1000 if e.mean() < 10 else e
+            a = v["apd"].double()
+            m.append((e.mean(1).numpy(), e.min(1).values.numpy(), (a * 100 if a.mean() < 1 else a).numpy()))
+        per[o] = m
+    groups = {o: [per[o]] for o in OCCS}
+    groups["all"] = [per[o] for o in OCCS]
+    for name, parts in groups.items():
+        c = [np.mean([p[0][k] for p in parts], 0) for k in range(3)]
+        n = [np.mean([p[1][k] for p in parts], 0) for k in range(3)]
+        dm, h = n[0] - c[0], ((n[0] - c[0]) + (n[1] - c[1])) / 2
+        (ml, mh), (hl, hh) = boot_ci(dm, rng), boot_ci(h, rng)
+        say(f"| {name} | {c[0].mean():.2f} / {c[1].mean():.2f} / {c[2].mean():.2f} | {n[0].mean():.2f} / "
+            f"{n[1].mean():.2f} / {n[2].mean():.2f} | {dm.mean():+.2f} [{ml:+.2f}, {mh:+.2f}] | "
+            f"{h.mean():+.2f} [{hl:+.2f}, {hh:+.2f}] |")
+
+
 def cmd_all(args):
     for step in (cmd_rarity, cmd_train, cmd_build, cmd_v4, cmd_generation):
         step(args)
@@ -212,17 +254,18 @@ def cmd_summary(args):
     passed = complete and any(checks[k] for k in need) and all(v for k, v in checks.items() if k not in need)
     say(f"\nRule: {checks} -> " + ("incomplete" if not complete else
                                     "PASSED: a candidate for one test after the user's yes" if passed else "not met"))
+    test_summary(say, rng)
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / "summary.md").write_text("\n".join(lines) + "\n")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("command", choices=["rarity", "train", "build", "v4", "generation", "all", "summary"])
+    parser.add_argument("command", choices=["rarity", "train", "build", "v4", "generation", "all", "test", "summary"])
     parser.add_argument("--device", default="cuda:0")
     args = parser.parse_args()
     {"rarity": cmd_rarity, "train": cmd_train, "build": cmd_build, "v4": cmd_v4, "generation": cmd_generation,
-     "all": cmd_all, "summary": cmd_summary}[args.command](args)
+     "all": cmd_all, "test": cmd_test, "summary": cmd_summary}[args.command](args)
 
 
 if __name__ == "__main__":
