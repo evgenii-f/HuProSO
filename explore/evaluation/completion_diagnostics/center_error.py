@@ -25,6 +25,8 @@ hypotheses, in the units of the protocol's mean (slow: the body model for every 
 Reads the cached completions of the test (~/data/experiments/completion/cache/<row>/<occlusion>.pt); nothing is run
 and nothing chosen. --against ROW adds paired differences to that row with 95% bootstrap intervals over the poses;
 --occlusions REGEX the centre and the ratio per occlusion for the rows named.
+--split valid reads rows of the validation poses instead (valid_poses, the fixed draw of 1000; --poses 500 for rows
+of the first 500), from cache/valid or from the folder of rows given by --cache.
 Writes the table (json) and the per-pose values (.pt). Run from the root:
 
     PYTHONPATH=src python explore/evaluation/completion_diagnostics/center_error.py \\
@@ -40,7 +42,7 @@ import numpy as np
 import roma
 import torch
 
-from hp.evaluation.completion import OCCLUSIONS, Body, test_poses
+from hp.evaluation.completion import OCCLUSIONS, Body, test_poses, valid_poses
 
 CACHE = Path("~/data/experiments/completion/cache").expanduser()
 OCC = list(OCCLUSIONS)
@@ -117,11 +119,15 @@ def main():
     parser.add_argument("--vertices", default=None, help="a regular expression: the rows that also get the mean mesh")
     parser.add_argument("--against", default=None, help="a row: paired differences of the other rows to it")
     parser.add_argument("--occlusions", default=None, help="a regular expression: rows with a table per occlusion")
-    parser.add_argument("--poses", type=int, default=None, help="only the first n test poses (a quick check)")
+    parser.add_argument("--poses", type=int, default=None, help="only the first n poses of the split")
+    parser.add_argument("--split", default="test", choices=("test", "valid"), help="the poses the rows were made on")
+    parser.add_argument("--cache", default=None, help="the folder of the rows (default: the cache; cache/valid "
+                                                      "with --split valid)")
     parser.add_argument("--out", default="~/data/experiments/completion/center_error/test.json")
     args = parser.parse_args()
 
-    gt = test_poses(n=args.poses)
+    gt = test_poses(n=args.poses) if args.split == "test" else valid_poses()[: args.poses]
+    cache = Path(args.cache).expanduser() if args.cache else (CACHE if args.split == "test" else CACHE / "valid")
     body = Body()
     rest = body(torch.eye(3).expand(1, 21, 3, 3))[1][0]  # [22, 3]
     parents = [int(p) for p in body.model.kintree_table[0][:22]]
@@ -131,7 +137,7 @@ def main():
     print(f"forward kinematics against the body model: {off:.4f} mm at most", flush=True)
     assert off < 0.01, "the joints of forward_kinematics are not those of the body model"
 
-    rows = sorted(p for p in CACHE.iterdir() if p.is_dir() and not p.name.startswith("valid")
+    rows = sorted(p for p in cache.iterdir() if p.is_dir() and not (cache == CACHE and p.name.startswith("valid"))
                   and re.search(args.rows, p.name) and all((p / f"{o}.pt").is_file() for o in OCC))
     table, per_pose = {}, {}
     for row in rows:
