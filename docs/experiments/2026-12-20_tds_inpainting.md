@@ -35,7 +35,8 @@
   centres improve best of 10 by about 3 mm against their own samples (V4 and test). The exact density of the model
   ranks samples beyond their geometry. At the same sampler calls none of it beats 15 repeats in the mean on the
   test (first 1000 poses): the best variant on V4 (mean equal, best of 10 −3.3 mm) is there 3.0 mm worse in mean
-  and 1.9 mm better in best of 10. Line closed (user, 2026-12-23).
+  and 1.9 mm better in best of 10. A crossover by limbs is ruled out: hybrids of two samples are 6 nats (legs)
+  and 19 nats (arms) less likely for the model than the samples. SMC in completion closed (user, 2027-01-02).
 
 ## Setup
 
@@ -358,6 +359,30 @@ samples the effects carry over (the centres) or double (the density). What chang
 from 5 to 15 repeats is worth 2.3 mm of mean beyond narrowing on V4 and 4.0 mm on the test, and no reordering of
 5-repeat samples closes that. The closest is 30 → 10 by log p, 0.8 mm behind t14 in mean at the same sampler calls.
 
+### A crossover by body parts: are the hidden limbs independent? (validation V4)
+
+A block resampling inside an SMC (the left limb of one particle with the right limb of another) would remove the
+collapse of the populations seen with TDS, but it is sound only if the hidden parts are close to independent given
+the visible joints. A hybrid of two samples of one pose tests that: part A of sample k with part B of sample k + s,
+30 hybrids per pose from the first 10 samples of `kx123_V4_t91r5_k30`. If the samples come from the model's
+posterior, the mean log p of the hybrids minus that of the samples is minus the mutual information of the parts (and
+a KL term), zero only for independent parts. The mean MPVPE cannot test it: it is a sum over the parts.
+
+Rule, written before the run: block resampling by limb is built next if, for legs and for arms, the hybrids are
+below their parents by less than half of the spread (standard deviation) of log p among the samples of a pose.
+
+| split | hybrid minus the mean of its parents, nats [95%] | spread among the samples (sd) | drop / spread | hybrid below all 10 samples (9.1% if one more sample) | Δ best of 10, mm [95%] |
+|---|---|---|---|---|---|
+| legs: left / right | −6.09 [−6.24, −5.93] | 4.36 | 1.39 | 39.6% | +3.13 [+2.43, +3.83] |
+| arms: left / right | −18.60 [−18.98, −18.24] | 6.03 | 3.08 | 76.8% | +10.51 [+9.26, +11.74] |
+| trunk: spine / shoulders | −1.38 [−1.44, −1.32] | 2.19 | 0.63 | 20.0% | +0.01 [−0.01, +0.02] |
+
+The rule is not met. The hidden limbs depend on each other strongly: a hybrid of the legs is as far below the
+samples as the truth is (−6.3 nats), a hybrid of the arms three times as far. The best of 10 of the hybrids is worse
+by 3 mm (legs) and 10.5 mm (arms) with the same mean, so a sample that is good in one limb tends to be good in the
+other: the dependence is in the coarse structure, not at the seams. The split of the trunk, read next to the rule,
+is the closest to independent.
+
 ### Conclusions of this section
 
 - Mode seeking as a collapse of the hypotheses does not help: there are no modes with removable noise at K = 10.
@@ -370,6 +395,8 @@ from 5 to 15 repeats is worth 2.3 mm of mean beyond narrowing on V4 and 4.0 mm o
   density would not change this.
 - **Decision (user, 2026-12-23): the line is closed.** RePaint with DPS and repeats stays the completion sampler.
   Selection on top of samples of 15 repeats, against more repeats at that larger budget, was not run.
+- A crossover by limbs (block resampling) is not built: the hidden limbs are far from independent for the model.
+- **Decision (user, 2027-01-02): SMC and its genetic variant in completion are closed.**
 
 ### What this section does not show
 
@@ -379,6 +406,8 @@ from 5 to 15 repeats is worth 2.3 mm of mean beyond narrowing on V4 and 4.0 mm o
   6 minutes).
 - The last row of the selection has a wider APD than t14 and was not dialled down to it, so part of its +3.0 mm in
   mean on the test is spread.
+- The hybrids: their drop of log p is the dependence of the parts only if the samples come from the model's
+  posterior; the samples are denser than the truth, so the size in nats may be overstated. Samples of 5 repeats only.
 - Not tried: the reduction or the weight inside the sampler (at a middle noise level), on samples of 15 repeats, or
   together with the Langevin corrector; a cheaper density (fewer steps, a stochastic divergence).
 - The test rows of these variants have now been looked at; a later test of one of them is not a first look.
@@ -387,14 +416,16 @@ from 5 to 15 repeats is worth 2.3 mm of mean beyond narrowing on V4 and 4.0 mm o
 
 - **Branch** `experimental/smc-modes`; **scripts** in `explore/evaluation/smc_modes/`: `cluster_dial.py`
   (`synthetic`, `rows`, `centrality`, `quantize`), `reduce.py` (`run`, `summary`), `density_rank.py` (`run`,
-  `summary`, `front`, `select`); `--split test --poses 1000` for the test. The commands are in the docstrings.
+  `summary`, `front`, `select`), `hybrids.py` (`run`, `summary`); `--split test --poses 1000` for the test. The
+  commands are in the docstrings.
 - **Rows:** `~/data/experiments/completion/cache/valid/kx123_V4_t91r5_k30/` and
   `cache/test_first1000/kx123_T_t91r5_k30/` (Mac and workstation1).
 - **Outputs and logs:** `~/data/experiments/completion/smc_modes/` on the Mac: `cluster_dial*.log`,
   `centrality.log`, `quantize.log`, `synthetic.log`, `reduce_k30.log`, `density_rank.log`, `density_front.log`,
-  `density_select.log`, `reduce_test_first1000.log`, `select_test_first1000.log`, and the per-pose `.pt` files of
-  each (`density_*.pt` hold the log p of every sample).
-- **Server:** the worktree `~/repos/HuProSO-smc-modes` on workstation1 (2403749).
+  `density_select.log`, `reduce_test_first1000.log`, `select_test_first1000.log`, `hybrids.log`, and the per-pose
+  `.pt` files of each (`density_*.pt` hold the log p of every sample).
+- **Server:** the runs were made in a worktree `~/repos/HuProSO-smc-modes` on workstation1 (ed71272), removed
+  when the line was closed; the rows, outputs and logs stay under `~/data/experiments/completion/` there.
 
 ## Conclusions
 
