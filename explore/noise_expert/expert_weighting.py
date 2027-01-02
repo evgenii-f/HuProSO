@@ -39,11 +39,12 @@ Commands (workstation1, from the root, PYTHONPATH=src):
     python explore/noise_expert/expert_weighting.py summary                 # tables and the rule (Mac)
 Outputs (new): noise_expert/weighting_b3.3/rsgm_posedflow_kx_e{1,2,3}_s10/run_0001, noise_expert/band/kx123_b3.3,
 noise_expert/weighting_b3.3/v4_rarity.pt, completion/cache/valid/kx123_b3.3_V4_{t14,t91r5},
-generation_b1536/valid/kx123_b3.3 (a new row beside kx123's), noise_expert/weighting_b3.3/summary.md.
+generation_b1536/valid/kx123_b3_3 (a new row beside kx123's), noise_expert/weighting_b3.3/summary.md.
 Every step skips what is already there.
 """
 import argparse
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -132,8 +133,13 @@ def cmd_v4(args):
              "--like", POINT, *extra, "--split", "valid", "--rotations", str(V4), "--device", args.device])
 
 
+def gen_dir(label):
+    """The folder of a row in evaluate.py's generation cache (hp.evaluation.pareto.slug: kx123_b3.3 -> kx123_b3_3)."""
+    return re.sub(r"[^A-Za-z0-9]+", "_", label).strip("_")
+
+
 def cmd_generation(args):
-    if (GENERATION / "valid" / LABEL / "likelihood.json").exists():
+    if (GENERATION / "valid" / gen_dir(LABEL) / "likelihood.json").exists():
         print(f"generation {LABEL}: there")
         return
     run([sys.executable, "-u", "scripts/evaluate.py", "generation", "--run", f"{LABEL}={CASCADE}", "--like", "own",
@@ -183,7 +189,7 @@ def cmd_summary(args):
         lo, hi = boot_ci(h[rare], rng)
         checks[f"rare gain {point}"] = bool(h[rare].mean() < -RARE_GAIN and hi < 0)
         checks[f"no harm all {point}"] = bool(h.mean() <= ALL_HARM)
-    path = {n: GENERATION / "valid" / n for n in ("kx123", LABEL)}
+    path = {n: GENERATION / "valid" / gen_dir(n) for n in ("kx123", LABEL)}
     if all((p / "generation.json").exists() and (p / "harness.json").exists() for p in path.values()):
         from hp.evaluation import generation as G
         rows = {}
